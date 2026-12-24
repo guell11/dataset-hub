@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Lontra do Lago Alto</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#79a8c8;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.painel{position:fixed;background:#12303c;border:3px solid #f2b544;border-radius:16px;padding:11px 15px;z-index:5;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+#hud{top:14px;left:14px;min-width:238px}
+#hud h1{font-size:18px;color:#ffd98a;letter-spacing:.02em;margin-bottom:5px}
+#hud .linha{font-size:15px;font-weight:650;display:flex;justify-content:space-between;gap:18px;margin-top:2px}
+#hud .linha b{color:#9fe3ff}
+#barraTempo{height:10px;background:#0a1e27;border-radius:6px;margin-top:8px;overflow:hidden}
+#barraTempo i{display:block;height:100%;width:100%;background:#f2b544;border-radius:6px}
+#ajuda{top:14px;right:14px;font-size:13.5px;line-height:1.55;text-align:right}
+#ajuda b{color:#ffd98a}
+#mensagem{top:14px;left:50%;transform:translateX(-50%);text-align:center;display:none;max-width:min(92vw,520px)}
+#mensagem h2{font-size:24px;color:#ffd98a;margin-bottom:4px}
+#mensagem p{font-size:15px;margin-bottom:10px}
+#btnReiniciar{background:#f2b544;color:#17303c;border:0;border-radius:12px;padding:10px 22px;font-size:16px;font-weight:800;cursor:pointer}
+#btnReiniciar:active{transform:scale(.96)}
+.toque{position:fixed;bottom:16px;z-index:6;display:flex;gap:12px}
+#toqueEsq{left:16px}#toqueDir{right:16px}
+.toque button{width:72px;height:72px;border-radius:20px;border:3px solid #f2b544;background:#12303c;color:#fff;font-size:26px;font-weight:800;touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}
+.toque button.pequeno{font-size:12.5px;line-height:1.2;padding:4px}
+.toque button.ativo{background:#f2b544;color:#17303c}
+@media(max-width:760px){#ajuda{display:none}#hud{min-width:196px;padding:9px 12px}#hud h1{font-size:16px}.toque button{width:62px;height:62px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="painel" id="hud">
+  <h1>🦦 Lontra do Lago Alto</h1>
+  <div class="linha"><span>Peixes pegos</span><b id="hudPeixes">0 / 10</b></div>
+  <div class="linha"><span>Tempo</span><b id="hudTempo">90s</b></div>
+  <div id="barraTempo"><i id="barraTempoFill"></i></div>
+</div>
+<div class="painel" id="ajuda">
+  <b>A</b> esquerda · <b>D</b> direita<br>
+  <b>W</b> nadar rápido · <b>S</b> devagar<br>
+  <b>Espaço</b> mergulhar e dar o bote<br>
+  <b>R</b> reiniciar
+</div>
+<div class="painel" id="mensagem">
+  <h2 id="msgTitulo"></h2>
+  <p id="msgTexto"></p>
+  <button id="btnReiniciar">Jogar de novo (R)</button>
+</div>
+<div class="toque" id="toqueEsq">
+  <button id="btnEsq" aria-label="Virar à esquerda">◀</button>
+  <button id="btnDir" aria-label="Virar à direita">▶</button>
+</div>
+<div class="toque" id="toqueDir">
+  <button id="btnRapido" class="pequeno" aria-label="Nadar rápido">RÁPIDO</button>
+  <button id="btnMergulho" class="pequeno" aria-label="Mergulhar">MERGULHO</button>
+</div>
+<script>
+"use strict";
+/* Lontra do Lago Alto — WebGL2 puro, offline, zero biblioteca.
+   Pegue 10 peixes em 90s nadando num lago de montanha. */
+const META=10, TEMPO_MAX=90, RAIO_LAGO=58, N_PEIXES=14;
+const canvas=document.getElementById("glcanvas");
+const gl=canvas.getContext("webgl2",{antialias:true});
+if(!gl){document.getElementById("msgTitulo").textContent="WebGL2 indisponível";document.getElementById("mensagem").style.display="block";throw new Error("sem webgl2");}
+
+/* ---------- RNG determinístico + ruído fBm ---------- */
+let semente=638123;
+function rnd(){semente=(semente*1664525+1013904223)>>>0;return semente/4294967296;}
+function hash2(x,y){let h=Math.sin(x*127.1+y*311.7)*43758.5453;return h-Math.floor(h);}
+function noise2(x,y){const xi=Math.floor(x),yi=Math.floor(y),xf=x-xi,yf=y-yi;
+  const u=xf*xf*(3-2*xf),v=yf*yf*(3-2*yf);
+  return hash2(xi,yi)*(1-u)*(1-v)+hash2(xi+1,yi)*u*(1-v)+hash2(xi,yi+1)*(1-u)*v+hash2(xi+1,yi+1)*u*v;}
+function fbm(x,y,oit){let a=0.5,f=1,s=0,n=0;for(let i=0;i<oit;i++){s+=a*noise2(x*f,y*f);n+=a;a*=0.5;f*=2.03;}return s/n;}
+
+/* ---------- terreno: função de altura única ---------- */
+function alturaTerreno(x,z){
+  const d=Math.hypot(x,z*1.12);                       /* lago levemente elíptico */
+  const bacia=-3.2+3.4*smooth(34,RAIO_LAGO+4,d);      /* fundo do lago abaixo da água */
+  const subida=Math.pow(Math.max(0,d-(RAIO_LAGO+6))/95,1.65)*46;
+  const montanha=fbm(x*0.012+7,z*0.012+3,5);
+  const crista=1-Math.abs(2*fbm(x*0.02+21,z*0.02+9,4)-1);   /* crista afiada */
+  const detalhe=fbm(x*0.09,z*0.09,3)*1.1;
+  let h=bacia+subida*(0.45+montanha*0.9+crista*crista*0.55)+detalhe*smooth(RAIO_LAGO,RAIO_LAGO+26,d);
+  if(d>RAIO_LAGO+2&&h<0.35)h=0.35+ (d-RAIO_LAGO)*0.02; /* margem nunca afunda fora do lago */
+  return h;
+}
+function smooth(a,b,x){const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t);}
+function mistura(c1,c2,t){return[c1[0]+(c2[0]-c1[0])*t,c1[1]+(c2[1]-c1[1])*t,c1[2]+(c2[2]-c1[2])*t];}
+function corBioma(x,z,h,incl){
+  const n=fbm(x*0.14+40,z*0.14+2,3);
+  let c=mistura([0.16,0.34,0.13],[0.30,0.48,0.18],n);                    /* grama */
+  c=mistura(c,[0.55,0.47,0.30],smooth(0.4,1.6,h)*0.0+smooth(1.8,0.2,h)*0.85); /* areia da margem */
+  c=mistura(c,[0.23,0.36,0.20],smooth(6,14,h)*0.6);                      /* mata alta */
+  c=mistura(c,[0.38,0.36,0.34],smooth(0.55,0.95,incl));                  /* rocha íngreme */
+  c=mistura(c,[0.92,0.95,0.99],smooth(24,34,h)*(1-smooth(0.7,1.15,incl)));/* neve no alto suave */
+  if(h<0.1)c=mistura([0.35,0.36,0.24],[0.16,0.26,0.22],smooth(0.1,-2.6,h));/* leito do lago */
+  const v=0.92+n*0.16;return[c[0]*v,c[1]*v,c[2]*v];
+}
+
+/* ---------- matrizes ---------- */
+function perspectiva(fov,asp,perto,longe){const f=1/Math.tan(fov/2),m=new Float32Array(16);
+  m[0]=f/asp;m[5]=f;m[10]=(longe+perto)/(perto-longe);m[11]=-1;m[14]=2*longe*perto/(perto-longe);return m;}
+function olharPara(olho,alvo,cima){
+  let zx=olho[0]-alvo[0],zy=olho[1]-alvo[1],zz=olho[2]-alvo[2];let l=Math.hypot(zx,zy,zz);zx/=l;zy/=l;zz/=l;
+  let xx=cima[1]*zz-cima[2]*zy,xy=cima[2]*zx-cima[0]*zz,xz=cima[0]*zy-cima[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+  const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+  return new Float32Array([xx,yx,zx,0,xy,yy,zy,0,xz,yz,zz,0,
+    -(xx*olho[0]+xy*olho[1]+xz*olho[2]),-(yx*olho[0]+yy*olho[1]+yz*olho[2]),-(zx*olho[0]+zy*olho[1]+zz*olho[2]),1]);}
+function multiplica(a,b){const o=new Float32Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function matrizModelo(x,y,z,guinada,arfagem,rolagem,sx,sy,sz){
+  const cy=Math.cos(guinada),sy2=Math.sin(guinada),cp=Math.cos(arfagem),sp=Math.sin(arfagem),cr=Math.cos(rolagem),sr=Math.sin(rolagem);
+  /* Y * X * Z */
+  const m=new Float32Array(16);
+  m[0]=(cy*cr+sy2*sp*sr)*sx; m[1]=(cp*sr)*sx;            m[2]=(-sy2*cr+cy*sp*sr)*sx;
+  m[4]=(-cy*sr+sy2*sp*cr)*sy; m[5]=(cp*cr)*sy;           m[6]=(sy2*sr+cy*sp*cr)*sy;
+  m[8]=(sy2*cp)*sz;           m[9]=(-sp)*sz;             m[10]=(cy*cp)*sz;
+  m[12]=x;m[13]=y;m[14]=z;m[15]=1;return m;}
+
+/* ---------- shaders ---------- */
+const SOL=[-0.55,0.13,-0.42];{const l=Math.hypot(...SOL);SOL[0]/=l;SOL[1]/=l;SOL[2]/=l;}
+const COR_NEVOA=[0.62,0.74,0.84];
+const VS_LUZ=`#version 300 es
+layout(location=0) in vec3 aPos;layout(location=1) in vec3 aNor;layout(location=2) in vec3 aCor;
+#ifdef INST
+layout(location=3) in vec4 aInst;   /* xyz + escala */
+layout(location=4) in vec4 aInst2;  /* rotY + tinta rgb */
+#endif
+uniform mat4 uMVP;uniform mat4 uModelo;uniform float uTempo;uniform float uVento;
+out vec3 vNor;out vec3 vCor;out vec3 vMundo;
+void main(){
+  vec3 p=aPos;vec3 n=aNor;vec3 cor=aCor;
+  #ifdef INST
+    float c=cos(aInst2.x),s=sin(aInst2.x);
+    p=vec3(p.x*c+p.z*s,p.y,-p.x*s+p.z*c)*aInst.w;
+    n=vec3(n.x*c+n.z*s,n.y,-n.x*s+n.z*c);
+    p.x+=sin(uTempo*1.3+aInst.x*0.35+aInst.z*0.21)*uVento*smoothstep(0.4,3.2,aPos.y)*aInst.w;
+    p+=aInst.xyz;cor*=aInst2.yzw;
+    vec4 mundo=vec4(p,1.0);vNor=n;
+  #else
+    vec4 mundo=uModelo*vec4(p,1.0);vNor=mat3(uModelo)*n;
+  #endif
+  vCor=cor;vMundo=mundo.xyz;gl_Position=uMVP*mundo;
+}`;
+const FS_LUZ=`#version 300 es
+precision highp float;
+in vec3 vNor;in vec3 vCor;in vec3 vMundo;
+uniform vec3 uSol;uniform vec3 uCam;uniform vec3 uNevoa;uniform float uAlpha;uniform float uBrilho;
+out vec4 frag;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+  vec3 N=normalize(vNor);
+  float dif=max(dot(N,uSol),0.0);
+  float wrap=max((dot(N,uSol)+0.55)/1.55,0.0);
+  vec3 hemi=mix(vec3(0.30,0.33,0.28),vec3(0.55,0.68,0.85),N.y*0.5+0.5);
+  vec3 V=normalize(uCam-vMundo);
+  vec3 H=normalize(V+uSol);
+  float esp=pow(max(dot(N,H),0.0),42.0)*uBrilho;
+  vec3 cor=vCor*(hemi*0.75+vec3(1.25,1.05,0.82)*(dif*0.85+wrap*0.30))+esp*vec3(1.0,0.95,0.85);
+  float dist=length(uCam-vMundo);
+  float nevoa=1.0-exp(-dist*dist*0.000045);
+  cor=mix(cor,uNevoa,clamp(nevoa,0.0,0.92));
+  cor=aces(cor*1.18);
+  frag=vec4(pow(cor,vec3(0.72)),uAlpha);
+}`;
+const VS_CEU=`#version 300 es
+layout(location=0) in vec2 aPos;out vec2 vUv;
+void main(){vUv=aPos*0.5+0.5;gl_Position=vec4(aPos,0.9999,1.0);}`;
+const FS_CEU=`#version 300 es
+precision highp float;
+in vec2 vUv;uniform vec3 uSolTela;uniform float uAsp;
+out vec4 frag;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+  float h=clamp(vUv.y,0.0,1.0);
+  vec3 cor=mix(vec3(0.86,0.80,0.66),vec3(0.36,0.58,0.82),pow(h,0.62));
+  cor=mix(cor,vec3(0.16,0.34,0.66),pow(h,2.4)*0.75);
+  vec2 d=(vUv-uSolTela.xy)*vec2(uAsp,1.0);
+  float r=length(d);
+  cor+=vec3(1.0,0.82,0.52)*exp(-r*r*14.0)*0.85*uSolTela.z;          /* halo */
+  cor+=vec3(1.35,1.18,0.92)*(1.0-smoothstep(0.042,0.055,r))*uSolTela.z;   /* disco */
+  frag=vec4(pow(aces(cor*1.18),vec3(0.72)),1.0);
+}`;
+const VS_AGUA=`#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uMVP;uniform float uTempo;
+out vec3 vMundo;
+void main(){
+  vec3 p=aPos;
+  p.y+=sin(p.x*0.55+uTempo*1.7)*0.045+cos(p.z*0.48-uTempo*1.35)*0.045;
+  vMundo=p;gl_Position=uMVP*vec4(p,1.0);
+}`;
+const FS_AGUA=`#version 300 es
+precision highp float;
+in vec3 vMundo;
+uniform vec3 uSol;uniform vec3 uCam;uniform vec3 uNevoa;uniform float uTempo;
+out vec4 frag;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+float onda(vec2 p){return sin(p.x*1.9+uTempo*2.1)*0.5+sin(p.y*2.6-uTempo*1.6)*0.35+sin((p.x+p.y)*4.7+uTempo*3.1)*0.22;}
+void main(){
+  float e=0.55;
+  float hx=onda(vMundo.xz+vec2(e,0.0))-onda(vMundo.xz-vec2(e,0.0));
+  float hz=onda(vMundo.xz+vec2(0.0,e))-onda(vMundo.xz-vec2(0.0,e));
+  vec3 N=normalize(vec3(-hx*0.16,1.0,-hz*0.16));
+  vec3 V=normalize(uCam-vMundo);
+  float fres=pow(1.0-max(dot(N,V),0.0),3.0);
+  vec3 fundo=mix(vec3(0.05,0.30,0.36),vec3(0.10,0.45,0.48),onda(vMundo.xz*0.35)*0.5+0.5);
+  vec3 ceu=vec3(0.55,0.72,0.88);
+  vec3 cor=mix(fundo,ceu,0.22+fres*0.68);
+  vec3 H=normalize(V+uSol);
+  cor+=pow(max(dot(N,H),0.0),180.0)*vec3(1.3,1.12,0.82)*1.5;   /* cintilação do sol */
+  float d=length(vec2(vMundo.x,vMundo.z*1.12));
+  float margem=smoothstep(50.0,57.5,d);
+  float espuma=margem*smoothstep(0.25,0.95,sin(d*2.6-uTempo*2.4+onda(vMundo.xz)*2.2)*0.5+0.5);
+  cor=mix(cor,vec3(0.94,0.97,0.97),espuma*0.75);
+  float dist=length(uCam-vMundo);
+  cor=mix(cor,uNevoa,clamp(1.0-exp(-dist*dist*0.000045),0.0,0.92));
+  frag=vec4(pow(aces(cor*1.18),vec3(0.72)),0.88);
+}`;
+const VS_PART=`#version 300 es
+layout(location=0) in vec3 aPos;layout(location=1) in vec4 aDado; /* tamanho, vida, r, g(b fixo) */
+uniform mat4 uMVP;
+out float vVida;out vec3 vCor;
+void main(){
+  vec4 mv=uMVP*vec4(aPos,1.0);
+  gl_Position=mv;
+  gl_PointSize=clamp(aDado.x*140.0/max(mv.w,1.0),1.0,4.0);  /* teto duro: 4px */
+  vVida=aDado.y;vCor=vec3(aDado.z,aDado.w,0.92);
+}`;
+const FS_PART=`#version 300 es
+precision highp float;
+in float vVida;in vec3 vCor;out vec4 frag;
+void main(){
+  vec2 d=gl_PointCoord-0.5;
+  if(dot(d,d)>0.25)discard;
+  frag=vec4(vCor,clamp(vVida,0.0,1.0)*0.9);
+}`;
+function compila(tipo,src){const s=gl.createShader(tipo);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+function programa(vs,fs){const p=gl.createProgram();gl.attachShader(p,compila(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,compila(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const info=gl.getActiveUniform(p,i);u[info.name]=gl.getUniformLocation(p,info.name);}
+  return{prog:p,u};}
+const progLuz=programa(VS_LUZ,FS_LUZ);
+const progInst=programa("#version 300 es\n#define INST 1\n"+VS_LUZ.split("\n").slice(1).join("\n"),FS_LUZ);
+const progCeu=programa(VS_CEU,FS_CEU);
+const progAgua=programa(VS_AGUA,FS_AGUA);
+const progPart=programa(VS_PART,FS_PART);
+
+/* ---------- construtor de malha (pos, normal, cor) ---------- */
+function novaMalha(){return{pos:[],nor:[],cor:[]};}
+function tri(m,a,b,c,cor){
+  const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  for(const p of[a,b,c]){m.pos.push(p[0],p[1],p[2]);m.nor.push(nx,ny,nz);m.cor.push(cor[0],cor[1],cor[2]);}}
+function quad(m,a,b,c,d,cor){tri(m,a,b,c,cor);tri(m,a,c,d,cor);}
+function elipsoide(m,cx,cy,cz,rx,ry,rz,cor,seg,aneis){
+  seg=seg||14;aneis=aneis||10;
+  const P=(i,j)=>{const th=i/seg*Math.PI*2,ph=j/aneis*Math.PI;
+    return[cx+Math.sin(ph)*Math.cos(th)*rx,cy+Math.cos(ph)*ry,cz+Math.sin(ph)*Math.sin(th)*rz];};
+  for(let i=0;i<seg;i++)for(let j=0;j<aneis;j++)
+    quad(m,P(i,j+1),P(i,j),P(i+1,j),P(i+1,j+1),cor);}
+function cone(m,cx,cy,cz,r,h,cor,seg){
+  seg=seg||12;const topo=[cx,cy+h,cz];
+  for(let i=0;i<seg;i++){const a1=i/seg*Math.PI*2,a2=(i+1)/seg*Math.PI*2;
+    tri(m,[cx+Math.cos(a2)*r,cy,cz+Math.sin(a2)*r],[cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r],topo,cor);}}
+function cilindro(m,cx,cy,cz,r1,r2,h,cor,seg,dirZ){
+  seg=seg||12;
+  for(let i=0;i<seg;i++){const a1=i/seg*Math.PI*2,a2=(i+1)/seg*Math.PI*2;
+    const c1=Math.cos(a1),s1=Math.sin(a1),c2=Math.cos(a2),s2=Math.sin(a2);
+    if(dirZ)quad(m,[cx+c1*r1,cy+s1*r1,cz],[cx+c2*r1,cy+s2*r1,cz],[cx+c2*r2,cy+s2*r2,cz+h],[cx+c1*r2,cy+s1*r2,cz+h],cor);
+    else quad(m,[cx+c1*r1,cy,cz+s1*r1],[cx+c1*r2,cy+h,cz+s1*r2],[cx+c2*r2,cy+h,cz+s2*r2],[cx+c2*r1,cy,cz+s2*r1],cor);}}
+function caixa(m,cx,cy,cz,sx,sy,sz,cor){
+  const x0=cx-sx/2,x1=cx+sx/2,y0=cy-sy/2,y1=cy+sy/2,z0=cz-sz/2,z1=cz+sz/2;
+  quad(m,[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],cor);
+  quad(m,[x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0],cor);
+  quad(m,[x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1],cor);
+  quad(m,[x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0],cor);
+  quad(m,[x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0],cor);
+  quad(m,[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],cor);}
+function disco(m,cx,cy,cz,r,cor,seg){
+  seg=seg||20;
+  for(let i=0;i<seg;i++){const a1=i/seg*Math.PI*2,a2=(i+1)/seg*Math.PI*2;
+    tri(m,[cx,cy,cz],[cx+Math.cos(a2)*r,cy,cz+Math.sin(a2)*r],[cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r],cor);}}
+function sobeMalha(m){
+  const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const mk=(dados,loc,tam)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dados),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,tam,gl.FLOAT,false,0,0);};
+  mk(m.pos,0,3);mk(m.nor,1,3);mk(m.cor,2,3);
+  gl.bindVertexArray(null);
+  return{vao,n:m.pos.length/3};
+}
+
+/* ---------- terreno denso ---------- */
+function constroiTerreno(){
+  const m=novaMalha(),N=150,TAM=360,passo=TAM/N;
+  const alt=[];for(let j=0;j<=N;j++){alt.push([]);for(let i=0;i<=N;i++)
+    alt[j].push(alturaTerreno(-TAM/2+i*passo,-TAM/2+j*passo));}
+  const vert=(i,j)=>{const x=-TAM/2+i*passo,z=-TAM/2+j*passo,h=alt[j][i];
+    const hx=(alt[j][Math.min(N,i+1)]-alt[j][Math.max(0,i-1)])/(2*passo);
+    const hz=(alt[Math.min(N,j+1)][i]-alt[Math.max(0,j-1)][i])/(2*passo);
+    return{p:[x,h,z],c:corBioma(x,z,h,Math.hypot(hx,hz))};};
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const a=vert(i,j),b=vert(i+1,j),c=vert(i+1,j+1),d=vert(i,j+1);
+    /* cor por vértice via dois triângulos com cor média de cada canto */
+    triC(m,a,c,b);triC(m,a,d,c);
+  }
+  return sobeMalha(m);
+}
+function triC(m,a,b,c){
+  const ux=b.p[0]-a.p[0],uy=b.p[1]-a.p[1],uz=b.p[2]-a.p[2],vx=c.p[0]-a.p[0],vy=c.p[1]-a.p[1],vz=c.p[2]-a.p[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  if(ny<0){nx=-nx;ny=-ny;nz=-nz;}
+  for(const v of[a,b,c]){m.pos.push(v.p[0],v.p[1],v.p[2]);m.nor.push(nx,ny,nz);m.cor.push(v.c[0],v.c[1],v.c[2]);}}
+const malhaTerreno=constroiTerreno();
+
+/* ---------- água (grade densa só no lago) ---------- */
+function constroiAgua(){
+  const pos=[],N=72,R=RAIO_LAGO+3;
+  const P=(i,j)=>[-R+2*R*i/N,0,-R+2*R*j/N];
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const a=P(i,j),b=P(i+1,j),c=P(i+1,j+1),d=P(i,j+1);
+    if(Math.hypot(a[0],a[2]*1.12)>R+4&&Math.hypot(c[0],c[2]*1.12)>R+4)continue;
+    pos.push(...a,...c,...b,...a,...d,...c);
+  }
+  const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pos),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+  gl.bindVertexArray(null);
+  return{vao,n:pos.length/3};
+}
+const malhaAgua=constroiAgua();
+
+/* ---------- instanciados: pinheiros, grama, flores, rochas, sombras ---------- */
+function malhaPinheiro(){
+  const m=novaMalha();
+  cilindro(m,0,0,0,0.20,0.10,1.7,[0.32,0.20,0.11],8);                 /* tronco que afina */
+  cone(m,0,1.15,0,1.55,2.3,[0.10,0.30,0.14],11);                       /* copa em camadas */
+  cone(m,0.10,2.35,0.05,1.18,2.0,[0.13,0.38,0.17],11);
+  cone(m,-0.06,3.45,-0.04,0.78,1.7,[0.17,0.46,0.20],10);
+  elipsoide(m,0,4.95,0,0.20,0.34,0.20,[0.20,0.50,0.23],8,6);
+  return m;
+}
+function malhaGrama(){
+  const m=novaMalha();
+  for(let i=0;i<5;i++){const a=i/5*Math.PI*2,dx=Math.cos(a)*0.16,dz=Math.sin(a)*0.16;
+    const cor=[0.22+rnd()*0.12,0.44+rnd()*0.14,0.16];
+    tri(m,[dx-0.05,0,dz],[dx+0.05,0,dz],[dx*2.2,0.62+rnd()*0.3,dz*2.2],cor);
+    tri(m,[dx+0.05,0,dz],[dx-0.05,0,dz],[dx*2.2,0.62,dz*2.2],cor);}
+  return m;
+}
+function malhaFlor(){
+  const m=novaMalha();
+  cilindro(m,0,0,0,0.025,0.018,0.42,[0.18,0.40,0.15],5);
+  elipsoide(m,0,0.48,0,0.13,0.09,0.13,[0.95,0.55,0.62],8,6);
+  elipsoide(m,0,0.55,0,0.055,0.045,0.055,[0.98,0.80,0.25],7,5);
+  return m;
+}
+function malhaRocha(){
+  const m=novaMalha(),seg=9,aneis=6;
+  const P=(i,j)=>{const th=i/seg*Math.PI*2,ph=j/aneis*Math.PI;
+    const r=0.75+hash2(i*3.1,j*7.7)*0.5;
+    return[Math.sin(ph)*Math.cos(th)*r,Math.cos(ph)*r*0.72+0.35,Math.sin(ph)*Math.sin(th)*r];};
+  for(let i=0;i<seg;i++)for(let j=0;j<aneis;j++){
+    const tom=0.34+hash2(i,j*3)*0.16;
+    quad(m,P(i,j+1),P(i,j),P(i+1,j),P(i+1,j+1),[tom,tom*0.97,tom*0.92]);}
+  return m;
+}
+function malhaSombraInst(){
+  const m=novaMalha();disco(m,0,0,0,1,[0.02,0.05,0.04],16);return m;
+}
+function espalha(quantidade,aceita){
+  const dados=[];let tentativas=0;
+  while(dados.length/8<quantidade&&tentativas<quantidade*30){
+    tentativas++;
+    const x=(rnd()*2-1)*168,z=(rnd()*2-1)*168;
+    const d=Math.hypot(x,z*1.12);
+    if(d<RAIO_LAGO+3)continue;                       /* nada dentro da rota do lago */
+    const h=alturaTerreno(x,z);
+    const incl=Math.abs(alturaTerreno(x+2,z)-h)/2+Math.abs(alturaTerreno(x,z+2)-h)/2;
+    const r=aceita(x,z,h,incl,d);
+    if(!r)continue;
+    dados.push(x,r.y!==undefined?r.y:h-0.08,z,r.escala,rnd()*Math.PI*2,r.tinta[0],r.tinta[1],r.tinta[2]);
+  }
+  return new Float32Array(dados);
+}
+function sobeInstanciado(malha,dados){
+  const base=sobeMalha(malha);
+  gl.bindVertexArray(base.vao);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,dados,gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,4,gl.FLOAT,false,32,0);gl.vertexAttribDivisor(3,1);
+  gl.enableVertexAttribArray(4);gl.vertexAttribPointer(4,4,gl.FLOAT,false,32,16);gl.vertexAttribDivisor(4,1);
+  gl.bindVertexArray(null);
+  return{vao:base.vao,n:base.n,inst:dados.length/8};
+}
+const tintaVerde=()=>[0.82+rnd()*0.36,0.88+rnd()*0.30,0.82+rnd()*0.26];
+const dadosPinheiros=espalha(1100,(x,z,h,incl)=> (h>0.8&&h<21&&incl<0.85)?{escala:0.85+rnd()*1.15,tinta:tintaVerde()}:null);
+const instPinheiros=sobeInstanciado(malhaPinheiro(),dadosPinheiros);
+const instGrama=sobeInstanciado(malhaGrama(),espalha(6500,(x,z,h,incl)=> (h>0.45&&h<15&&incl<0.6)?{escala:0.8+rnd()*1.1,tinta:tintaVerde()}:null));
+const instFlores=sobeInstanciado(malhaFlor(),espalha(900,(x,z,h,incl)=> (h>0.5&&h<11&&incl<0.5)?{escala:0.8+rnd()*0.9,tinta:[0.85+rnd()*0.5,0.75+rnd()*0.45,0.85+rnd()*0.4]}:null));
+const instRochas=sobeInstanciado(malhaRocha(),espalha(420,(x,z,h,incl)=> (h>0.3&&h<30)?{escala:0.5+rnd()*1.9,tinta:[0.85+rnd()*0.3,0.85+rnd()*0.28,0.85+rnd()*0.25]}:null));
+/* sombra de contato sob cada pinheiro */
+const dadosSombras=new Float32Array(dadosPinheiros.length);
+for(let i=0;i<dadosPinheiros.length;i+=8){
+  dadosSombras[i]=dadosPinheiros[i]+1.1*dadosPinheiros[i+3];
+  dadosSombras[i+1]=dadosPinheiros[i+1]+0.22;
+  dadosSombras[i+2]=dadosPinheiros[i+2]+0.7*dadosPinheiros[i+3];
+  dadosSombras[i+3]=dadosPinheiros[i+3]*1.75;
+  dadosSombras[i+4]=0;dadosSombras[i+5]=1;dadosSombras[i+6]=1;dadosSombras[i+7]=1;
+}
+const instSombras=sobeInstanciado(malhaSombraInst(),dadosSombras);
+
+/* pedras na água: só perto da margem, centro do lago livre */
+const pedras=[];
+{const m=novaMalha();
+ for(let i=0;i<9;i++){
+   const a=i/9*Math.PI*2+0.35,r=47+rnd()*6;
+   const x=Math.cos(a)*r,z=Math.sin(a)*r/1.12,esc=1.5+rnd()*1.3;
+   pedras.push({x,z,raio:esc*1.05});
+   const rocha=malhaRocha();
+   for(let k=0;k<rocha.pos.length;k+=3){
+     m.pos.push(rocha.pos[k]*esc+x,rocha.pos[k+1]*esc-0.55,rocha.pos[k+2]*esc+z);
+     m.nor.push(rocha.nor[k],rocha.nor[k+1],rocha.nor[k+2]);
+     m.cor.push(rocha.cor[k],rocha.cor[k+1],rocha.cor[k+2]);
+   }
+   disco(m,x+0.8,0.03,z+0.5,esc*1.5,[0.03,0.10,0.11],16);   /* sombra de contato na água */
+ }
+ var malhaPedras=sobeMalha(m);
+}
+/* nuvens: volumes achatados longe, fora da rota */
+const nuvens=[];
+{const m=novaMalha();
+ for(let i=0;i<11;i++){
+   const a=rnd()*Math.PI*2,r=150+rnd()*130,x=Math.cos(a)*r,z=Math.sin(a)*r,y=52+rnd()*26,s=9+rnd()*13;
+   nuvens.push({x,y,z});
+   elipsoide(m,x,y,z,s,s*0.30,s*0.55,[0.96,0.97,0.99],12,8);
+   elipsoide(m,x+s*0.55,y+s*0.10,z+s*0.12,s*0.62,s*0.24,s*0.42,[0.93,0.95,0.98],11,7);
+   elipsoide(m,x-s*0.55,y+s*0.06,z-s*0.10,s*0.55,s*0.22,s*0.40,[0.90,0.93,0.97],11,7);
+ }
+ var malhaNuvens=sobeMalha(m);
+}
+
+/* ---------- partes reutilizáveis (lontra e peixe) ---------- */
+function parteElipsoide(cor,seg,aneis){const m=novaMalha();elipsoide(m,0,0,0,1,1,1,cor,seg||16,aneis||12);return sobeMalha(m);}
+function parteCone(cor){const m=novaMalha();cone(m,0,-0.5,0,1,1,cor,12);return sobeMalha(m);}
+function parteCilindroZ(cor,r2){const m=novaMalha();cilindro(m,0,0,-0.5,1,r2,1,cor,12,true);return sobeMalha(m);}
+function parteDisco(cor){const m=novaMalha();disco(m,0,0,0,1,cor,24);return sobeMalha(m);}
+function parteCaixa(cor){const m=novaMalha();caixa(m,0,0,0,1,1,1,cor);return sobeMalha(m);}
+const PELO=[0.30,0.19,0.11],PELO_CLARO=[0.72,0.55,0.38],CREME=[0.88,0.76,0.58];
+const pCorpo=parteElipsoide(PELO,20,14),pCabeca=parteElipsoide(PELO,18,13),
+      pFocinho=parteElipsoide(PELO_CLARO,14,10),pBarriga=parteElipsoide(CREME,16,11),
+      pOlho=parteElipsoide([0.03,0.02,0.02],10,8),pNariz=parteElipsoide([0.10,0.05,0.05],10,8),
+      pOrelha=parteElipsoide([0.24,0.15,0.09],10,8),pPata=parteElipsoide([0.26,0.16,0.10],12,9),
+      pCauda=parteCilindroZ(PELO,0.32),pSombra=parteDisco([0.02,0.07,0.08]);
+const pPeixeCorpo=parteElipsoide([0.92,0.48,0.16],16,11),
+      pPeixeBarriga=parteElipsoide([0.97,0.82,0.55],14,10),
+      pPeixeCauda=parteCone([0.85,0.34,0.10]),
+      pPeixeBarbatana=parteCone([0.88,0.40,0.12]),
+      pAnel=parteDisco([0.85,0.95,0.97]);
+
+/* céu: triângulo de tela cheia */
+const vaoCeu=(()=>{const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  gl.bindVertexArray(null);return vao;})();
+
+/* ---------- partículas (respingo e rastro), teto 4px no shader ---------- */
+const MAX_PART=420;
+const partPos=new Float32Array(MAX_PART*3),partDado=new Float32Array(MAX_PART*4);
+const particulas=[];
+function soltaParticula(x,y,z,vx,vy,vz,vida,tam,cor){
+  if(particulas.length>=MAX_PART)particulas.shift();
+  particulas.push({x,y,z,vx,vy,vz,vida,vidaMax:vida,tam,r:cor[0],g:cor[1]});
+}
+const vaoPart=gl.createVertexArray();
+const bufPartPos=gl.createBuffer(),bufPartDado=gl.createBuffer();
+gl.bindVertexArray(vaoPart);
+gl.bindBuffer(gl.ARRAY_BUFFER,bufPartPos);gl.bufferData(gl.ARRAY_BUFFER,partPos.byteLength,gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,bufPartDado);gl.bufferData(gl.ARRAY_BUFFER,partDado.byteLength,gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,0,0);
+gl.bindVertexArray(null);
+
+/* ---------- estado do jogo ---------- */
+const lontra={x:0,z:40,yaw:0,vel:0,mergulho:0,rolagem:0,arfagem:0};
+let peixes=[],estado="jogando",tempo=TEMPO_MAX,capturados=0,camYaw=0,tempoGlobal=0,rastroTimer=0;
+const teclas={};
+function novoPeixe(longe){
+  let x=0,z=0,tent=0;
+  do{const a=rnd()*Math.PI*2,r=8+rnd()*40;x=Math.cos(a)*r;z=Math.sin(a)*r/1.12;tent++;}
+  while(longe&&Math.hypot(x-lontra.x,z-lontra.z)<20&&tent<20);
+  const dc=Math.hypot(x,z*1.12);if(dc>40){x*=40/dc;z*=40/dc;} /* centro+órbita dentro do lago */
+  return{x,z,angulo:rnd()*Math.PI*2,vel:1.6+rnd()*1.6,fase:rnd()*Math.PI*2,raioGiro:5+rnd()*9,
+         cx:x,cz:z,salto:rnd()*6,escala:0.85+rnd()*0.45};
+}
+function reinicia(){
+  lontra.x=0;lontra.z=40;lontra.yaw=0;lontra.vel=0;lontra.mergulho=0;lontra.rolagem=0;
+  camYaw=0;capturados=0;tempo=TEMPO_MAX;estado="jogando";particulas.length=0;
+  peixes=[];for(let i=0;i<N_PEIXES;i++)peixes.push(novoPeixe(true));
+  document.getElementById("mensagem").style.display="none";
+  atualizaHUD();
+}
+function atualizaHUD(){
+  document.getElementById("hudPeixes").textContent=capturados+" / "+META;
+  document.getElementById("hudTempo").textContent=Math.max(0,Math.ceil(tempo))+"s";
+  document.getElementById("barraTempoFill").style.width=(Math.max(0,tempo)/TEMPO_MAX*100)+"%";
+}
+function fimDeJogo(venceu){
+  estado=venceu?"vitoria":"derrota";
+  document.getElementById("msgTitulo").textContent=venceu?"🏆 Barriga cheia!":"🌅 O sol baixou…";
+  document.getElementById("msgTexto").textContent=venceu
+    ?"Você pegou "+META+" peixes com "+Math.ceil(tempo)+"s de sobra. A lontra aprova."
+    :"Você pegou "+capturados+" de "+META+" peixes. Mergulhe com Espaço para dar o bote final.";
+  document.getElementById("mensagem").style.display="block";
+}
+
+/* ---------- entrada: teclado + toque ---------- */
+addEventListener("keydown",e=>{
+  if(e.repeat)return;
+  const k=e.key.toLowerCase();
+  if([" ","arrowup","arrowdown","arrowleft","arrowright"].includes(k))e.preventDefault();
+  teclas[k]=true;
+  if(k==="r")reinicia();
+});
+addEventListener("keyup",e=>{teclas[e.key.toLowerCase()]=false;});
+const limpaTeclas=()=>{for(const k in teclas)teclas[k]=false;};
+addEventListener("blur",limpaTeclas);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)limpaTeclas();});
+function ligaBotao(id,tecla){
+  const b=document.getElementById(id);
+  const liga=e=>{e.preventDefault();teclas[tecla]=true;b.classList.add("ativo");};
+  const desliga=e=>{e.preventDefault();teclas[tecla]=false;b.classList.remove("ativo");};
+  b.addEventListener("pointerdown",liga);
+  b.addEventListener("pointerup",desliga);
+  b.addEventListener("pointerleave",desliga);
+  b.addEventListener("pointercancel",desliga);
+}
+ligaBotao("btnEsq","a");ligaBotao("btnDir","d");ligaBotao("btnRapido","w");ligaBotao("btnMergulho"," ");
+document.getElementById("btnReiniciar").addEventListener("click",reinicia);
+
+/* ---------- física ----------
+   Referencial: câmera atrás da lontra olhando para a frente dela.
+   Frente = (-sin yaw, -cos yaw). Com yaw=0 a frente é -Z e +X é a
+   direita da tela. A aumenta yaw (frente inclina para -X = esquerda),
+   D diminui yaw (frente inclina para +X = direita). Testado no Node. */
+function atualiza(dt){
+  tempoGlobal+=dt;
+  if(estado!=="jogando"){lontra.vel*=Math.max(0,1-dt*1.6);}
+  else{
+    tempo-=dt;
+    if(tempo<=0){tempo=0;fimDeJogo(false);}
+    const esquerda=teclas["a"]||teclas["arrowleft"],direita=teclas["d"]||teclas["arrowright"];
+    const giro=1.55*(0.55+Math.min(1,Math.abs(lontra.vel)/9)*0.65);
+    if(esquerda)lontra.yaw+=giro*dt;
+    if(direita)lontra.yaw-=giro*dt;
+    const alvoRolagem=(esquerda?0.38:0)+(direita?-0.38:0);
+    lontra.rolagem+=(alvoRolagem-lontra.rolagem)*Math.min(1,dt*7);
+    const mergulhando=!!teclas[" "];
+    lontra.mergulho+=((mergulhando?1:0)-lontra.mergulho)*Math.min(1,dt*5.5);
+    let velAlvo=6.8;
+    if(teclas["w"]||teclas["arrowup"])velAlvo=11.5;
+    if(teclas["s"]||teclas["arrowdown"])velAlvo=3.2;
+    if(mergulhando)velAlvo+=3.4;
+    lontra.vel+=(velAlvo-lontra.vel)*Math.min(1,dt*(velAlvo>lontra.vel?1.15:2.2));
+  }
+  const fx=-Math.sin(lontra.yaw),fz=-Math.cos(lontra.yaw);
+  lontra.x+=fx*lontra.vel*dt;
+  lontra.z+=fz*lontra.vel*dt;
+  /* colisão com a margem: empurra de volta para o lago e freia */
+  const dCentro=Math.hypot(lontra.x,lontra.z*1.12);
+  if(dCentro>RAIO_LAGO-2.5){
+    const esc=(RAIO_LAGO-2.5)/dCentro;
+    lontra.x*=esc;lontra.z*=esc;lontra.vel*=0.55;
+  }
+  /* colisão com pedras da margem */
+  for(const p of pedras){
+    const dx=lontra.x-p.x,dz=lontra.z-p.z,d=Math.hypot(dx,dz),min=p.raio+0.9;
+    if(d<min&&d>0.001){lontra.x=p.x+dx/d*min;lontra.z=p.z+dz/d*min;lontra.vel*=0.6;}
+  }
+  lontra.arfagem=Math.sin(tempoGlobal*2.6)*0.05+lontra.mergulho*0.34-Math.max(0,lontra.vel-8)*0.012;
+  /* rastro de espuma atrás da lontra */
+  rastroTimer-=dt;
+  if(lontra.vel>3&&rastroTimer<=0){
+    rastroTimer=0.05;
+    soltaParticula(lontra.x-fx*1.7,0.10,lontra.z-fz*1.7,
+      (rnd()-0.5)*1.2,0.25+rnd()*0.5,(rnd()-0.5)*1.2,0.85,0.55,[0.92,0.97]);
+  }
+  /* peixes: nadam em círculo, fogem da lontra, saltam de vez em quando */
+  for(let i=0;i<peixes.length;i++){
+    const p=peixes[i];
+    p.angulo+=dt*p.vel/p.raioGiro;
+    let px=p.cx+Math.cos(p.angulo)*p.raioGiro;
+    let pz=p.cz+Math.sin(p.angulo)*p.raioGiro/1.12;
+    const dx=px-lontra.x,dz=pz-lontra.z,d=Math.hypot(dx,dz);
+    if(estado==="jogando"&&d<7&&lontra.mergulho<0.5){   /* foge se a lontra vem na superfície */
+      p.cx+=dx/(d||1)*dt*4.6;p.cz+=dz/(d||1)*dt*4.6;
+      const dc=Math.hypot(p.cx,p.cz*1.12);
+      if(dc>44){p.cx*=44/dc;p.cz*=44/dc;}
+      px=p.cx+Math.cos(p.angulo)*p.raioGiro;pz=p.cz+Math.sin(p.angulo)*p.raioGiro/1.12;
+    }
+    p.x=px;p.z=pz;p.salto-=dt;
+    if(p.salto<-0.9)p.salto=2.5+rnd()*5;
+    if(estado==="jogando"){
+      const alcance=1.9+lontra.mergulho*1.5;
+      if(Math.hypot(p.x-lontra.x,p.z-lontra.z)<alcance){
+        capturados++;
+        for(let k=0;k<16;k++)
+          soltaParticula(p.x,0.25,p.z,(rnd()-0.5)*3.4,1.6+rnd()*2.2,(rnd()-0.5)*3.4,0.7,0.7,[0.95,0.98]);
+        peixes[i]=novoPeixe(true);
+        atualizaHUD();
+        if(capturados>=META)fimDeJogo(true);
+      }
+    }
+  }
+  /* partículas */
+  for(let i=particulas.length-1;i>=0;i--){
+    const q=particulas[i];q.vida-=dt;
+    if(q.vida<=0){particulas.splice(i,1);continue;}
+    q.vy-=4.5*dt;q.x+=q.vx*dt;q.y+=q.vy*dt;q.z+=q.vz*dt;
+    if(q.y<0.05){q.y=0.05;q.vy=0;}
+  }
+  /* câmera atrás, seguindo o rumo com atraso suave */
+  let dif=lontra.yaw-camYaw;
+  while(dif>Math.PI)dif-=Math.PI*2;
+  while(dif<-Math.PI)dif+=Math.PI*2;
+  camYaw+=dif*Math.min(1,dt*3.2);
+  if(estado==="jogando")atualizaHUD();
+}
+
+/* ---------- desenho ---------- */
+let vpAtual=null,camPos=[0,7,54];
+function usaLuz(prog,vento,alpha,brilho){
+  gl.useProgram(prog.prog);
+  gl.uniformMatrix4fv(prog.u.uMVP,false,vpAtual);
+  gl.uniform3fv(prog.u.uSol,SOL);
+  gl.uniform3fv(prog.u.uCam,camPos);
+  gl.uniform3fv(prog.u.uNevoa,COR_NEVOA);
+  gl.uniform1f(prog.u.uTempo,tempoGlobal);
+  gl.uniform1f(prog.u.uVento,vento);
+  gl.uniform1f(prog.u.uAlpha,alpha);
+  gl.uniform1f(prog.u.uBrilho,brilho);
+}
+const IDENTIDADE=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+function desenhaMalha(malha,modelo){
+  gl.uniformMatrix4fv(progLuz.u.uModelo,false,modelo||IDENTIDADE);
+  gl.bindVertexArray(malha.vao);
+  gl.drawArrays(gl.TRIANGLES,0,malha.n);
+}
+function desenhaInstanciado(inst){
+  gl.bindVertexArray(inst.vao);
+  gl.drawArraysInstanced(gl.TRIANGLES,0,inst.n,inst.inst);
+}
+function desenhaParte(parte,x,y,z,guinada,arfagem,rolagem,sx,sy,sz){
+  desenhaMalha(parte,matrizModelo(x,y,z,guinada,arfagem,rolagem,sx,sy,sz));
+}
+function desenhaLontra(){
+  const t=tempoGlobal,bob=Math.sin(t*2.6)*0.07;
+  const y=0.18+bob-lontra.mergulho*0.85;
+  const yaw=lontra.yaw,ar=lontra.arfagem,ro=lontra.rolagem;
+  const fx=-Math.sin(yaw),fz=-Math.cos(yaw),rx=Math.cos(yaw),rz=-Math.sin(yaw);
+  const P=(frente,lado,altura)=>[lontra.x+fx*frente+rx*lado,y+altura,lontra.z+fz*frente+rz*lado];
+  /* sombra de contato sobre a água */
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  usaLuz(progLuz,0,0.34,0);
+  desenhaParte(pSombra,lontra.x+0.7,0.045,lontra.z+0.45,0,0,0,2.3,1,3.1);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  usaLuz(progLuz,0,1,0.35);
+  let p=P(0,0,0);        desenhaParte(pCorpo,p[0],p[1],p[2],yaw,ar,ro,0.62,0.52,1.35);
+  p=P(0.12,0,-0.30);     desenhaParte(pBarriga,p[0],p[1],p[2],yaw,ar,ro,0.50,0.36,1.05);
+  p=P(1.42,0,0.34);      desenhaParte(pCabeca,p[0],p[1],p[2],yaw,ar*0.7,ro,0.52,0.46,0.55);
+  p=P(1.86,0,0.20);      desenhaParte(pFocinho,p[0],p[1],p[2],yaw,ar*0.7,ro,0.34,0.26,0.34);
+  p=P(2.14,0,0.30);      desenhaParte(pNariz,p[0],p[1],p[2],yaw,0,ro,0.13,0.09,0.10);
+  for(const lado of[-1,1]){
+    p=P(1.66,lado*0.30,0.52); desenhaParte(pOlho,p[0],p[1],p[2],yaw,0,ro,0.075,0.075,0.075);
+    p=P(1.30,lado*0.44,0.66); desenhaParte(pOrelha,p[0],p[1],p[2],yaw,0,ro+lado*0.4,0.16,0.16,0.08);
+    /* patas remando em oposição */
+    const remo=Math.sin(t*7.5+(lado>0?0:Math.PI))*(0.35+Math.min(0.5,lontra.vel*0.04));
+    p=P(0.78,lado*0.58,-0.28); desenhaParte(pPata,p[0],p[1]+Math.sin(t*7.5+(lado>0?0:Math.PI))*0.10,p[2],yaw,remo,ro+lado*0.5,0.20,0.14,0.46);
+    p=P(-0.85,lado*0.56,-0.26);desenhaParte(pPata,p[0],p[1]-Math.sin(t*7.5+(lado>0?0:Math.PI))*0.10,p[2],yaw,-remo,ro+lado*0.55,0.24,0.15,0.55);
+  }
+  /* cauda em dois segmentos ondulando */
+  const onda=Math.sin(t*5.2)*0.30;
+  p=P(-1.85,Math.sin(t*5.2)*0.16,0.02);
+  desenhaParte(pCauda,p[0],p[1],p[2],yaw+onda*0.6,ar*0.6,ro,0.30,0.26,1.15);
+  p=P(-2.85,Math.sin(t*5.2-0.9)*0.34,-0.02);
+  desenhaParte(pCauda,p[0],p[1],p[2],yaw+onda,ar*0.6,ro,0.20,0.17,0.95);
+}
+function desenhaPeixes(){
+  /* anéis na água marcando onde os peixes estão */
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  usaLuz(progLuz,0,0.30,0);
+  for(const p of peixes){
+    const pulso=1+Math.sin(tempoGlobal*3+p.fase)*0.22;
+    desenhaParte(pAnel,p.x,0.05,p.z,0,0,0,1.15*pulso,1,1.15*pulso);
+  }
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  usaLuz(progLuz,0,1,0.55);
+  for(const p of peixes){
+    const saltando=p.salto<0;
+    const prog=saltando?Math.min(1,-p.salto/0.9):0;
+    const altura=saltando?Math.sin(prog*Math.PI)*1.15:-0.16+Math.sin(tempoGlobal*2.2+p.fase)*0.05;
+    const guinada=Math.atan2(Math.sin(p.angulo),-Math.cos(p.angulo)/1.12);
+    const arf=saltando?(prog-0.5)*-1.5:0;
+    const e=p.escala;
+    desenhaParte(pPeixeCorpo,p.x,altura,p.z,guinada,arf,0,0.30*e,0.34*e,0.78*e);
+    desenhaParte(pPeixeBarriga,p.x,altura-0.13*e,p.z,guinada,arf,0,0.24*e,0.22*e,0.62*e);
+    const fx=-Math.sin(guinada),fz=-Math.cos(guinada);
+    const abano=Math.sin(tempoGlobal*11+p.fase)*0.45;
+    desenhaParte(pPeixeCauda,p.x-fx*0.95*e,altura,p.z-fz*0.95*e,guinada+abano,Math.PI/2+arf,0,0.42*e,0.75*e,0.10*e);
+    desenhaParte(pPeixeBarbatana,p.x,altura+0.36*e,p.z,guinada,arf,0,0.07*e,0.34*e,0.34*e);
+    for(const lado of[-1,1]){
+      const rx=Math.cos(guinada),rz=-Math.sin(guinada);
+      desenhaParte(pOlho,p.x+fx*0.52*e+rx*lado*0.20*e,altura+0.10*e,p.z+fz*0.52*e+rz*lado*0.20*e,0,0,0,0.06*e,0.06*e,0.06*e);
+    }
+  }
+}
+function redimensiona(){
+  const dpr=Math.min(2,devicePixelRatio||1);
+  canvas.width=Math.floor(innerWidth*dpr);canvas.height=Math.floor(innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener("resize",redimensiona);redimensiona();
+let ultimo=performance.now();
+function quadro(agora){
+  requestAnimationFrame(quadro);
+  let dt=Math.min(0.05,(agora-ultimo)/1000);ultimo=agora;
+  if(document.hidden)return;
+  atualiza(dt);
+  const asp=canvas.width/canvas.height;
+  const fov=asp<1?1.25:1.02;
+  const cfx=-Math.sin(camYaw),cfz=-Math.cos(camYaw);
+  camPos=[lontra.x-cfx*13.5,6.8,lontra.z-cfz*13.5];
+  const alvo=[lontra.x+cfx*7,0.6,lontra.z+cfz*7];
+  vpAtual=multiplica(perspectiva(fov,asp,0.3,520),olharPara(camPos,alvo,[0,1,0]));
+  gl.clearColor(COR_NEVOA[0],COR_NEVOA[1],COR_NEVOA[2],1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+  /* céu primeiro, sem escrever profundidade */
+  gl.depthMask(false);gl.disable(gl.CULL_FACE);
+  gl.useProgram(progCeu.prog);
+  const solDir=[camPos[0]+SOL[0]*300,camPos[1]+SOL[1]*300,camPos[2]+SOL[2]*300];
+  const clip=(()=>{const m=vpAtual;const w=m[3]*solDir[0]+m[7]*solDir[1]+m[11]*solDir[2]+m[15];
+    return[(m[0]*solDir[0]+m[4]*solDir[1]+m[8]*solDir[2]+m[12])/w,
+           (m[1]*solDir[0]+m[5]*solDir[1]+m[9]*solDir[2]+m[13])/w,w];})();
+  gl.uniform3f(progCeu.u.uSolTela,clip[0]*0.5+0.5,clip[1]*0.5+0.5,clip[2]>0?1:0);
+  gl.uniform1f(progCeu.u.uAsp,asp);
+  gl.bindVertexArray(vaoCeu);gl.drawArrays(gl.TRIANGLES,0,3);
+  gl.depthMask(true);gl.enable(gl.CULL_FACE);
+  /* mundo */
+  usaLuz(progLuz,0,1,0.08);
+  desenhaMalha(malhaTerreno);
+  desenhaMalha(malhaPedras);
+  usaLuz(progLuz,0,1,0);
+  gl.disable(gl.CULL_FACE);desenhaMalha(malhaNuvens);gl.enable(gl.CULL_FACE);
+  /* instanciados fora da rota */
+  usaLuz(progInst,0.10,1,0.05);
+  desenhaInstanciado(instPinheiros);
+  usaLuz(progInst,0.16,1,0);
+  gl.disable(gl.CULL_FACE);
+  desenhaInstanciado(instGrama);
+  desenhaInstanciado(instFlores);
+  gl.enable(gl.CULL_FACE);
+  usaLuz(progInst,0,1,0.10);
+  desenhaInstanciado(instRochas);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  usaLuz(progInst,0,0.30,0);
+  desenhaInstanciado(instSombras);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  /* água transparente por cima do leito */
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  gl.useProgram(progAgua.prog);
+  gl.uniformMatrix4fv(progAgua.u.uMVP,false,vpAtual);
+  gl.uniform3fv(progAgua.u.uSol,SOL);gl.uniform3fv(progAgua.u.uCam,camPos);
+  gl.uniform3fv(progAgua.u.uNevoa,COR_NEVOA);gl.uniform1f(progAgua.u.uTempo,tempoGlobal);
+  gl.bindVertexArray(malhaAgua.vao);gl.drawArrays(gl.TRIANGLES,0,malhaAgua.n);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  /* atores */
+  desenhaPeixes();
+  desenhaLontra();
+  /* partículas */
+  if(particulas.length){
+    for(let i=0;i<particulas.length;i++){
+      const q=particulas[i];
+      partPos[i*3]=q.x;partPos[i*3+1]=q.y;partPos[i*3+2]=q.z;
+      partDado[i*4]=q.tam;partDado[i*4+1]=q.vida/q.vidaMax;partDado[i*4+2]=q.r;partDado[i*4+3]=q.g;
+    }
+    gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+    gl.useProgram(progPart.prog);
+    gl.uniformMatrix4fv(progPart.u.uMVP,false,vpAtual);
+    gl.bindVertexArray(vaoPart);
+    gl.bindBuffer(gl.ARRAY_BUFFER,bufPartPos);gl.bufferSubData(gl.ARRAY_BUFFER,0,partPos.subarray(0,particulas.length*3));
+    gl.bindBuffer(gl.ARRAY_BUFFER,bufPartDado);gl.bufferSubData(gl.ARRAY_BUFFER,0,partDado.subarray(0,particulas.length*4));
+    gl.drawArrays(gl.POINTS,0,particulas.length);
+    gl.depthMask(true);gl.disable(gl.BLEND);
+  }
+  gl.bindVertexArray(null);
+}
+reinicia();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ponte ou Cai — construa e teste a carga</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #173a4d; color: #f4f8fa; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: center; padding: 12px 18px; background: #0f2c3c; }
+  h1 { font-size: 21px; margin: 0; letter-spacing: .2px; }
+  .placar { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 15px; }
+  .placar b { color: #ffd166; font-variant-numeric: tabular-nums; }
+  main { padding: 14px; }
+  canvas { display: block; width: 100%; max-width: 1080px; margin: 0 auto; aspect-ratio: 16 / 9; background: #bfe6f2; border-radius: 14px; touch-action: none; cursor: pointer; }
+  footer { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 4px 18px 18px; max-width: 1108px; margin: 0 auto; }
+  button { font: inherit; font-weight: 700; border: 0; border-radius: 10px; padding: 11px 18px; background: #ffd166; color: #173a4d; cursor: pointer; }
+  button.secundario { background: #2a5a74; color: #f4f8fa; }
+  button[aria-pressed="true"] { background: #ef6f6c; color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, canvas:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  #mensagem { flex: 1 1 260px; margin: 0; font-size: 15px; line-height: 1.45; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🌉 Ponte ou Cai</h1>
+  <div class="placar" aria-live="polite">
+    <span>Nível <b id="nivel">1/3</b></span>
+    <span>Orçamento <b id="orcamento">0</b></span>
+    <span>Carga do carro <b id="carga">leve</b></span>
+    <span>Tentativas <b id="tentativas">3</b></span>
+    <span>Pontos <b id="pontos">0</b></span>
+  </div>
+</header>
+<main>
+  <canvas id="cena" width="960" height="540" tabindex="0" role="img"
+    aria-label="Desfiladeiro com rio embaixo. Clique em dois nós para ligar uma viga entre eles e depois teste a carga com o carro."></canvas>
+</main>
+<footer>
+  <button id="btn-testar" type="button">▶ Testar carga (T)</button>
+  <button id="btn-apagar" class="secundario" type="button" aria-pressed="false">Apagar viga (E)</button>
+  <button id="btn-desfazer" class="secundario" type="button">Desfazer (Z)</button>
+  <button id="btn-reiniciar" class="secundario" type="button">Reiniciar nível (R)</button>
+  <p id="mensagem">Clique num nó e depois noutro para ligar uma viga. Diagonais aguentam muito mais que viga reta sozinha — reforce e teste!</p>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const ctx = canvas.getContext("2d");
+const W = 960, H = 540, DECK_Y = 310, COLS = 9, X0 = 150, X1 = 810;
+const LINHAS_Y = [228, DECK_Y, 392];
+const reduzMovimento = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const NIVEIS = [
+  { orcamento: 520, massa: 1.0, nomeCarga: "leve" },
+  { orcamento: 495, massa: 1.6, nomeCarga: "média" },
+  { orcamento: 470, massa: 2.05, nomeCarga: "pesada!" }
+];
+let nivel = 0, pontos = 0, tentativas = 3;
+let nos = [], vigas = [], historico = [];
+let modo = "construir"; // construir | testando | venceu | caiu | fim
+let selecionado = -1, modoApagar = false, tempoTeste = 0, aviso = "";
+let carro = { x: 70, y: DECK_Y - 16, vx: 0, vy: 0, raio: 15, angulo: 0 };
+let ultimoTs = 0;
+
+function idNo(col, lin) { return lin * COLS + col; }
+function criarNos() {
+  nos = [];
+  for (let lin = 0; lin < 3; lin++)
+    for (let col = 0; col < COLS; col++) {
+      const x = X0 + (X1 - X0) * col / (COLS - 1), y = LINHAS_Y[lin];
+      nos.push({ x, y, px: x, py: y, ox: x, oy: y, lin, fixo: col === 0 || col === COLS - 1 });
+    }
+}
+function custoViga(a, b) {
+  return Math.round(Math.hypot(nos[a].ox - nos[b].ox, nos[a].oy - nos[b].oy) / 6);
+}
+function gasto() { return vigas.reduce((s, v) => s + v.custo, 0); }
+function existeViga(a, b) { return vigas.some(v => (v.a === a && v.b === b) || (v.a === b && v.b === a)); }
+function adicionarViga(a, b, registrar) {
+  if (a === b || existeViga(a, b)) return false;
+  const dist = Math.hypot(nos[a].ox - nos[b].ox, nos[a].oy - nos[b].oy);
+  if (dist > 230) { if (registrar) dizer("Viga longa demais — ligue nós mais perto."); return false; }
+  const custo = custoViga(a, b);
+  if (gasto() + custo > NIVEIS[nivel].orcamento) { if (registrar) dizer("Sem orçamento pra essa viga. Apague outra ou use uma mais curta."); return false; }
+  vigas.push({ a, b, repouso: dist, custo, tensao: 0, quebrada: false, tabuleiro: nos[a].lin === 1 && nos[b].lin === 1 });
+  if (registrar) historico.push({ tipo: "add", a, b });
+  return true;
+}
+function ponteInicial() {
+  vigas = []; historico = [];
+  for (let c = 0; c < COLS - 1; c++) adicionarViga(idNo(c, 1), idNo(c + 1, 1), false); // tabuleiro
+  for (let c = 1; c < COLS - 2; c++) adicionarViga(idNo(c, 2), idNo(c + 1, 2), false); // corda de baixo
+  for (const c of [2, 4, 6]) adicionarViga(idNo(c, 1), idNo(c, 2), false); // montantes
+  adicionarViga(idNo(1, 2), idNo(2, 1), false); // diagonais (poucas de propósito)
+  adicionarViga(idNo(3, 2), idNo(4, 1), false);
+  adicionarViga(idNo(5, 2), idNo(4, 1), false);
+  adicionarViga(idNo(7, 2), idNo(6, 1), false);
+  adicionarViga(idNo(0, 2), idNo(1, 1), false);
+  adicionarViga(idNo(8, 2), idNo(7, 1), false);
+  adicionarViga(idNo(0, 0), idNo(2, 1), false); // cabos das torres
+  adicionarViga(idNo(8, 0), idNo(6, 1), false);
+}
+function dizer(texto) { aviso = texto; document.getElementById("mensagem").textContent = texto; }
+function atualizarPlacar() {
+  document.getElementById("nivel").textContent = (nivel + 1) + "/3";
+  document.getElementById("orcamento").textContent = (NIVEIS[nivel].orcamento - gasto()) + " restantes";
+  document.getElementById("carga").textContent = NIVEIS[nivel].nomeCarga;
+  document.getElementById("tentativas").textContent = tentativas;
+  document.getElementById("pontos").textContent = pontos;
+  document.getElementById("btn-testar").disabled = modo === "testando";
+}
+function reiniciarNivel(manterPontos) {
+  criarNos(); ponteInicial();
+  modo = "construir"; selecionado = -1; tempoTeste = 0;
+  carro = { x: 70, y: DECK_Y - 16, vx: 0, vy: 0, raio: 15, angulo: 0 };
+  if (!manterPontos) { /* pontos ficam; quem zera é o jogo inteiro */ }
+  atualizarPlacar();
+}
+function comecarTeste() {
+  if (modo === "testando") return;
+  if (modo === "fim") { nivel = 0; pontos = 0; tentativas = 3; reiniciarNivel(true); }
+  criarNos();
+  vigas.forEach(v => { v.quebrada = false; v.tensao = 0; });
+  carro = { x: 70, y: DECK_Y - 16, vx: 0, vy: 0, raio: 15, angulo: 0 };
+  modo = "testando"; tempoTeste = 0; selecionado = -1;
+  dizer("Testando… viga vermelha é viga no limite!");
+  atualizarPlacar();
+}
+function passoFisica(dt) {
+  const grav = 900, massa = NIVEIS[nivel].massa;
+  tempoTeste += dt;
+  // nós livres caem (verlet)
+  for (const n of nos) {
+    if (n.fixo) continue;
+    const vx = (n.x - n.px) * 0.985, vy = (n.y - n.py) * 0.985;
+    n.px = n.x; n.py = n.y;
+    n.x += vx; n.y += vy + grav * dt * dt;
+  }
+  // carro: motor empurra pra direita, gravidade puxa
+  carro.vx += (165 - carro.vx) * Math.min(1, dt * 2.2);
+  carro.vy += grav * dt;
+  carro.x += carro.vx * dt; carro.y += carro.vy * dt;
+  // restrições das vigas + tensão/quebra
+  for (let iter = 0; iter < 10; iter++) {
+    for (const v of vigas) {
+      if (v.quebrada) continue;
+      const A = nos[v.a], B = nos[v.b];
+      let dx = B.x - A.x, dy = B.y - A.y;
+      const dist = Math.hypot(dx, dy) || 0.001;
+      const dif = (dist - v.repouso) / dist * 0.42;
+      if (iter === 0) v.tensao = Math.abs(dist - v.repouso) / v.repouso;
+      if (!A.fixo) { A.x += dx * dif * (B.fixo ? 1 : 0.5); A.y += dy * dif * (B.fixo ? 1 : 0.5); }
+      if (!B.fixo) { B.x -= dx * dif * (A.fixo ? 1 : 0.5); B.y -= dy * dif * (A.fixo ? 1 : 0.5); }
+    }
+    colidirCarro(massa);
+  }
+  for (const v of vigas) if (!v.quebrada && v.tensao > 0.118) v.quebrada = true;
+  carro.angulo += carro.vx * dt / carro.raio;
+  if (carro.x > 895 && carro.y < DECK_Y + 30) vencer();
+  else if (carro.y > 470) cair();
+  else if (tempoTeste > 25) cair();
+}
+function colidirCarro(massa) {
+  // chão dos penhascos
+  if ((carro.x < X0 + 4 || carro.x > X1 - 4) && carro.y > DECK_Y - carro.raio) {
+    carro.y = DECK_Y - carro.raio; carro.vy = Math.min(carro.vy, 0);
+  }
+  // só o tabuleiro apoia o carro: apoio vertical e peso jogado nos dois nós da viga
+  for (const v of vigas) {
+    if (v.quebrada || !v.tabuleiro) continue;
+    const A = nos[v.a], B = nos[v.b];
+    if (carro.x < Math.min(A.x, B.x) - 6 || carro.x > Math.max(A.x, B.x) + 6) continue;
+    const t = Math.max(0, Math.min(1, (carro.x - A.x) / ((B.x - A.x) || 1)));
+    const cy = A.y + (B.y - A.y) * t;
+    if (carro.y > cy - carro.raio - 14 && carro.y < cy + 6) {
+      carro.y = cy - carro.raio - 2;
+      carro.vy = Math.min(carro.vy, 0);
+      const peso = 0.34 * massa;
+      if (!A.fixo) A.y += peso * (1 - t);
+      if (!B.fixo) B.y += peso * t;
+    }
+  }
+}
+function vencer() {
+  const bonus = NIVEIS[nivel].orcamento - gasto();
+  pontos += 300 + bonus;
+  if (nivel === 2) {
+    modo = "fim";
+    dizer("🏆 Você venceu os 3 níveis com " + pontos + " pontos! Aperte Testar pra jogar de novo.");
+  } else {
+    nivel++; tentativas = 3; reiniciarNivel(true);
+    dizer("🎉 Atravessou! +" + (300 + bonus) + " pontos. Nível " + (nivel + 1) + ": carro mais pesado, reforce a ponte.");
+    return;
+  }
+  atualizarPlacar();
+}
+function cair() {
+  tentativas--;
+  if (tentativas <= 0) {
+    modo = "fim";
+    dizer("💥 Acabaram as tentativas no nível " + (nivel + 1) + ". Aperte Testar pra recomeçar do nível 1.");
+  } else {
+    modo = "caiu";
+    dizer("💥 Caiu! Restam " + tentativas + " tentativa(s). Reforce onde a viga ficou vermelha e teste de novo.");
+    setTimeout(() => { if (modo === "caiu") { criarNos(); vigas.forEach(v => v.quebrada = false); carro = { x: 70, y: DECK_Y - 16, vx: 0, vy: 0, raio: 15, angulo: 0 }; modo = "construir"; atualizarPlacar(); } }, reduzMovimento ? 200 : 1400);
+  }
+  atualizarPlacar();
+}
+function corTensao(t) {
+  if (modo !== "testando") return "#8a5a33";
+  if (t > 0.07) return "#d64541";
+  if (t > 0.04) return "#e8a13a";
+  return "#5d8a4a";
+}
+function desenhar() {
+  ctx.clearRect(0, 0, W, H);
+  const ceu = ctx.createLinearGradient(0, 0, 0, H);
+  ceu.addColorStop(0, "#a8dcf0"); ceu.addColorStop(0.65, "#dff3e8"); ceu.addColorStop(1, "#f7ecc8");
+  ctx.fillStyle = ceu; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.arc(872, 66, 34, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  for (const [x, y, s] of [[180, 70, 1], [470, 48, 0.8], [700, 92, 0.65]]) {
+    ctx.beginPath();
+    ctx.arc(x, y, 24 * s, 0, 7); ctx.arc(x + 30 * s, y + 4 * s, 19 * s, 0, 7); ctx.arc(x - 30 * s, y + 5 * s, 17 * s, 0, 7);
+    ctx.fill();
+  }
+  // rio
+  ctx.fillStyle = "#3d9db8"; ctx.fillRect(0, 486, W, 54);
+  ctx.strokeStyle = "#bfe9f4"; ctx.lineWidth = 3;
+  for (let i = 0; i < 7; i++) {
+    ctx.beginPath();
+    ctx.arc(90 + i * 135, 508 + (i % 2) * 14, 26, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+  }
+  // penhascos
+  for (const lado of [0, 1]) {
+    const x = lado === 0 ? 0 : X1;
+    ctx.fillStyle = "#9c6b4a";
+    ctx.beginPath();
+    ctx.moveTo(x, DECK_Y);
+    ctx.lineTo(x + (lado === 0 ? X0 : W - X1), DECK_Y);
+    ctx.lineTo(x + (lado === 0 ? X0 - 34 : 34), 500);
+    ctx.lineTo(x, 500); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#7fae56"; ctx.fillRect(x, DECK_Y - 14, lado === 0 ? X0 : W - X1, 14);
+    ctx.fillStyle = "#5d8a4a";
+    for (let i = 0; i < 4; i++) ctx.fillRect(x + 18 + i * 34, DECK_Y - 26, 5, 13);
+  }
+  // bandeira da chegada
+  ctx.strokeStyle = "#173a4d"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(898, DECK_Y); ctx.lineTo(898, DECK_Y - 74); ctx.stroke();
+  ctx.fillStyle = "#ef6f6c";
+  ctx.beginPath(); ctx.moveTo(898, DECK_Y - 74); ctx.lineTo(936, DECK_Y - 60); ctx.lineTo(898, DECK_Y - 46); ctx.closePath(); ctx.fill();
+  // torres dos cabos
+  ctx.fillStyle = "#7a4a2b";
+  ctx.fillRect(X0 - 7, LINHAS_Y[0], 14, DECK_Y - LINHAS_Y[0]);
+  ctx.fillRect(X1 - 7, LINHAS_Y[0], 14, DECK_Y - LINHAS_Y[0]);
+  // vigas
+  ctx.lineCap = "round";
+  for (const v of vigas) {
+    if (v.quebrada) continue;
+    const A = nos[v.a], B = nos[v.b];
+    ctx.strokeStyle = corTensao(v.tensao); ctx.lineWidth = 9;
+    ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(A.x, A.y - 2); ctx.lineTo(B.x, B.y - 2); ctx.stroke();
+  }
+  // nós (só no modo construir, pra não poluir o teste)
+  if (modo === "construir" || modo === "caiu") {
+    nos.forEach((n, i) => {
+      ctx.fillStyle = i === selecionado ? "#ef6f6c" : (n.fixo ? "#173a4d" : "#ffffff");
+      ctx.strokeStyle = "#173a4d"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(n.ox, n.oy, i === selecionado ? 11 : 8, 0, 7); ctx.fill(); ctx.stroke();
+    });
+    if (selecionado >= 0) {
+      ctx.fillStyle = "#173a4d"; ctx.font = "700 17px system-ui"; ctx.textAlign = "center";
+      ctx.fillText("agora clique no segundo nó", W / 2, 44);
+    }
+  }
+  desenharCarro();
+}
+function desenharCarro() {
+  const { x, y } = carro;
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = "#e4572e";
+  ctx.beginPath(); ctx.roundRect(-34, -26, 68, 24, 8); ctx.fill();
+  ctx.fillStyle = "#f2a03d";
+  ctx.beginPath(); ctx.roundRect(-20, -44, 38, 22, 8); ctx.fill();
+  ctx.fillStyle = "#cdeef7"; ctx.fillRect(-14, -40, 13, 14); ctx.fillRect(3, -40, 13, 14);
+  for (const wx of [-20, 20]) {
+    ctx.save(); ctx.translate(wx, 0); ctx.rotate(carro.angulo);
+    ctx.fillStyle = "#22303a"; ctx.beginPath(); ctx.arc(0, 0, 11, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#f4f8fa"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(-8, 0); ctx.lineTo(8, 0); ctx.moveTo(0, -8); ctx.lineTo(0, 8); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function loop(ts) {
+  requestAnimationFrame(loop);
+  if (document.hidden) { ultimoTs = ts; return; }
+  const dt = Math.min(0.05, (ts - ultimoTs) / 1000 || 0.016);
+  ultimoTs = ts;
+  if (modo === "testando") {
+    const sub = 4;
+    for (let i = 0; i < sub; i++) if (modo === "testando") passoFisica(dt / sub);
+  }
+  desenhar();
+}
+function posicaoNoEvento(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+canvas.addEventListener("pointerdown", e => {
+  if (modo !== "construir") return;
+  const p = posicaoNoEvento(e);
+  if (modoApagar) {
+    let melhor = -1, melhorDist = 22;
+    vigas.forEach((v, i) => {
+      const A = nos[v.a], B = nos[v.b];
+      const mx = (A.ox + B.ox) / 2, my = (A.oy + B.oy) / 2;
+      const d = Math.hypot(p.x - mx, p.y - my);
+      if (d < melhorDist) { melhorDist = d; melhor = i; }
+    });
+    if (melhor >= 0) {
+      const [removida] = vigas.splice(melhor, 1);
+      historico.push({ tipo: "del", viga: removida });
+      dizer("Viga apagada, orçamento devolvido.");
+      atualizarPlacar();
+    }
+    return;
+  }
+  let perto = -1, melhorDist = 30;
+  nos.forEach((n, i) => {
+    const d = Math.hypot(p.x - n.ox, p.y - n.oy);
+    if (d < melhorDist) { melhorDist = d; perto = i; }
+  });
+  if (perto < 0) { selecionado = -1; return; }
+  if (selecionado < 0) { selecionado = perto; return; }
+  if (adicionarViga(selecionado, perto, true)) dizer("Viga ligada! Continue reforçando ou aperte Testar carga.");
+  selecionado = -1;
+  atualizarPlacar();
+});
+function desfazer() {
+  if (modo !== "construir") return;
+  const h = historico.pop();
+  if (!h) { dizer("Nada pra desfazer."); return; }
+  if (h.tipo === "add") vigas = vigas.filter(v => !((v.a === h.a && v.b === h.b) || (v.a === h.b && v.b === h.a)));
+  else vigas.push(h.viga);
+  atualizarPlacar();
+}
+document.getElementById("btn-testar").addEventListener("click", comecarTeste);
+document.getElementById("btn-desfazer").addEventListener("click", desfazer);
+document.getElementById("btn-reiniciar").addEventListener("click", () => { reiniciarNivel(true); dizer("Nível reiniciado com a ponte inicial."); });
+const btnApagar = document.getElementById("btn-apagar");
+function alternarApagar() {
+  modoApagar = !modoApagar;
+  btnApagar.setAttribute("aria-pressed", String(modoApagar));
+  dizer(modoApagar ? "Modo apagar: clique no meio de uma viga pra removê-la." : "Modo construir: clique em dois nós.");
+}
+btnApagar.addEventListener("click", alternarApagar);
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "t") comecarTeste();
+  else if (k === "e") alternarApagar();
+  else if (k === "z") desfazer();
+  else if (k === "r") { reiniciarNivel(true); dizer("Nível reiniciado com a ponte inicial."); }
+});
+addEventListener("resize", desenhar);
+reiniciarNivel(true);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

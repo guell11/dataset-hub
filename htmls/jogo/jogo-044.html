@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ponte de tábuas — manda o carrinho</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#cdeeda;color:#173b3a}
+  .topbar{background:#0f5e63;color:#fff8e6;padding:14px 20px 12px;display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;justify-content:space-between}
+  .topbar h1{margin:0;font-size:clamp(26px,4vw,38px);font-weight:900;letter-spacing:-.02em;line-height:1}
+  .topbar h1 span{color:#ffd166}
+  .topbar p{margin:5px 0 0;max-width:620px;font-size:15px;line-height:1.35;color:#e6f6ef}
+  .hud{display:flex;gap:8px;flex-wrap:wrap}
+  .chip{background:#fff3d6;color:#173b3a;border-radius:14px;padding:8px 13px;font-weight:800;font-size:14px;box-shadow:0 3px 0 #0a4247}
+  .chip b{color:#c7512c}
+  .stage{padding:14px 14px 4px;display:flex;justify-content:center}
+  canvas{width:min(920px,100%);height:auto;display:block;border-radius:22px;box-shadow:0 10px 28px #7fb99a;cursor:pointer;background:#8ed8f2}
+  canvas:focus-visible,button:focus-visible{outline:4px solid #ff8c42;outline-offset:3px}
+  .controls{max-width:920px;margin:0 auto;padding:10px 14px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .btn{border:0;border-radius:16px;padding:12px 18px;font:inherit;font-weight:900;font-size:15px;cursor:pointer;box-shadow:0 4px 0 #9a5a2e}
+  .btn:active{transform:translateY(2px);box-shadow:0 2px 0 #9a5a2e}
+  .primary{background:#ff8c42;color:#3d1d05}
+  .ghostbtn{background:#fff8e6;color:#0f5e63;box-shadow:0 4px 0 #b9a77e}
+  #msg{flex:1 1 260px;margin:0;background:#fff8e6;border-radius:14px;padding:11px 14px;font-weight:700;font-size:15px}
+  @media (prefers-reduced-motion:reduce){.btn:active{transform:none}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>Ponte de <span>tábuas</span></h1>
+    <p>Clica numa coluna pra subir a tábua: 1, 2, 3, tira. Passa das pedras, sem degrau maior que 1 e sem gastar madeira demais. Aí manda o carrinho. Teclado: setas, Espaço sobe, Enter manda.</p>
+  </div>
+  <div class="hud" aria-label="Placar">
+    <span class="chip" id="hudLevel">Nível 1/3</span>
+    <span class="chip" id="hudLives">Tentativas <b>●●●</b></span>
+    <span class="chip" id="hudWood">Madeira 0/11</span>
+  </div>
+</header>
+<main class="stage">
+  <canvas id="gameCanvas" width="960" height="540" tabindex="0" role="img" aria-label="Rio com pedras entre duas margens. Clique nas colunas para colocar tábuas e montar a ponte para o carrinho de maçãs atravessar."></canvas>
+</main>
+<footer class="controls">
+  <button class="btn primary" id="btnSend" type="button">Mandar o carrinho</button>
+  <button class="btn ghostbtn" id="btnClear" type="button">Limpar tábuas</button>
+  <button class="btn ghostbtn" id="btnRestart" type="button">Reiniciar</button>
+  <p id="msg" aria-live="polite">Monta a ponte e manda ver.</p>
+</footer>
+<script>
+"use strict";
+const W = 960, H = 540;
+const RIVER_LEFT = 190, RIVER_RIGHT = 770, BANK_Y = 360, WATER_Y = 432;
+const LEVELS = [
+  {name:"Riacho manso", cols:7, min:[1,1,2,2,2,1,1], budget:11, speed:150},
+  {name:"Pedra no meio", cols:8, min:[1,2,2,3,3,2,2,1], budget:17, speed:185},
+  {name:"Rio teimoso", cols:9, min:[2,2,3,3,2,2,3,2,1], budget:21, speed:220}
+];
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+const msgEl = document.getElementById("msg");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let levelIndex = 0, lives = 3, phase = "build", cursorCol = 0;
+let heights = [], cartX = 92, cartY = BANK_Y, cartAngle = 0, cartVy = 0;
+let failCol = -1, phaseTimer = 0, lastTime = 0, rafId = 0, elapsed = 0;
+let splashed = false, particles = [];
+
+function level(){ return LEVELS[levelIndex]; }
+function colWidth(){ return (RIVER_RIGHT - RIVER_LEFT) / level().cols; }
+function colCenter(i){ return RIVER_LEFT + colWidth() * (i + 0.5); }
+function plankY(h){ return BANK_Y - (h - 1) * 42; }
+function woodUsed(){ return heights.reduce((a,b)=>a+b,0); }
+function woodBudget(){ return level().budget; }
+function setMessage(t){ msgEl.textContent = t; }
+function syncHud(){
+  document.getElementById("hudLevel").textContent = "Nível " + (levelIndex+1) + "/3 · " + level().name;
+  document.getElementById("hudLives").innerHTML = "Tentativas <b>" + "●".repeat(Math.max(0,lives)) + "○".repeat(Math.max(0,3-lives)) + "</b>";
+  document.getElementById("hudWood").textContent = "Madeira " + woodUsed() + "/" + woodBudget();
+}
+function resetLevel(keepLives){
+  heights = new Array(level().cols).fill(0);
+  cursorCol = 0; phase = "build"; failCol = -1; phaseTimer = 0;
+  cartX = 92; cartY = BANK_Y; cartAngle = 0; cartVy = 0; splashed = false; particles = [];
+  if(!keepLives) lives = 3;
+  setMessage("Nível " + (levelIndex+1) + ": " + level().name + ". Monta a ponte e manda ver.");
+  syncHud();
+}
+function restartGame(){ levelIndex = 0; resetLevel(false); }
+function cyclePlank(i, dir){
+  if(phase !== "build") return;
+  cursorCol = i;
+  const cur = heights[i];
+  const next = dir > 0 ? (cur + 1) % 4 : Math.max(0, cur - 1);
+  if(next > cur && woodUsed() + (next - cur) > woodBudget()){
+    setMessage("Madeira acabou. Baixa alguma tábua antes de subir outra.");
+    return;
+  }
+  heights[i] = next;
+  setMessage(next === 0 ? "Tábua retirada da coluna " + (i+1) + "." :
+    "Coluna " + (i+1) + " na altura " + next + ". Madeira " + woodUsed() + "/" + woodBudget() + ".");
+  syncHud();
+}
+function findFail(){
+  const min = level().min;
+  let prev = 1;
+  for(let i=0;i<level().cols;i++){
+    if(heights[i] === 0 || heights[i] < min[i] || Math.abs(heights[i]-prev) > 1) return i;
+    prev = heights[i];
+  }
+  if(Math.abs(1-prev) > 1) return level().cols - 1;
+  return -1;
+}
+function sendCart(){
+  if(phase !== "build") return;
+  failCol = findFail();
+  phase = "rolling"; splashed = false;
+  setMessage(failCol < 0 ? "Lá vai ele, cheio de maçã..." : "Lá vai ele... será que segura?");
+}
+function surfaceYAt(x){
+  const pts = [[60,BANK_Y]];
+  for(let i=0;i<level().cols;i++) pts.push([colCenter(i), plankY(Math.max(1,heights[i]))]);
+  pts.push([900,BANK_Y]);
+  for(let i=0;i<pts.length-1;i++){
+    if(x <= pts[i+1][0]){
+      const t = (x - pts[i][0]) / (pts[i+1][0] - pts[i][0]);
+      return pts[i][1] + (pts[i+1][1] - pts[i][1]) * Math.max(0,Math.min(1,t));
+    }
+  }
+  return BANK_Y;
+}
+function spawnSplash(x,y){
+  for(let i=0;i<36;i++) particles.push({x:x,y:y,vx:(Math.random()-0.5)*260,vy:-80-Math.random()*220,life:0.9,color:i%3?"#bfefff":"#ffffff",r:3+Math.random()*4});
+}
+function spawnConfetti(){
+  const colors = ["#ff8c42","#ffd166","#2ec4b6","#ef476f","#7bc950"];
+  for(let i=0;i<70;i++) particles.push({x:820+(Math.random()-0.5)*160,y:250,vx:(Math.random()-0.5)*220,vy:-140-Math.random()*180,life:1.6,color:colors[i%5],r:3+Math.random()*4});
+}
+function update(dt){
+  elapsed += dt;
+  particles = particles.filter(p=>{ p.life-=dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=520*dt; return p.life>0; });
+  if(phase === "rolling"){
+    cartX += level().speed * dt;
+    cartY = surfaceYAt(cartX);
+    if(failCol >= 0 && cartX >= colCenter(failCol)){
+      phase = "falling"; cartVy = 30; lives--; syncHud();
+    } else if(cartX >= 868){
+      phase = "won"; phaseTimer = 0; spawnConfetti();
+      setMessage(levelIndex === 2 ? "Atravessou tudo. Ponte firme, maçã inteira!" : "Atravessou! Próximo rio, um pouco mais teimoso.");
+    }
+  } else if(phase === "falling"){
+    cartVy += 900 * dt; cartY += cartVy * dt; cartX += 46 * dt; cartAngle += 2.1 * dt;
+    if(!splashed && cartY > WATER_Y + 26){ splashed = true; spawnSplash(cartX, WATER_Y + 8); phaseTimer = 0; }
+    if(splashed){
+      phaseTimer += dt;
+      if(phaseTimer > 1.3){
+        if(lives > 0){
+          phase = "build"; cartX = 92; cartY = BANK_Y; cartAngle = 0;
+          setMessage(heights[failCol] === 0 ? "Caiu no buraco da coluna " + (failCol+1) + ". Falta tábua ali." :
+            heights[failCol] < level().min[failCol] ? "Bateu na pedra da coluna " + (failCol+1) + ". Sobe aquela tábua." :
+            "Degrau alto demais na coluna " + (failCol+1) + ". Suaviza a subida.");
+        } else {
+          phase = "lost";
+          setMessage("Acabaram as tentativas. Aperta Reiniciar e tenta de novo.");
+        }
+      }
+    }
+  } else if(phase === "won"){
+    phaseTimer += dt;
+    if(phaseTimer > 1.9){
+      if(levelIndex < 2){ levelIndex++; resetLevel(false); }
+      else { phase = "done"; setMessage("Você zerou os três rios. Reiniciar pra jogar de novo."); }
+    }
+  }
+}
+function rr(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function circle(x,y,r,color){ ctx.fillStyle=color; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill(); }
+function drawSky(){
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,"#7fd4f2"); g.addColorStop(0.55,"#b8ecf7"); g.addColorStop(1,"#e8f9df");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  circle(862,74,40,"#ffd166"); circle(862,74,31,"#ffe29a");
+  ctx.strokeStyle="#ffb703"; ctx.lineWidth=5; ctx.lineCap="round";
+  for(let i=0;i<8;i++){ const a=i*Math.PI/4 + (reducedMotion?0:elapsed*0.05);
+    ctx.beginPath(); ctx.moveTo(862+Math.cos(a)*50,74+Math.sin(a)*50); ctx.lineTo(862+Math.cos(a)*63,74+Math.sin(a)*63); ctx.stroke(); }
+  ctx.fillStyle="#ffffff";
+  const drift = reducedMotion ? 0 : (elapsed*9)%1060;
+  [[120,66,1],[430,46,0.8],[660,92,0.65]].forEach(c=>{
+    const x = ((c[0]+drift)%1060)-50, y=c[1], s=c[2];
+    ctx.beginPath();
+    ctx.ellipse(x,y,52*s,20*s,0,0,Math.PI*2); ctx.ellipse(x-34*s,y+6*s,34*s,15*s,0,0,Math.PI*2);
+    ctx.ellipse(x+36*s,y+6*s,36*s,16*s,0,0,Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle="#8fd18b";
+  ctx.beginPath(); ctx.ellipse(120,368,300,120,0,Math.PI,0); ctx.fill();
+  ctx.fillStyle="#74c69d";
+  ctx.beginPath(); ctx.ellipse(850,372,320,132,0,Math.PI,0); ctx.fill();
+}
+function drawTree(x,y,s){
+  ctx.fillStyle="#8a5a33"; rr(x-7*s,y-52*s,14*s,54*s,6*s); ctx.fill();
+  circle(x,y-86*s,40*s,"#2f9e44"); circle(x-34*s,y-62*s,28*s,"#40b857"); circle(x+34*s,y-62*s,28*s,"#37a852");
+  [[-18,-92],[14,-104],[26,-70],[-30,-64],[2,-76]].forEach(p=>circle(x+p[0]*s,y+p[1]*s,6*s,"#e63946"));
+}
+function drawLand(){
+  [[0,RIVER_LEFT],[RIVER_RIGHT,W]].forEach(seg=>{
+    ctx.fillStyle="#b07a45"; ctx.fillRect(seg[0],BANK_Y,seg[1]-seg[0],H-BANK_Y);
+    ctx.fillStyle="#57b368"; ctx.fillRect(seg[0],BANK_Y-14,seg[1]-seg[0],26);
+    ctx.fillStyle="#e9c46a"; ctx.fillRect(seg[0],BANK_Y-3,seg[1]-seg[0],9);
+    ctx.fillStyle="#96633a";
+    for(let x=seg[0]+18;x<seg[1]-10;x+=44){ ctx.beginPath(); ctx.ellipse(x,BANK_Y+58+((x*7)%50),15,6,0,0,Math.PI*2); ctx.fill(); }
+    ctx.fillStyle="#c9a06c";
+    for(let x=seg[0]+30;x<seg[1]-14;x+=58){ ctx.beginPath(); ctx.ellipse(x,BANK_Y+118+((x*11)%36),11,7,0.4,0,Math.PI*2); ctx.fill(); }
+    ctx.strokeStyle="#7c4f24"; ctx.lineWidth=3; ctx.lineCap="round";
+    for(let x=seg[0]+24;x<seg[1]-20;x+=64){ ctx.beginPath(); ctx.moveTo(x,BANK_Y+8); ctx.quadraticCurveTo(x+10,BANK_Y+34,x+2,BANK_Y+58); ctx.stroke(); }
+  });
+  drawTree(52,BANK_Y-8,0.95); drawTree(908,BANK_Y-8,0.8);
+  ctx.fillStyle="#fff3d6"; rr(796,262,86,92,8); ctx.fill();
+  ctx.fillStyle="#c7512c"; ctx.beginPath(); ctx.moveTo(786,268); ctx.lineTo(839,222); ctx.lineTo(892,268); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#8a5a33"; rr(826,306,27,48,10); ctx.fill(); circle(847,331,3.5,"#ffd166");
+  ctx.fillStyle="#ffd166"; rr(802,282,20,20,5); ctx.fill(); rr(858,282,20,20,5); ctx.fill();
+  ctx.strokeStyle="#8a5a33"; ctx.lineWidth=3; ctx.strokeRect(802,282,20,20); ctx.strokeRect(858,282,20,20);
+  ctx.fillStyle="#a9713d"; rr(146,BANK_Y-42,42,42,6); ctx.fill();
+  ctx.strokeStyle="#7c4f24"; ctx.lineWidth=3; ctx.strokeRect(150,BANK_Y-38,34,34);
+  ctx.beginPath(); ctx.moveTo(150,BANK_Y-38); ctx.lineTo(184,BANK_Y-4); ctx.moveTo(184,BANK_Y-38); ctx.lineTo(150,BANK_Y-4); ctx.stroke();
+  circle(158,BANK_Y-48,9,"#e63946"); circle(174,BANK_Y-50,9,"#ef476f"); circle(166,BANK_Y-58,9,"#e63946");
+  const cols=["#ef476f","#ffd166","#ffffff","#ff8c42"];
+  for(let i=0;i<26;i++){
+    const x = i<13 ? 12+i*14 : RIVER_RIGHT+10+(i-13)*14;
+    if(x>788 && x<896) continue;
+    circle(x,BANK_Y-18-((i*13)%9),3.4,cols[i%4]);
+  }
+}
+function drawRiver(){
+  const g = ctx.createLinearGradient(0,WATER_Y-70,0,H);
+  g.addColorStop(0,"#35b6e8"); g.addColorStop(1,"#1273a8");
+  ctx.fillStyle=g; ctx.fillRect(RIVER_LEFT,BANK_Y+6,RIVER_RIGHT-RIVER_LEFT,H-BANK_Y-6);
+  ctx.fillStyle="#8a5a33";
+  ctx.fillRect(RIVER_LEFT-8,BANK_Y+6,10,H-BANK_Y-6); ctx.fillRect(RIVER_RIGHT-2,BANK_Y+6,10,H-BANK_Y-6);
+  ctx.strokeStyle="#ffffff"; ctx.lineWidth=3; ctx.lineCap="round"; ctx.globalAlpha=0.75;
+  for(let row=0;row<4;row++) for(let i=0;i<7;i++){
+    const x = RIVER_LEFT+34+i*82+((reducedMotion?0:elapsed*26+row*30)%46);
+    const y = WATER_Y+18+row*27;
+    ctx.beginPath(); ctx.arc(x,y,15,Math.PI*1.12,Math.PI*1.88); ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+  for(let i=0;i<3;i++){
+    const fx = RIVER_LEFT+90+((i*210+(reducedMotion?0:elapsed*34))%(RIVER_RIGHT-RIVER_LEFT-120));
+    const fy = WATER_Y+36+i*26;
+    ctx.fillStyle=i%2?"#ff8c42":"#ffd166";
+    ctx.beginPath(); ctx.ellipse(fx,fy,17,8,0,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(fx-15,fy); ctx.lineTo(fx-27,fy-9); ctx.lineTo(fx-27,fy+9); ctx.closePath(); ctx.fill();
+    circle(fx+8,fy-2,2.4,"#173b3a");
+  }
+  const min = level().min, cw = colWidth();
+  for(let i=0;i<level().cols;i++){
+    const cx = colCenter(i), top = plankY(min[i]) + 20, w = cw*0.66;
+    ctx.fillStyle="#7d8ca3";
+    ctx.beginPath();
+    ctx.moveTo(cx-w/2,WATER_Y+34); ctx.lineTo(cx-w/2+6,top+26); ctx.lineTo(cx-8,top);
+    ctx.lineTo(cx+w/2-10,top+14); ctx.lineTo(cx+w/2,WATER_Y+34); ctx.closePath(); ctx.fill();
+    ctx.fillStyle="#9fb2c8";
+    ctx.beginPath(); ctx.moveTo(cx-8,top); ctx.lineTo(cx+w/2-10,top+14); ctx.lineTo(cx+4,top+34); ctx.lineTo(cx-16,top+30); ctx.closePath(); ctx.fill();
+    ctx.fillStyle="#57b368"; ctx.beginPath(); ctx.ellipse(cx-4,top+7,w*0.3,7,-0.15,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle="#5d6d84"; ctx.lineWidth=2.5; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(cx+6,top+30); ctx.lineTo(cx-2,top+52); ctx.lineTo(cx+8,top+74); ctx.stroke();
+    ctx.strokeStyle="#ffffff"; ctx.lineWidth=3; ctx.globalAlpha=0.8;
+    ctx.beginPath(); ctx.ellipse(cx,WATER_Y+36,w*0.62,7,0,0,Math.PI); ctx.stroke(); ctx.globalAlpha=1;
+  }
+}
+function drawBridge(){
+  const cw = colWidth();
+  if(phase === "build"){
+    const mx=colCenter(cursorCol), my=plankY(3)-34+(reducedMotion?0:Math.sin(elapsed*4)*4);
+    ctx.fillStyle="#ff8c42";
+    ctx.beginPath(); ctx.moveTo(mx-13,my); ctx.lineTo(mx+13,my); ctx.lineTo(mx,my+17); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle="#ff8c42"; ctx.lineWidth=5; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(RIVER_LEFT+cursorCol*cw+8,BANK_Y+22); ctx.lineTo(RIVER_LEFT+(cursorCol+1)*cw-8,BANK_Y+22); ctx.stroke();
+  }
+  for(let i=0;i<level().cols;i++){
+    const cx = colCenter(i), h = heights[i];
+    if(h === 0){
+      ctx.save(); ctx.setLineDash([7,6]); ctx.strokeStyle="#0f5e63"; ctx.lineWidth=3;
+      rr(cx-cw/2+5,BANK_Y-16,cw-10,19,7); ctx.stroke(); ctx.restore();
+      ctx.fillStyle="#0f5e63"; ctx.font="900 22px system-ui"; ctx.textAlign="center";
+      ctx.fillText("+",cx,BANK_Y);
+      continue;
+    }
+    const y = plankY(h);
+    ctx.fillStyle="#8a5a33";
+    ctx.fillRect(cx-cw/2+12,y+12,9,WATER_Y-y+16);
+    ctx.fillRect(cx+cw/2-21,y+12,9,WATER_Y-y+16);
+    ctx.fillStyle="#c98a4b"; rr(cx-cw/2+3,y-13,cw-6,15,6); ctx.fill();
+    ctx.fillStyle="#e0aa63"; rr(cx-cw/2+3,y-13,cw-6,6,3); ctx.fill();
+    ctx.strokeStyle="#96633a"; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(cx-cw/2+10,y-4); ctx.lineTo(cx+cw/2-10,y-4); ctx.stroke();
+    circle(cx-cw/2+13,y-6,2.6,"#5d3a1a"); circle(cx+cw/2-13,y-6,2.6,"#5d3a1a");
+    ctx.fillStyle="#0f5e63"; ctx.font="900 14px system-ui"; ctx.textAlign="center";
+    ctx.fillText(String(h),cx,y-19);
+  }
+}
+function drawCart(){
+  ctx.save();
+  ctx.translate(cartX,cartY); ctx.rotate(cartAngle);
+  ctx.fillStyle="#3d7a4a"; ctx.beginPath(); ctx.ellipse(0,3,52,8,0,0,Math.PI*2); ctx.fill();
+  [-30,30].forEach(wx=>{
+    circle(wx,-16,16,"#7c4f24"); circle(wx,-16,11,"#a9713d");
+    ctx.strokeStyle="#5d3a1a"; ctx.lineWidth=3;
+    for(let s=0;s<4;s++){ const a=cartX/16+s*Math.PI/2;
+      ctx.beginPath(); ctx.moveTo(wx,-16); ctx.lineTo(wx+Math.cos(a)*11,-16+Math.sin(a)*11); ctx.stroke(); }
+    circle(wx,-16,4,"#ffd166");
+  });
+  ctx.fillStyle="#e4572e"; rr(-52,-62,104,38,10); ctx.fill();
+  ctx.fillStyle="#c7431f"; rr(-52,-40,104,7,3); ctx.fill(); rr(-52,-56,104,6,3); ctx.fill();
+  ctx.fillStyle="#ffd166"; rr(-52,-66,104,9,4); ctx.fill();
+  [[-36,-72],[-16,-78],[4,-74],[-26,-84],[-4,-86]].forEach((p,i)=>{
+    circle(p[0],p[1],11,i%2?"#ef476f":"#e63946");
+    ctx.fillStyle="#2f9e44"; ctx.beginPath(); ctx.ellipse(p[0]+5,p[1]-11,6,3.4,-0.6,0,Math.PI*2); ctx.fill();
+  });
+  ctx.fillStyle="#2ec4b6"; rr(24,-92,30,34,11); ctx.fill();
+  ctx.strokeStyle="#f2b183"; ctx.lineWidth=8; ctx.lineCap="round";
+  ctx.beginPath(); ctx.moveTo(48,-78); ctx.lineTo(66,-64); ctx.stroke();
+  circle(39,-104,17,"#f2b183");
+  circle(45,-106,2.6,"#173b3a");
+  ctx.strokeStyle="#173b3a"; ctx.lineWidth=2.4;
+  ctx.beginPath(); ctx.arc(44,-98,6,0.15*Math.PI,0.8*Math.PI); ctx.stroke();
+  circle(52,-99,4,"#f4a261");
+  ctx.fillStyle="#e9c46a"; ctx.beginPath(); ctx.ellipse(39,-118,25,7,0,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle="#d9a441"; ctx.beginPath(); ctx.ellipse(39,-121,14,9,0,Math.PI,0); ctx.fill();
+  ctx.restore();
+}
+function drawParticles(){
+  particles.forEach(p=>{ ctx.globalAlpha=Math.max(0,Math.min(1,p.life)); circle(p.x,p.y,p.r,p.color); });
+  ctx.globalAlpha=1;
+}
+function draw(){
+  drawSky(); drawLand(); drawRiver(); drawBridge(); drawCart(); drawParticles();
+  if(phase === "lost" || phase === "done"){
+    ctx.fillStyle="#0f5e63"; rr(W/2-230,120,460,86,22); ctx.fill();
+    ctx.fillStyle="#fff8e6"; ctx.font="900 30px system-ui"; ctx.textAlign="center";
+    ctx.fillText(phase === "done" ? "Três rios atravessados!" : "O carrinho molhou...",W/2,158);
+    ctx.font="700 17px system-ui";
+    ctx.fillText("Aperta Reiniciar pra tentar de novo.",W/2,186);
+  }
+}
+function loop(now){
+  rafId = requestAnimationFrame(loop);
+  if(document.hidden){ lastTime = now; return; }
+  const dt = Math.min(0.05,(now-lastTime)/1000 || 0.016);
+  lastTime = now;
+  update(dt); draw();
+}
+function fitCanvas(){ draw(); }
+function onCanvasClick(ev){
+  const rect = canvas.getBoundingClientRect();
+  const x = (ev.clientX-rect.left) * W / rect.width;
+  const y = (ev.clientY-rect.top) * H / rect.height;
+  if(x < RIVER_LEFT || x > RIVER_RIGHT || y < plankY(3)-50 || y > WATER_Y+30) return;
+  const i = Math.min(level().cols-1,Math.floor((x-RIVER_LEFT)/colWidth()));
+  cyclePlank(i, ev.shiftKey ? -1 : 1);
+}
+function onKey(ev){
+  if(ev.key === "ArrowLeft"){ cursorCol = Math.max(0,cursorCol-1); ev.preventDefault(); }
+  else if(ev.key === "ArrowRight"){ cursorCol = Math.min(level().cols-1,cursorCol+1); ev.preventDefault(); }
+  else if(ev.key === " " || ev.key === "ArrowUp"){ cyclePlank(cursorCol,1); ev.preventDefault(); }
+  else if(ev.key === "ArrowDown"){ cyclePlank(cursorCol,-1); ev.preventDefault(); }
+  else if(ev.key === "Enter"){ sendCart(); }
+  else if(ev.key === "r" || ev.key === "R"){ restartGame(); }
+}
+canvas.addEventListener("pointerdown",onCanvasClick);
+document.addEventListener("keydown",onKey);
+document.getElementById("btnSend").addEventListener("click",sendCart);
+document.getElementById("btnClear").addEventListener("click",()=>{
+  if(phase !== "build") return;
+  heights.fill(0); setMessage("Tábuas guardadas. Começa de novo, sem pressa."); syncHud();
+});
+document.getElementById("btnRestart").addEventListener("click",restartGame);
+window.addEventListener("resize",fitCanvas);
+document.addEventListener("visibilitychange",()=>{ lastTime = performance.now(); });
+resetLevel(false);
+rafId = requestAnimationFrame(loop);
+</script>
+</body>
+</html>

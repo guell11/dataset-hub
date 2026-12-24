@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bolha gigante — filme de sabão iridescente</title>
+<style>
+  /* Cena em tela cheia; o HUD é um bloco sólido opaco no canto,
+     nunca pill translúcida, para não brigar com o reflexo da janela. */
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #0b0e13; color: #f2ede4;
+    font-family: Georgia, "Times New Roman", serif;
+  }
+  #palco { position: fixed; inset: 0; }
+  canvas {
+    display: block; width: 100%; height: 100%;
+    cursor: grab; touch-action: none;
+  }
+  canvas:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 18px; left: 18px; z-index: 3;
+    max-width: min(300px, calc(100vw - 36px));
+    background: #111418; color: #f2ede4;
+    border: 1px solid #2c3138; border-left: 4px solid #d8a24a;
+    padding: 14px 16px 13px;
+    box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 {
+    margin: 0 0 4px; font-size: 21px; line-height: 1.12;
+    font-weight: 600; letter-spacing: .01em;
+  }
+  #hud p { margin: 0; font-size: 13.5px; line-height: 1.45; color: #c9c2b2; }
+  #hud .material {
+    margin-top: 7px; font-size: 11.5px; letter-spacing: .14em;
+    text-transform: uppercase; color: #d8a24a;
+  }
+  #hud .dica { margin-top: 9px; font-size: 12.5px; color: #9aa1ab; }
+  #estourar {
+    margin-top: 12px; display: inline-block;
+    background: #d8a24a; color: #171106; border: 0;
+    font: 600 13.5px/1 Georgia, "Times New Roman", serif;
+    padding: 10px 14px; cursor: pointer;
+  }
+  #estourar:hover { background: #eab45c; }
+  #estourar:focus-visible { outline: 2px solid #f2ede4; outline-offset: 2px; }
+  #estourar[disabled] { background: #5a5142; color: #cfc8b8; cursor: wait; }
+  #estado {
+    margin-top: 9px; min-height: 17px;
+    font-size: 12.5px; font-style: italic; color: #b7ad97;
+  }
+  #sem-webgl {
+    position: fixed; inset: 0; z-index: 4; display: none;
+    align-items: center; justify-content: center; padding: 24px;
+    background: #111418; color: #f2ede4; text-align: center;
+    font-size: 16px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    #hud { top: 10px; left: 10px; padding: 11px 13px 10px; }
+    #hud h1 { font-size: 17px; }
+    #hud p { font-size: 12.5px; }
+    #hud .dica { display: none; }
+  }
+</style>
+</head>
+<body>
+<main id="palco">
+  <canvas id="cena" aria-label="Bolha de sabão gigante iridescente sobre uma mesa de madeira escura, refletindo uma janela, prestes a estourar"></canvas>
+</main>
+
+<section id="hud" aria-label="Informações da cena">
+  <h1>Bolha gigante</h1>
+  <p>Um filme de sabão drenando sobre a mesa: cores de interferência
+     escorrendo, o topo já virando filme preto — ela está por um fio.</p>
+  <p class="material">Filme fino · n = 1,33 · luz de janela</p>
+  <p class="dica">Arraste para orbitar, role para aproximar.
+     Clique duas vezes na bolha para estourar.</p>
+  <button id="estourar" type="button">Estourar a bolha</button>
+  <p id="estado" role="status">o topo está afinando…</p>
+</section>
+
+<div id="sem-webgl">
+  <p>Seu navegador não liberou WebGL, então a bolha não conseguiu nascer aqui.
+     Tente um navegador atual com aceleração gráfica ligada.</p>
+</div>
+
+<script>
+"use strict";
+/*
+  Bolha gigante iridescente — WebGL puro, offline, shader próprio.
+  Nada de textura externa: ambiente, janela, mesa e filme são procedurais.
+
+  Física que importa aqui (e que separa bolha de esfera de plástico):
+  - Interferência de filme fino: a espessura d do filme varia de ~900 nm
+    na base (drenagem por gravidade) até ~15 nm no topo (filme preto,
+    sinal de que vai estourar). A refletância por comprimento de onda é
+    R(λ) = sin²(2π·n·d·cosθt/λ), com n = 1,33.
+  - Fresnel de Schlick por cima da interferência: na borda (ângulo rasante)
+    a bolha vira espelho e devolve a janela com caixilho e borda definida.
+  - Ambiente procedural com cards: janela grande atrás da câmera (é ela
+    que aparece refletida), luminária quente à direita, faixa de teto.
+  - Mesa de nogueira escura com veio, risco e anel molhado de sabão
+    iridescente na base; sombra de contato dura + sombra projetada fraca
+    (a bolha é transparente) com cáustica quente dentro dela.
+  - ACES + gama, vinheta e grão fino. Bloom nenhum: o brilho vem do
+    card da janela estourando no tone mapping, não de pós-processamento.
+*/
+
+var canvas = document.getElementById("cena");
+var botao = document.getElementById("estourar");
+var estado = document.getElementById("estado");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+         canvas.getContext("experimental-webgl");
+
+if (!gl) {
+  document.getElementById("sem-webgl").style.display = "flex";
+  botao.disabled = true;
+  throw new Error("WebGL indisponível");
+}
+
+var VERT = [
+  "attribute vec2 posicao;",
+  "varying vec2 vTela;",
+  "void main() {",
+  "  vTela = posicao;",
+  "  gl_Position = vec4(posicao, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"varying vec2 vTela;",
+"uniform vec2  uResolucao;",
+"uniform float uTempo;      // segundos, congela com a aba oculta",
+"uniform float uYaw;        // órbita horizontal (rad)",
+"uniform float uPitch;      // órbita vertical (rad)",
+"uniform float uDistancia;  // distância da câmera ao alvo",
+"uniform float uEstouro;    // -1 = inteira; 0..1 = furo abrindo",
+"uniform float uCrescer;    // 0..1 = bolha renascendo da mesa",
+"uniform float uMolhado;    // 0..1 = mesa molhada depois do estouro",
+"uniform float uCalmo;      // 1 = prefers-reduced-motion",
+"",
+"const float PI = 3.14159265359;",
+"const vec3  CENTRO = vec3(0.0, 0.55, 0.0);   // centro da esfera da bolha",
+"const float RAIO   = 1.0;                    // raio nominal da bolha",
+"const vec3  LUZ    = vec3(-0.50, 0.74, 0.45); // direção PARA a janela",
+"const vec3  JANELA = vec3(-0.58, 0.50, 0.62); // centro do card da janela",
+"",
+"/* ---------- ruído procedural ---------- */",
+"float hash(vec2 p) {",
+"  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);",
+"}",
+"float hash3(vec3 p) {",
+"  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453123);",
+"}",
+"float ruido(vec2 p) {",
+"  vec2 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),",
+"             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);",
+"}",
+"float ruido3(vec3 p) {",
+"  vec3 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  float a = hash3(i),                 b = hash3(i + vec3(1.0, 0.0, 0.0));",
+"  float c = hash3(i + vec3(0.0, 1.0, 0.0)), d = hash3(i + vec3(1.0, 1.0, 0.0));",
+"  float e = hash3(i + vec3(0.0, 0.0, 1.0)), g = hash3(i + vec3(1.0, 0.0, 1.0));",
+"  float h = hash3(i + vec3(0.0, 1.0, 1.0)), k = hash3(i + vec3(1.0, 1.0, 1.0));",
+"  return mix(mix(mix(a, b, f.x), mix(c, d, f.x), f.y),",
+"             mix(mix(e, g, f.x), mix(h, k, f.x), f.y), f.z);",
+"}",
+"float fbm3(vec3 p) {",
+"  float v = 0.0, amp = 0.55;",
+"  for (int i = 0; i < 2; i++) {",
+"    v += amp * ruido3(p);",
+"    p = p * 2.03 + vec3(11.3, 7.1, 5.7);",
+"    amp *= 0.5;",
+"  }",
+"  return v;",
+"}",
+"float fbm2(vec2 p) {",
+"  float v = 0.0, amp = 0.55;",
+"  for (int i = 0; i < 2; i++) {",
+"    v += amp * ruido(p);",
+"    p = p * 2.11 + vec2(9.2, 4.7);",
+"    amp *= 0.5;",
+"  }",
+"  return v;",
+"}",
+"",
+"/* ---------- ambiente procedural com cards ----------",
+"   A janela fica atrás da câmera: é o reflexo dela, com caixilho,",
+"   que desenha a bolha. Card com borda dura = reflexo com borda. */",
+"vec3 ambiente(vec3 dir) {",
+"  // sala escura: teto um pouco mais claro, chão quase preto",
+"  vec3 cor = mix(vec3(0.012, 0.014, 0.020),",
+"                 vec3(0.075, 0.085, 0.105),",
+"                 smoothstep(-0.55, 0.85, dir.y));",
+"  // janela principal (card retangular com caixilho em cruz)",
+"  vec3 wc = normalize(JANELA);",
+"  vec3 wt = normalize(cross(vec3(0.0, 1.0, 0.0), wc));",
+"  vec3 wu = cross(wc, wt);",
+"  float dw = dot(dir, wc);",
+"  if (dw > 0.25) {",
+"    vec2 uv = vec2(dot(dir, wt), dot(dir, wu)) / dw;",
+"    vec2 meia = vec2(0.60, 0.84);",
+"    vec2 dentro = (1.0-smoothstep(meia - vec2(0.035), meia, abs(uv)));",
+"    float janela = dentro.x * dentro.y;",
+"    if (janela > 0.001) {",
+"      // céu da tarde dentro dos vidros: claro em cima, quente embaixo",
+"      vec3 vidro = mix(vec3(1.05, 0.78, 0.52),",
+"                       vec3(0.85, 0.95, 1.12),",
+"                       clamp(uv.y / meia.y * 0.5 + 0.5, 0.0, 1.0));",
+"      // prédio desfocado e nuvem: variação dentro do vidro",
+"      vidro *= 0.82 + 0.36 * ruido(uv * vec2(3.0, 2.2) + vec2(4.0, 1.0));",
+"      vidro *= 0.75 + 0.45 * (1.0-smoothstep(-0.7, -0.1, uv.y)); // brilho baixo",
+"      float caixilho = 1.0;",
+"      caixilho *= smoothstep(0.028, 0.045, abs(uv.x));            // montante",
+"      caixilho *= smoothstep(0.028, 0.045, abs(uv.y - 0.10));     // travessa",
+"      caixilho *= smoothstep(0.020, 0.035, abs(abs(uv.x) - 0.26));",
+"      cor += vidro * janela * caixilho * 5.6;",
+"      // moldura escura ao redor do card",
+"      vec2 mold = (1.0-smoothstep(meia + vec2(0.02), meia + vec2(0.09), abs(uv)));",
+"      cor = mix(cor, vec3(0.020, 0.018, 0.016),",
+"                mold.x * mold.y * (1.0 - janela) * 0.9);",
+"    }",
+"  }",
+"  // luminária quente à direita, card pequeno e redondo",
+"  vec3 lamp = normalize(vec3(0.78, 0.28, 0.42));",
+"  float dl = max(dot(dir, lamp), 0.0);",
+"  cor += vec3(1.0, 0.62, 0.30) * pow(dl, 90.0) * 3.2;",
+"  cor += vec3(1.0, 0.66, 0.34) * pow(dl, 7.0) * 0.16;",
+"  // faixa fria de teto, para a borda superior da bolha ter desenho",
+"  cor += vec3(0.55, 0.65, 0.80) * pow(max(dir.y, 0.0), 6.0) * 0.30;",
+"  // porta entreaberta ao fundo, fio de luz vertical",
+"  float porta = (1.0-smoothstep(0.0, 0.012, abs(dir.x - 0.62)))",
+"              * smoothstep(-0.35, -0.1, dir.y) * (1.0-smoothstep(0.2, 0.45, dir.y))",
+"              * (1.0-smoothstep(-0.8, -0.4, dir.z));",
+"  cor += vec3(0.9, 0.7, 0.45) * porta * 0.8;",
+"  return cor;",
+"}",
+"",
+"/* ---------- filme fino ----------",
+"   d = espessura em nanômetros. R(λ) = sin²(2π·n·d·cosθt/λ).",
+"   d perto de zero => R perto de zero em tudo => filme preto. */",
+"vec3 refletanciaFilme(float d, float cosIncidencia) {",
+"  float n = 1.33;",
+"  float sen2 = 1.0 - cosIncidencia * cosIncidencia;",
+"  float cosT = sqrt(max(0.0, 1.0 - sen2 / (n * n)));",
+"  vec3 lambda = vec3(650.0, 550.0, 450.0);",
+"  vec3 fase = 6.2831853 * n * d * cosT / lambda;",
+"  vec3 s = sin(fase);",
+"  vec3 r = pow(s * s, vec3(1.12));",
+"  return mix(r, vec3(dot(r, vec3(0.333))), 0.22);",
+"}",
+"",
+"/* Espessura do filme num ponto da bolha: drenagem por gravidade,",
+"   redemoinhos descendo devagar, estrias verticais e a mancha de",
+"   filme preto crescendo no topo (o aviso do estouro). */",
+"float espessura(vec3 p, float t) {",
+"  float h = clamp(p.y / 1.55, 0.0, 1.0);",
+"  float drenagem = mix(720.0, 130.0, pow(h, 1.35));",
+"  float fluxo = t * (1.0 - uCalmo * 0.85);",
+"  float redemoinho = fbm3(vec3(p.x * 1.7, p.y * 1.15 + fluxo * 0.045,",
+"                               p.z * 1.7) + vec3(3.1, 0.0, 8.4));",
+"  float angulo = atan(p.z, p.x);",
+"  float estria = ruido(vec2(angulo * 3.2 + 5.0, p.y * 2.1 + fluxo * 0.10));",
+"  float d = drenagem + (redemoinho - 0.42) * 330.0 + (estria - 0.5) * 110.0;",
+"  // filme preto: nasce no topo, borda irregular, respira devagar",
+"  float mancha = ruido3(p * 2.3 + vec3(7.7, 1.2, 2.9));",
+"  float respiro = 0.5 + 0.5 * sin(t * 0.23) * (1.0 - uCalmo);",
+"  float preto = smoothstep(0.73, 0.95,",
+"                  h + (mancha - 0.5) * 0.34 + respiro * 0.035);",
+"  d = mix(d, 13.0, preto * 0.94);",
+"  return clamp(d, 8.0, 1550.0);",
+"}",
+"",
+"/* ---------- geometria ---------- */",
+"// elipsoide da bolha: respiração de volume (squash and stretch leve)",
+"vec3 raiosBolha(float t) {",
+"  float tensao = 0.55 + 0.45 * pow(0.5 + 0.5 * sin(t * 0.42), 3.0);",
+"  float tremor = sin(t * 2.15) * 0.011 * tensao * (1.0 - uCalmo);",
+"  float tremor2 = sin(t * 1.63 + 1.7) * 0.008 * tensao * (1.0 - uCalmo);",
+"  float s = max(uCrescer, 0.0001);",
+"  return vec3(RAIO * (1.0 + tremor),",
+"              RAIO * (1.0 - tremor * 0.85 + tremor2 * 0.4),",
+"              RAIO * (1.0 + tremor2)) * s;",
+"}",
+"vec3 centroBolha() { return vec3(0.0, CENTRO.y * max(uCrescer, 0.0001), 0.0); }",
+"",
+"// interseção raio x elipsoide; devolve (tPerto, tLonge), tPerto<0 se erra",
+"vec2 cruzaBolha(vec3 ro, vec3 rd, float t) {",
+"  vec3 r = raiosBolha(t);",
+"  vec3 o = (ro - centroBolha()) / r;",
+"  vec3 d = rd / r;",
+"  float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1.0;",
+"  float disc = b * b - a * c;",
+"  if (disc < 0.0) return vec2(-1.0);",
+"  float raiz = sqrt(disc);",
+"  return vec2((-b - raiz) / a, (-b + raiz) / a);",
+"}",
+"vec3 normalBolha(vec3 p, float t) {",
+"  vec3 r = raiosBolha(t);",
+"  vec3 q = (p - centroBolha()) / (r * r);",
+"  vec3 n = normalize(q);",
+"  // ondulação fina da superfície: o reflexo treme sem virar gelatina",
+"  float fluxo = t * (1.0 - uCalmo * 0.85);",
+"  vec3 tang = normalize(cross(n, vec3(0.0, 1.0, 0.0)) + vec3(0.001));",
+"  vec3 bitang = cross(n, tang);",
+"  float e = 0.045;",
+"  float f0 = ruido3(p * 3.1 + vec3(0.0, fluxo * 0.05, 0.0));",
+"  float fx = ruido3((p + tang * e) * 3.1 + vec3(0.0, fluxo * 0.05, 0.0));",
+"  float fy = ruido3((p + bitang * e) * 3.1 + vec3(0.0, fluxo * 0.05, 0.0));",
+"  n = normalize(n - (tang * (fx - f0) + bitang * (fy - f0)) * 0.80);",
+"  return n;",
+"}",
+"vec2 cruzaEsfera(vec3 ro, vec3 rd, vec3 centro, float raio) {",
+"  vec3 o = ro - centro;",
+"  float b = dot(o, rd), c = dot(o, o) - raio * raio;",
+"  float disc = b * b - c;",
+"  if (disc < 0.0) return vec2(-1.0);",
+"  float raiz = sqrt(disc);",
+"  return vec2(-b - raiz, -b + raiz);",
+"}",
+"",
+"/* Sombra suave da esfera sobre a mesa (penumbra analítica).",
+"   A bolha é transparente: a sombra é fraca e tem cáustica dentro. */",
+"float sombraBolha(vec3 p) {",
+"  vec3 oc = centroBolha() - p;",
+"  float aoLongo = dot(oc, normalize(LUZ));",
+"  float dist2 = dot(oc, oc) - aoLongo * aoLongo;",
+"  float r = RAIO * max(uCrescer, 0.0);",
+"  float penumbra = (1.0-smoothstep(r * r * 0.45, r * r, dist2));",
+"  return penumbra * smoothstep(-0.2, 0.35, aoLongo) * step(0.01, uCrescer);",
+"}",
+"",
+"/* ---------- mesa de nogueira ---------- */",
+"vec3 corMesa(vec3 ro, vec3 rd, vec3 p, float t) {",
+"  float rBase = length(p.xz);",
+"  // veio da madeira: faixas ao longo de x, deformadas por fbm",
+"  float deform = fbm2(p.xz * vec2(0.55, 1.4)) * 2.6;",
+"  float veio = 0.5 + 0.5 * sin((p.z * 5.2 + deform * 4.6) * PI);",
+"  veio = pow(veio, 1.6);",
+"  float poro = fbm2(vec2(p.x * 3.0, p.z * 42.0));",
+"  vec3 madeira = mix(vec3(0.034, 0.021, 0.014),",
+"                     vec3(0.082, 0.052, 0.032), veio * 0.62);",
+"  madeira *= 0.72 + 0.55 * poro;",
+"  // tábuas: junta escura a cada 1,1 em z, tom muda por tábua",
+"  float tabua = floor((p.z + 0.55) / 1.1);",
+"  madeira *= 0.90 + 0.20 * hash(vec2(tabua, 3.7));",
+"  float junta = (1.0-smoothstep(0.0, 0.012,",
+"                  abs(fract((p.z + 0.55) / 1.1) - 0.5) * 1.1 - 0.538));",
+"  madeira *= 1.0 - junta * 0.55;",
+"  // riscos e poeira: roughness variando, nada de verniz de plástico",
+"  float risco = smoothstep(0.92, 1.0, ruido(vec2(p.x * 60.0, p.z * 3.0)));",
+"  float poeira = fbm2(p.xz * 14.0);",
+"  float brilho = clamp(0.34 + 0.30 * poro - 0.25 * risco",
+"                       - 0.18 * poeira, 0.05, 0.85);",
+"  // anel molhado de sabão em volta da base + poça depois do estouro",
+"  float anel = (1.0-smoothstep(0.86, 1.30, rBase)) * smoothstep(0.55, 0.84, rBase);",
+"  float poca = (1.0-smoothstep(0.4, 1.65, rBase)) * uMolhado;",
+"  float molhado = clamp(anel * 0.9 + poca, 0.0, 1.0);",
+"  madeira *= 1.0 - molhado * 0.42;",
+"  brilho = mix(brilho, 0.96, molhado);",
+"",
+"  vec3 n = vec3(0.0, 1.0, 0.0);",
+"  // micro-normal do veio para o reflexo quebrar um pouco",
+"  n = normalize(n + vec3((poro - 0.5) * 0.06, 0.0,",
+"                         (veio - 0.5) * 0.05) * (1.0 - molhado * 0.8));",
+"  vec3 luzDir = normalize(LUZ);",
+"  float difusa = max(dot(n, luzDir), 0.0);",
+"  float sombra = sombraBolha(p);",
+"  vec3 cor = madeira * (0.16 + difusa * 0.85 * (1.0 - sombra * 0.30))",
+"           * vec3(1.06, 0.98, 0.88);",
+"  cor += madeira * vec3(0.35, 0.42, 0.55) * 0.22; // preenchimento frio",
+"",
+"  // cáustica: a bolha foca a janela num crescente quente na sombra",
+"  vec2 foco = vec2(0.82, -0.10);",
+"  float df = length(p.xz - foco);",
+"  float crescente = exp(-pow((df - 0.34) / 0.13, 2.0));",
+"  float tremula = 0.75 + 0.5 * fbm2(p.xz * 7.0 + vec2(0.0, t * 0.35));",
+"  cor += vec3(1.0, 0.80, 0.55) * crescente * tremula * 0.34",
+"       * step(0.5, uCrescer) * (1.0 - max(uEstouro, 0.0));",
+"",
+"  // reflexo do ambiente (a janela risca a mesa) com Fresnel",
+"  vec3 refl = reflect(rd, n);",
+"  refl.y = abs(refl.y);",
+"  float fres = 0.03 + 0.97 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);",
+"  cor += ambiente(refl) * fres * brilho * 0.85;",
+"  // brilho especular direto da janela",
+"  vec3 meio = normalize(luzDir - rd);",
+"  cor += vec3(1.0, 0.88, 0.70)",
+"       * pow(max(dot(n, meio), 0.0), 90.0) * brilho * 1.4;",
+"",
+"  // reflexo da própria bolha na mesa molhada (raio refletido cruza ela)",
+"  if (molhado > 0.02 && uCrescer > 0.5) {",
+"    vec2 tb = cruzaBolha(p + vec3(0.0, 0.002, 0.0), refl, t);",
+"    if (tb.x > 0.0) {",
+"      vec3 pb = p + refl * tb.x;",
+"      vec3 nb = normalBolha(pb, t);",
+"      float cosI = clamp(dot(-refl, nb), 0.0, 1.0);",
+"      vec3 rf = refletanciaFilme(espessura(pb, t), cosI);",
+"      vec3 reflexoBolha = ambiente(reflect(refl, nb)) * (0.30 + 1.4 * rf)",
+"                        + rf * 0.20;",
+"      cor = mix(cor, reflexoBolha, molhado * fres * 0.75);",
+"    }",
+"  }",
+"  // véu iridescente da poça de sabão sobre a madeira",
+"  if (molhado > 0.02) {",
+"    float dPoca = 260.0 + 420.0 * fbm2(p.xz * 3.4 + vec2(t * 0.02, 0.0));",
+"    vec3 rf = refletanciaFilme(dPoca, clamp(dot(-rd, n), 0.0, 1.0));",
+"    cor += rf * ambiente(refl) * molhado * 0.35;",
+"  }",
+"",
+"  // sombra de contato: anel escuro e duro abraçando a base",
+"  float contato = exp(-pow((rBase - 0.90) / 0.15, 2.0));",
+"  cor *= 1.0 - contato * 0.66 * step(0.5, uCrescer);",
+"  cor *= 1.0 - (1.0-smoothstep(0.55, 0.95, rBase)) * 0.35 * step(0.5, uCrescer);",
+"  // longe, a mesa morre na penumbra da sala",
+"  cor *= exp(-max(length(p.xz) - 2.6, 0.0) * 0.16);",
+"  return cor;",
+"}",
+"",
+"/* ---------- parede ao fundo ---------- */",
+"vec3 corParede(vec3 p) {",
+"  float reboco = fbm2(p.xy * 2.6);",
+"  vec3 cor = mix(vec3(0.016, 0.019, 0.025),",
+"                 vec3(0.034, 0.037, 0.046), reboco);",
+"  // janela distante e desfocada à direita: contraste sem competir",
+"  vec2 q = (p.xy - vec2(2.15, 2.05)) / vec2(0.62, 0.92);",
+"  float dentro = (1.0-smoothstep(0.68, 1.06, abs(q.x)))",
+"               * (1.0-smoothstep(0.72, 1.06, abs(q.y)));",
+"  float caixilho = smoothstep(0.05, 0.14, abs(q.x))",
+"                 * smoothstep(0.04, 0.12, abs(q.y - 0.08));",
+"  vec3 vidro = mix(vec3(0.09, 0.105, 0.135), vec3(0.145, 0.16, 0.19),",
+"                   clamp(q.y * 0.5 + 0.5, 0.0, 1.0));",
+"  cor = mix(cor, vidro * (0.35 + 0.65 * caixilho), dentro * 0.85);",
+"  // halo de luz vazando dela para a parede",
+"  cor += vec3(0.30, 0.34, 0.42) * exp(-dot(q, q) * 0.55) * 0.16;",
+"  // rodapé e sombra de canto junto à mesa",
+"  cor *= 0.45 + 0.55 * smoothstep(0.0, 0.85, p.y);",
+"  cor *= 1.0 - (1.0-smoothstep(0.0, 0.16, p.y)) * 0.5;",
+"  return cor;",
+"}",
+"",
+"/* Fundo atrás da bolha: mesa ou parede, o que o raio encontra.",
+"   Também serve para a vista refratada através do filme. */",
+"vec3 fundo(vec3 ro, vec3 rd, float t, out float tFundo) {",
+"  float tMesa = (rd.y < -0.0001) ? -ro.y / rd.y : 1e5;",
+"  float tParede = (rd.z < -0.0001) ? (-3.6 - ro.z) / rd.z : 1e5;",
+"  vec3 pMesa = ro + rd * tMesa;",
+"  if (tMesa < tParede && pMesa.z > -3.6) {",
+"    tFundo = tMesa;",
+"    return corMesa(ro, rd, pMesa, t);",
+"  }",
+"  if (tParede < 1e4) {",
+"    tFundo = tParede;",
+"    return corParede(ro + rd * tParede);",
+"  }",
+"  tFundo = 1e5;",
+"  return ambiente(rd) * 0.6;",
+"}",
+"",
+"/* Bolhinhas satélite e gotas na mesa: escala e história da cena. */",
+"vec4 satelites(vec3 ro, vec3 rd, float t) {",
+"  vec4 acumulado = vec4(0.0);",
+"  // duas bolhinhas encostadas na base, filme mais grosso e colorido",
+"  for (int i = 0; i < 2; i++) {",
+"    float fi = float(i);",
+"    vec3 c = (i == 0) ? vec3(-1.08, 0.085, 0.52) : vec3(1.04, 0.055, 0.74);",
+"    float r = (i == 0) ? 0.17 : 0.11;",
+"    vec2 tt = cruzaEsfera(ro, rd, c, r);",
+"    if (tt.x > 0.0) {",
+"      vec3 p = ro + rd * tt.x;",
+"      if (p.y > 0.004) {",
+"        vec3 n = normalize(p - c);",
+"        float cosI = clamp(dot(-rd, n), 0.0, 1.0);",
+"        float d = 480.0 + 520.0 * ruido3(p * 6.0 + fi * 4.0);",
+"        vec3 rf = refletanciaFilme(d, cosI);",
+"        float fres = 0.02 + 0.98 * pow(1.0 - cosI, 5.0);",
+"        vec3 cor = ambiente(reflect(rd, n)) * (0.55 + 0.85 * rf) + rf * 0.07;",
+"        float alfa = clamp(0.08 + max(max(rf.r, rf.g), rf.b) * 0.42",
+"                           + fres * 0.45, 0.0, 0.94);",
+"        acumulado = vec4(mix(acumulado.rgb, cor, alfa),",
+"                         max(acumulado.a, alfa));",
+"      }",
+"    }",
+"  }",
+"  // gotinhas de sabão espalhadas: calotas que devolvem a janela",
+"  for (int i = 0; i < 9; i++) {",
+"    float fi = float(i);",
+"    float ang = hash(vec2(fi, 1.3)) * 6.2831853;",
+"    float dist = 1.15 + hash(vec2(fi, 7.9)) * 1.15;",
+"    float r = 0.018 + hash(vec2(fi, 4.1)) * 0.030;",
+"    vec3 c = vec3(cos(ang) * dist, r * 0.35, sin(ang) * dist * 0.8 + 0.25);",
+"    vec2 tt = cruzaEsfera(ro, rd, c, r);",
+"    if (tt.x > 0.0) {",
+"      vec3 p = ro + rd * tt.x;",
+"      if (p.y > 0.002) {",
+"        vec3 n = normalize(p - c);",
+"        float cosI = clamp(dot(-rd, n), 0.0, 1.0);",
+"        vec3 rf = refletanciaFilme(320.0 + fi * 90.0, cosI);",
+"        vec3 cor = ambiente(reflect(rd, n)) * (0.4 + 1.3 * rf) + rf * 0.18;",
+"        float alfa = clamp(0.35 + pow(1.0 - cosI, 3.0) * 0.6, 0.0, 0.96);",
+"        acumulado = vec4(mix(acumulado.rgb, cor, alfa),",
+"                         max(acumulado.a, alfa));",
+"      }",
+"    }",
+"  }",
+"  return acumulado;",
+"}",
+"",
+"/* ---------- a bolha ---------- */",
+"vec3 corBolha(vec3 ro, vec3 rd, vec2 tt, vec3 atras, float t,",
+"              vec3 p, vec3 n, vec3 rf) {",
+"  vec3 centro = centroBolha();",
+"  vec3 origemFuro = normalize(vec3(-0.28, 0.90, 0.34)); // onde o filme preto abre",
+"  float raioFuro = (uEstouro < 0.0) ? -1.0 : uEstouro * 2.9;",
+"",
+"  // face de trás (vista por dentro): filme mais escuro, cores invertidas",
+"  vec3 pTras = ro + rd * tt.y;",
+"  vec3 nTras = normalBolha(pTras, t);",
+"  vec3 cor = atras;",
+"  if (pTras.y > 0.01) {",
+"    float cosTras = clamp(dot(-rd, -nTras), 0.0, 1.0);",
+"    vec3 rfTras = refletanciaFilme(espessura(pTras, t) * 0.85, cosTras);",
+"    vec3 reflTras = ambiente(reflect(rd, -nTras)) * (0.22 + 0.50 * rfTras)",
+"                  + rfTras * 0.05;",
+"    float alfaTras = clamp(0.04 + max(max(rfTras.r, rfTras.g), rfTras.b) * 0.24,",
+"                           0.0, 0.78);",
+"    vec3 dirTras = normalize(pTras - centro);",
+"    float angTras = acos(clamp(dot(dirTras, origemFuro), -1.0, 1.0));",
+"    float farrapo = (fbm3(dirTras * 6.0 + 3.0) - 0.5) * 0.35;",
+"    alfaTras *= smoothstep(raioFuro * 0.82 + farrapo,",
+"                           raioFuro * 0.82 + farrapo + 0.10, angTras);",
+"    cor = mix(cor, reflTras, alfaTras);",
+"  }",
+"",
+"  // face da frente: interferência + Fresnel devolvendo a janela",
+"  float cosI = clamp(dot(-rd, n), 0.0, 1.0);",
+"  float fres = 0.02 + 0.98 * pow(1.0 - cosI, 5.0);",
+"  vec3 reflDir = reflect(rd, n);",
+"  vec3 frente = ambiente(reflDir) * (0.55 + 0.85 * rf) + rf * 0.07;",
+"  // faísca especular da janela sobre o filme",
+"  vec3 meio = normalize(normalize(LUZ) - rd);",
+"  float ggx = pow(max(dot(n, meio), 0.0), 240.0);",
+"  frente += vec3(1.0, 0.90, 0.74) * ggx * (0.35 + rf) * 2.4;",
+"  float alfa = clamp(0.05 + max(max(rf.r, rf.g), rf.b) * 0.42",
+"                     + fres * 0.45, 0.0, 0.94);",
+"",
+"  // o furo do estouro: borda irregular com lábio iridescente brilhante",
+"  if (raioFuro >= 0.0) {",
+"    vec3 dirP = normalize(p - centro);",
+"    float ang = acos(clamp(dot(dirP, origemFuro), -1.0, 1.0));",
+"    float farrapo = (fbm3(dirP * 7.0 + 9.0) - 0.5) * 0.42;",
+"    float borda = raioFuro + farrapo;",
+"    float labio = exp(-pow((ang - borda) / 0.045, 2.0));",
+"    frente += (vec3(0.9, 0.95, 1.0) + rf * 2.0) * labio * 1.6;",
+"    alfa *= smoothstep(borda, borda + 0.035, ang);",
+"    alfa = max(alfa, labio * 0.9 * step(borda - 0.05, ang));",
+"  }",
+"  cor = mix(cor, frente, alfa);",
+"  return cor;",
+"}",
+"",
+"/* Gotas voando no estouro: nuvem de microesferas saindo do furo. */",
+"vec3 gotasEstouro(vec3 ro, vec3 rd) {",
+"  if (uEstouro < 0.0 || uEstouro > 0.92) return vec3(0.0);",
+"  vec3 origem = centroBolha() + normalize(vec3(-0.28, 0.90, 0.34)) * RAIO * 0.92;",
+"  vec3 brilho = vec3(0.0);",
+"  for (int i = 0; i < 30; i++) {",
+"    float fi = float(i);",
+"    vec3 dir = normalize(vec3(hash(vec2(fi, 2.2)) - 0.5,",
+"                              hash(vec2(fi, 5.5)) * 0.9,",
+"                              hash(vec2(fi, 8.8)) - 0.5) + vec3(-0.15, 0.55, 0.1));",
+"    float vel = 0.55 + hash(vec2(fi, 3.3)) * 1.15;",
+"    float idade = uEstouro;",
+"    vec3 pos = origem + dir * vel * idade * 1.15;",
+"    pos.y -= idade * idade * 0.85; // gravidade puxa a nuvem de volta",
+"    float r = 0.006 + hash(vec2(fi, 6.6)) * 0.013;",
+"    vec2 tt = cruzaEsfera(ro, rd, pos, r);",
+"    if (tt.x > 0.0) {",
+"      vec3 p = ro + rd * tt.x;",
+"      vec3 n = normalize(p - pos);",
+"      vec3 rf = refletanciaFilme(200.0 + fi * 37.0,",
+"                                 clamp(dot(-rd, n), 0.0, 1.0));",
+"      brilho += (ambiente(reflect(rd, n)) * 0.8 + rf * 0.9)",
+"              * (1.0 - idade) * 0.85;",
+"    }",
+"  }",
+"  return brilho;",
+"}",
+"",
+"/* ---------- pós: ACES, gama, vinheta, grão ---------- */",
+"vec3 aces(vec3 x) {",
+"  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),",
+"               0.0, 1.0);",
+"}",
+"",
+"void main() {",
+"  float t = uTempo;",
+"  vec2 uv = vTela;",
+"  uv.x *= uResolucao.x / uResolucao.y;",
+"",
+"  // câmera orbitando o alvo, com limites para a janela fazer sentido",
+"  vec3 alvo = vec3(-0.34, 0.74, 0.0);",
+"  float cy = cos(uYaw), sy = sin(uYaw);",
+"  float cp = cos(uPitch), sp = sin(uPitch);",
+"  vec3 ro = alvo + uDistancia * vec3(sy * cp, sp, cy * cp);",
+"  vec3 frente = normalize(alvo - ro);",
+"  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));",
+"  vec3 cima = cross(direita, frente);",
+"  float focal = 1.85;",
+"  vec3 rd = normalize(frente * focal + direita * uv.x + cima * uv.y);",
+"",
+"  float tFundo;",
+"  vec3 cor = fundo(ro, rd, t, tFundo);",
+"",
+"  // satélites e gotas sobre a mesa",
+"  vec4 sat = satelites(ro, rd, t);",
+"  cor = mix(cor, sat.rgb, sat.a);",
+"",
+"  // a protagonista",
+"  if (uCrescer > 0.01) {",
+"    vec2 tt = cruzaBolha(ro, rd, t);",
+"    if (tt.x > 0.0 && tt.x < tFundo) {",
+"      vec3 p = ro + rd * tt.x;",
+"      vec3 n = normalBolha(p, t);",
+"      // vista através do filme: refração leve distorce a mesa atrás",
+"      vec3 rdDentro = normalize(mix(rd, refract(rd, n, 1.0 / 1.33), 0.38));",
+"      float tAtras;",
+"      vec3 atras = fundo(p + rdDentro * 0.02, rdDentro, t, tAtras);",
+"      // o filme tinge o que passa: some um pouco do canal refletido",
+"      vec3 rf = refletanciaFilme(espessura(p, t),",
+"                                 clamp(dot(-rd, n), 0.0, 1.0));",
+"      atras *= 1.0 - rf * 0.20;",
+"      cor = corBolha(ro, rd, tt, atras, t, p, n, rf);",
+"    }",
+"  }",
+"  cor += gotasEstouro(ro, rd);",
+"",
+"  // exposição, ACES, gama",
+"  cor = aces(cor * 1.18);",
+"  cor = pow(cor, vec3(1.0 / 2.2));",
+"  // vinheta fotográfica",
+"  float vin = (1.0-smoothstep(0.45, 1.55, length(vTela * vec2(1.0, 1.12))));",
+"  cor *= mix(0.62, 1.0, vin);",
+"  // grão fino de sensor, parado no modo calmo",
+"  float grao = hash(vTela * uResolucao + fract(t) * 17.0 * (1.0 - uCalmo));",
+"  cor += (grao - 0.5) * 0.016;",
+"  gl_FragColor = vec4(cor, 1.0);",
+"}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+
+var programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+// quad de tela cheia: todo o trabalho é do fragment shader
+var buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER,
+  new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+var atributo = gl.getAttribLocation(programa, "posicao");
+gl.enableVertexAttribArray(atributo);
+gl.vertexAttribPointer(atributo, 2, gl.FLOAT, false, 0, 0);
+
+var U = {};
+["uResolucao", "uTempo", "uYaw", "uPitch", "uDistancia",
+ "uEstouro", "uCrescer", "uMolhado", "uCalmo"].forEach(function (nome) {
+  U[nome] = gl.getUniformLocation(programa, nome);
+});
+
+/* ---------- estado da cena e interação ---------- */
+var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)");
+var yawUsuario = 0, pitchUsuario = 0.27, distancia = 3.95;
+var yawAlvo = 0, pitchAlvo = 0.27, distanciaAlvo = 3.95;
+var ultimoToque = -10000;
+var fase = "inteira";       // inteira | estourando | sumida | renascendo
+var faseDesde = 0;
+var molhado = 0;
+var tempoCena = 0;
+var ultimoQuadro = performance.now();
+var arrastando = null;
+var ponteiros = {};
+
+function limitar(v, min, max) { return Math.min(max, Math.max(min, v)); }
+
+function estourar(agora) {
+  if (fase !== "inteira") return;
+  fase = "estourando";
+  faseDesde = agora;
+  botao.disabled = true;
+  estado.textContent = "estourou — só sobrou o anel molhado na mesa.";
+}
+
+botao.addEventListener("click", function () { estourar(performance.now()); });
+canvas.addEventListener("dblclick", function () { estourar(performance.now()); });
+
+canvas.addEventListener("pointerdown", function (e) {
+  canvas.setPointerCapture(e.pointerId);
+  ponteiros[e.pointerId] = { x: e.clientX, y: e.clientY };
+  arrastando = { x: e.clientX, y: e.clientY };
+  ultimoToque = performance.now();
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!ponteiros[e.pointerId]) return;
+  var anterior = ponteiros[e.pointerId];
+  ponteiros[e.pointerId] = { x: e.clientX, y: e.clientY };
+  ultimoToque = performance.now();
+  var ids = Object.keys(ponteiros);
+  if (ids.length === 2) {
+    // pinça: distância entre os dois dedos vira zoom
+    var a = ponteiros[ids[0]], b = ponteiros[ids[1]];
+    var d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (canvas._pinca) {
+      distanciaAlvo = limitar(distanciaAlvo * canvas._pinca / d, 3.1, 5.8);
+    }
+    canvas._pinca = d;
+    return;
+  }
+  if (arrastando) {
+    yawAlvo = limitar(yawAlvo - (e.clientX - anterior.x) * 0.005, -1.05, 1.05);
+    pitchAlvo = limitar(pitchAlvo + (e.clientY - anterior.y) * 0.004, 0.10, 0.78);
+  }
+});
+function soltar(e) {
+  delete ponteiros[e.pointerId];
+  if (Object.keys(ponteiros).length < 2) canvas._pinca = 0;
+  if (Object.keys(ponteiros).length === 0) arrastando = null;
+}
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  distanciaAlvo = limitar(distanciaAlvo + e.deltaY * 0.0035, 3.1, 5.8);
+  ultimoToque = performance.now();
+}, { passive: false });
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  var w = Math.round(canvas.clientWidth * dpr);
+  var h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+
+/* Linha do tempo do estouro: furo abre (0,65 s), mesa molhada sozinha
+   (0,9 s), bolha nova cresce da poça (1,5 s) e volta a drenar. */
+function valoresDaFase(agora) {
+  var dt = (agora - faseDesde) / 1000;
+  if (fase === "estourando") {
+    if (dt >= 0.65) { fase = "sumida"; faseDesde = agora; molhado = 1; }
+    else return { estouro: dt / 0.65, crescer: 1 };
+  }
+  if (fase === "sumida") {
+    if (dt >= 0.9) {
+      fase = "renascendo"; faseDesde = agora;
+      estado.textContent = "outra está nascendo da poça de sabão…";
+    } else return { estouro: -1, crescer: 0 };
+  }
+  if (fase === "renascendo") {
+    var k = Math.min(dt / 1.5, 1);
+    var suave = k * k * (3 - 2 * k);
+    if (k >= 1) {
+      fase = "inteira";
+      botao.disabled = false;
+      estado.textContent = "o topo está afinando…";
+    }
+    return { estouro: -1, crescer: Math.max(suave, 0.001) };
+  }
+  return { estouro: -1, crescer: 1 };
+}
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { ultimoQuadro = agora; return; }
+  var dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  tempoCena += dt;
+  redimensionar();
+
+  var calmo = reduzido.matches ? 1 : 0;
+  // órbita automática lenta, só quando ninguém mexeu há 4 s
+  var ocioso = agora - ultimoToque > 4000;
+  var deriva = (!calmo && ocioso) ? Math.sin(tempoCena * 0.11) * 0.34 : 0;
+  var derivaPitch = (!calmo && ocioso) ? Math.sin(tempoCena * 0.073 + 1.2) * 0.045 : 0;
+
+  // suavização exponencial: arrastar sem tranco, zoom sem salto
+  var k = 1 - Math.exp(-dt * 7);
+  yawUsuario += (yawAlvo - yawUsuario) * k;
+  pitchUsuario += (pitchAlvo - pitchUsuario) * k;
+  distancia += (distanciaAlvo - distancia) * k;
+  molhado = Math.max(0, molhado - dt * 0.05);
+
+  var v = valoresDaFase(agora);
+  gl.uniform2f(U.uResolucao, canvas.width, canvas.height);
+  gl.uniform1f(U.uTempo, tempoCena);
+  gl.uniform1f(U.uYaw, yawUsuario + deriva);
+  gl.uniform1f(U.uPitch, limitar(pitchUsuario + derivaPitch, 0.06, 0.85));
+  gl.uniform1f(U.uDistancia, distancia);
+  gl.uniform1f(U.uEstouro, v.estouro);
+  gl.uniform1f(U.uCrescer, v.crescer);
+  gl.uniform1f(U.uMolhado, molhado);
+  gl.uniform1f(U.uCalmo, calmo);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

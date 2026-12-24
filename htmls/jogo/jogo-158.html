@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mercadinho da Vila — tycoon de fila</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #f3ead8; color: #263238; }
+  header { background: #14532d; color: #fff8e7; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; }
+  h1 { font-size: 20px; margin: 0; margin-right: auto; }
+  .stat { font-size: 15px; font-weight: 600; white-space: nowrap; }
+  .stat b { color: #ffd166; }
+  main { max-width: 980px; margin: 0 auto; padding: 12px; }
+  canvas { display: block; width: 100%; height: auto; background: #fdf6e3; border: 3px solid #14532d; border-radius: 14px; }
+  .botoes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  button { font: inherit; font-weight: 700; border: 2px solid #14532d; border-radius: 10px; padding: 9px 14px; background: #ffd166; color: #263238; cursor: pointer; }
+  button.sec { background: #fff8e7; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button:focus-visible { outline: 3px solid #e76f51; outline-offset: 2px; }
+  footer { max-width: 980px; margin: 0 auto; padding: 0 12px 14px; font-size: 14px; }
+  #recado { font-weight: 700; min-height: 20px; margin: 8px 0 0; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mercadinho da Vila</h1>
+  <span class="stat">Caixa <b id="hudDinheiro">R$ 60</b></span>
+  <span class="stat">Meta <b>R$ 400</b></span>
+  <span class="stat">Tempo <b id="hudTempo">90s</b></span>
+  <span class="stat">Atendidos <b id="hudAtendidos">0</b></span>
+  <span class="stat">Desistiram <b id="hudDesistiram">0/5</b></span>
+</header>
+<main>
+  <canvas id="tela" width="960" height="540" aria-label="Loja vista de cima: prateleiras à esquerda, clientes na fila e dois caixas à direita"></canvas>
+  <p id="recado" role="status">Atende a fila antes que a paciência acabe, mano.</p>
+  <div class="botoes">
+    <button id="btnAtender" type="button">Atender próximo (Espaço)</button>
+    <button id="btnCaixa2" class="sec" type="button" disabled>Contratar caixa 2 — R$ 120</button>
+    <button id="btnPrateleira" class="sec" type="button" disabled>Prateleira nova — R$ 80</button>
+    <button id="btnReiniciar" class="sec" type="button">Reiniciar o dia</button>
+  </div>
+</main>
+<footer>Espaço ou toque em “Atender próximo” passa a compra de quem está na frente da fila. Cliente com a barra de paciência zerada vai embora; 5 desistências ou o relógio zerado sem bater R$ 400 é derrota. Caixa 2 abre a segunda fila e a prateleira nova sobe o preço médio.</footer>
+<script>
+"use strict";
+const tela = document.getElementById("tela");
+const ctx = tela.getContext("2d");
+const hudDinheiro = document.getElementById("hudDinheiro");
+const hudTempo = document.getElementById("hudTempo");
+const hudAtendidos = document.getElementById("hudAtendidos");
+const hudDesistiram = document.getElementById("hudDesistiram");
+const recado = document.getElementById("recado");
+const btnAtender = document.getElementById("btnAtender");
+const btnCaixa2 = document.getElementById("btnCaixa2");
+const btnPrateleira = document.getElementById("btnPrateleira");
+const btnReiniciar = document.getElementById("btnReiniciar");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const META = 400, TEMPO_DIA = 90, MAX_DESISTENCIAS = 5;
+const PRECO_CAIXA2 = 120, PRECO_PRATELEIRA = 80, TEMPO_ATENDIMENTO = 1.4;
+const CORES_CLIENTE = ["#e76f51", "#2a9d8f", "#457b9d", "#e9c46a", "#9b5de5", "#ef476f", "#06d6a0", "#f4845f"];
+const FILAS_Y = [168, 372];
+const VAGAS_PRATELEIRA = [
+  { x: 150, y: 172 }, { x: 255, y: 172 }, { x: 150, y: 276 }, { x: 255, y: 276 },
+  { x: 150, y: 380 }, { x: 255, y: 380 }
+];
+
+let dinheiro, tempoRestante, atendidos, desistiram, clientes, caixas, temCaixa2, temPrateleira;
+let proximoSpawn, corAtual, jogoAtivo, ultimoInstante;
+
+function vagaFila(fila, indice) { return { x: 628 - indice * 62, y: FILAS_Y[fila] }; }
+
+function novoCliente(x, y, estado) {
+  const c = {
+    x: x, y: y, alvoX: x, alvoY: y, estado: estado,
+    cor: CORES_CLIENTE[corAtual % CORES_CLIENTE.length],
+    paciencia: 26, pacienciaMax: 26, tempoCompra: 0, fila: 0,
+    valor: 18 + Math.floor(Math.random() * 21), vaga: null, pontos: []
+  };
+  corAtual++;
+  return c;
+}
+
+function reiniciar() {
+  dinheiro = 60; tempoRestante = TEMPO_DIA; atendidos = 0; desistiram = 0;
+  clientes = []; temCaixa2 = false; temPrateleira = false;
+  proximoSpawn = 2.4; corAtual = 0; jogoAtivo = true;
+  caixas = [{ ocupado: 0, cliente: null }, { ocupado: 0, cliente: null }];
+  // Cena inicial já viva: dois comprando, três na fila do caixa 1.
+  const a = novoCliente(150, 172, "comprando"); a.tempoCompra = 3.2; a.vaga = VAGAS_PRATELEIRA[0];
+  const b = novoCliente(255, 276, "comprando"); b.tempoCompra = 5.0; b.vaga = VAGAS_PRATELEIRA[3];
+  clientes.push(a, b);
+  for (let i = 0; i < 4; i++) {
+    const p = vagaFila(0, i);
+    const c = novoCliente(p.x, p.y, "fila");
+    c.paciencia = 26 - i * 3;
+    clientes.push(c);
+  }
+  recado.textContent = "Atende a fila antes que a paciência acabe, mano.";
+  atualizarHud();
+}
+
+function tamanhoFila(fila) {
+  return clientes.filter(c => (c.estado === "fila" || c.estado === "indoFila") && c.fila === fila).length;
+}
+
+function entrarNaFila(c) {
+  c.fila = (temCaixa2 && tamanhoFila(1) < tamanhoFila(0)) ? 1 : 0;
+  const indice = tamanhoFila(c.fila);
+  const p = vagaFila(c.fila, indice);
+  c.estado = "indoFila";
+  c.pontos = [{ x: 400, y: c.y }, { x: 400, y: FILAS_Y[c.fila] }, p];
+}
+
+function spawnCliente() {
+  const livres = VAGAS_PRATELEIRA.filter(v => !clientes.some(c => c.vaga === v));
+  if (!livres.length) return;
+  const vaga = livres[Math.floor(Math.random() * livres.length)];
+  const c = novoCliente(96, 500, "indoComprar");
+  c.vaga = vaga;
+  c.pontos = [{ x: 96, y: vaga.y }, { x: vaga.x, y: vaga.y }];
+  clientes.push(c);
+}
+
+function mover(c, dt) {
+  if (!c.pontos.length) return true;
+  const p = c.pontos[0];
+  const dx = p.x - c.x, dy = p.y - c.y;
+  const dist = Math.hypot(dx, dy);
+  const passo = 150 * dt;
+  if (dist <= passo) { c.x = p.x; c.y = p.y; c.pontos.shift(); return c.pontos.length === 0; }
+  c.x += dx / dist * passo; c.y += dy / dist * passo;
+  return false;
+}
+
+function atender() {
+  if (!jogoAtivo) return;
+  for (let f = 0; f < 2; f++) {
+    if (f === 1 && !temCaixa2) continue;
+    if (caixas[f].ocupado > 0) continue;
+    const frente = clientes.find(c => c.estado === "fila" && c.fila === f &&
+      Math.abs(c.x - vagaFila(f, 0).x) < 4);
+    if (frente) {
+      frente.estado = "atendendo";
+      caixas[f].ocupado = TEMPO_ATENDIMENTO;
+      caixas[f].cliente = frente;
+      return;
+    }
+  }
+  recado.textContent = "Ninguém na frente do caixa livre agora.";
+}
+
+function encerrar(venceu, texto) {
+  jogoAtivo = false;
+  recado.textContent = texto;
+  atualizarHud();
+}
+
+function atualizar(dt) {
+  if (!jogoAtivo) return;
+  tempoRestante -= dt;
+  if (tempoRestante <= 0) {
+    tempoRestante = 0;
+    encerrar(dinheiro >= META, dinheiro >= META ? "Meta batida, dia fechado no lucro!" : "Acabou o dia e faltou grana pra meta. Tenta de novo.");
+    return;
+  }
+  proximoSpawn -= dt;
+  if (proximoSpawn <= 0) {
+    spawnCliente();
+    proximoSpawn = temPrateleira ? 1.9 : 2.4;
+  }
+  for (let f = 0; f < 2; f++) {
+    if (caixas[f].ocupado > 0) {
+      caixas[f].ocupado -= dt;
+      if (caixas[f].ocupado <= 0 && caixas[f].cliente) {
+        const c = caixas[f].cliente;
+        const ganho = c.valor + (temPrateleira ? 6 : 0);
+        dinheiro += ganho; atendidos++;
+        recado.textContent = "Venda fechada: +R$ " + ganho + ". Bora pro próximo.";
+        c.estado = "saindo"; c.vaga = null;
+        c.pontos = [{ x: 400, y: FILAS_Y[f] }, { x: 400, y: 500 }, { x: 96, y: 500 }];
+        caixas[f].cliente = null;
+        if (dinheiro >= META) { encerrar(true, "R$ " + dinheiro + " no caixa: meta batida, loja voando!"); return; }
+      }
+    }
+  }
+  // Reposiciona quem está na fila conforme a ordem de chegada.
+  for (let f = 0; f < 2; f++) {
+    const naFila = clientes.filter(c => c.estado === "fila" && c.fila === f);
+    naFila.forEach((c, i) => { const p = vagaFila(f, i); c.alvoX = p.x; c.alvoY = p.y; });
+  }
+  for (const c of clientes) {
+    if (c.estado === "indoComprar") {
+      if (mover(c, dt)) { c.estado = "comprando"; c.tempoCompra = 2.5 + Math.random() * 3; }
+    } else if (c.estado === "comprando") {
+      c.tempoCompra -= dt;
+      if (c.tempoCompra <= 0) { c.vaga = null; entrarNaFila(c); }
+    } else if (c.estado === "indoFila") {
+      if (mover(c, dt)) c.estado = "fila";
+      c.paciencia -= dt * 0.5;
+    } else if (c.estado === "fila") {
+      const dx = c.alvoX - c.x, dy = c.alvoY - c.y, dist = Math.hypot(dx, dy);
+      if (dist > 2) { const passo = Math.min(dist, 130 * dt); c.x += dx / dist * passo; c.y += dy / dist * passo; }
+      c.paciencia -= dt;
+      if (c.paciencia <= 0) {
+        c.estado = "saindo"; desistiram++;
+        recado.textContent = "Um cliente cansou de esperar e vazou. Fila parada mata a loja.";
+        c.pontos = [{ x: c.x, y: 500 }, { x: 96, y: 500 }];
+        if (desistiram >= MAX_DESISTENCIAS) { encerrar(false, "Cinco clientes desistiram: a fama da loja afundou. Reinicia aí."); return; }
+      }
+    } else if (c.estado === "saindo") {
+      mover(c, dt);
+    }
+  }
+  clientes = clientes.filter(c => !(c.estado === "saindo" && c.pontos.length === 0));
+  atualizarHud();
+}
+
+function atualizarHud() {
+  hudDinheiro.textContent = "R$ " + dinheiro;
+  hudTempo.textContent = Math.ceil(tempoRestante) + "s";
+  hudAtendidos.textContent = atendidos;
+  hudDesistiram.textContent = desistiram + "/" + MAX_DESISTENCIAS;
+  btnCaixa2.disabled = temCaixa2 || dinheiro < PRECO_CAIXA2 || !jogoAtivo;
+  btnCaixa2.textContent = temCaixa2 ? "Caixa 2 contratado" : "Contratar caixa 2 — R$ " + PRECO_CAIXA2;
+  btnPrateleira.disabled = temPrateleira || dinheiro < PRECO_PRATELEIRA || !jogoAtivo;
+  btnPrateleira.textContent = temPrateleira ? "Prateleira nova instalada" : "Prateleira nova — R$ " + PRECO_PRATELEIRA;
+  btnAtender.disabled = !jogoAtivo;
+}
+
+function retangulo(x, y, w, h, cor, raio) {
+  ctx.fillStyle = cor;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, raio || 8);
+  ctx.fill();
+}
+
+function desenharPrateleira(x, y, rotulo, cores) {
+  retangulo(x, y, 240, 44, "#8d5a2b", 8);
+  retangulo(x + 8, y + 6, 224, 22, "#a9713a", 5);
+  for (let i = 0; i < 8; i++) retangulo(x + 16 + i * 27, y + 9, 18, 16, cores[i % cores.length], 3);
+  ctx.fillStyle = "#fff8e7"; ctx.font = "bold 14px system-ui"; ctx.textAlign = "center";
+  ctx.fillText(rotulo, x + 120, y + 41);
+}
+
+function desenharCaixa(fila) {
+  const y = FILAS_Y[fila] - 42;
+  const aberto = fila === 0 || temCaixa2;
+  retangulo(700, y, 200, 84, aberto ? "#14532d" : "#9aa39d", 12);
+  retangulo(716, y + 12, 70, 34, "#263238", 5);
+  ctx.fillStyle = "#7bf1a8"; ctx.font = "bold 15px system-ui"; ctx.textAlign = "center";
+  ctx.fillText(aberto ? "R$ " + dinheiro : "fechado", 751, y + 35);
+  ctx.fillStyle = "#fff8e7"; ctx.font = "bold 17px system-ui";
+  ctx.fillText("CAIXA " + (fila + 1), 838, y + 35);
+  if (caixas[fila].ocupado > 0) {
+    const fracao = 1 - caixas[fila].ocupado / TEMPO_ATENDIMENTO;
+    retangulo(716, y + 58, 168, 10, "#0c3520", 5);
+    retangulo(716, y + 58, 168 * fracao, 10, "#ffd166", 5);
+  } else {
+    ctx.fillStyle = "#d9e8dc"; ctx.font = "13px system-ui";
+    ctx.fillText(aberto ? "livre" : "contrata pra abrir", 800, y + 66);
+  }
+}
+
+function desenharCliente(c) {
+  ctx.fillStyle = "rgba(38,50,56,.18)";
+  ctx.beginPath(); ctx.ellipse(c.x, c.y + 24, 17, 5, 0, 0, Math.PI * 2); ctx.fill();
+  retangulo(c.x - 15, c.y - 4, 30, 28, c.cor, 11);
+  ctx.fillStyle = "#f2c094";
+  ctx.beginPath(); ctx.arc(c.x, c.y - 15, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#263238";
+  ctx.beginPath(); ctx.arc(c.x, c.y - 19, 11, Math.PI, Math.PI * 2); ctx.fill();
+  if (c.estado === "comprando" || c.estado === "indoFila" || c.estado === "fila") {
+    retangulo(c.x + 12, c.y + 8, 15, 13, "#c96f2e", 3);
+    ctx.strokeStyle = "#8d5a2b"; ctx.lineWidth = 2;
+    ctx.strokeRect(c.x + 12, c.y + 8, 15, 13);
+  }
+  if (c.estado === "fila" || c.estado === "indoFila") {
+    const fracao = Math.max(0, c.paciencia / c.pacienciaMax);
+    retangulo(c.x - 18, c.y - 38, 36, 6, "#d8cfb8", 3);
+    retangulo(c.x - 18, c.y - 38, 36 * fracao, 6, fracao > 0.35 ? "#2a9d8f" : "#e63946", 3);
+  }
+}
+
+function desenhar() {
+  ctx.fillStyle = "#fdf6e3"; ctx.fillRect(0, 0, 960, 540);
+  ctx.fillStyle = "#efe3c8";
+  for (let x = 0; x < 960; x += 80) ctx.fillRect(x, 0, 2, 540);
+  retangulo(28, 24, 904, 52, "#ffd166", 12);
+  ctx.fillStyle = "#14532d"; ctx.font = "bold 24px system-ui"; ctx.textAlign = "center";
+  ctx.fillText("MERCADINHO DA VILA — pega, fila, paga, volta", 480, 58);
+  desenharPrateleira(60, 96, "bebidas", ["#e63946", "#457b9d", "#2a9d8f", "#e9c46a"]);
+  desenharPrateleira(60, 200, "mercearia", ["#f4845f", "#9b5de5", "#06d6a0", "#ef476f"]);
+  desenharPrateleira(60, 304, "limpeza", ["#4cc9f0", "#ffd166", "#80ed99", "#f72585"]);
+  if (temPrateleira) desenharPrateleira(60, 408, "ofertas do dia", ["#e76f51", "#2a9d8f", "#e9c46a", "#457b9d"]);
+  retangulo(52, 472, 96, 44, "#457b9d", 8);
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 14px system-ui"; ctx.textAlign = "center";
+  ctx.fillText("ENTRADA", 100, 499);
+  for (let f = 0; f < 2; f++) for (let i = 0; i < 5; i++) {
+    const p = vagaFila(f, i);
+    ctx.strokeStyle = "#d9c9a3"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(p.x, p.y + 6, 24, 0, Math.PI * 2); ctx.stroke();
+  }
+  desenharCaixa(0);
+  desenharCaixa(1);
+  const ordenados = [...clientes].sort((p, q) => p.y - q.y);
+  for (const c of ordenados) desenharCliente(c);
+  if (!jogoAtivo) {
+    retangulo(280, 228, 400, 84, "#14532d", 16);
+    ctx.fillStyle = "#fff8e7"; ctx.font = "bold 22px system-ui"; ctx.textAlign = "center";
+    ctx.fillText(dinheiro >= META ? "Dia fechado no lucro!" : "Fim do dia", 480, 264);
+    ctx.font = "15px system-ui";
+    ctx.fillText("Aperta “Reiniciar o dia” pra jogar de novo.", 480, 290);
+  }
+}
+
+function quadro(instante) {
+  const dt = Math.min(0.05, (instante - ultimoInstante) / 1000 || 0);
+  ultimoInstante = instante;
+  if (!document.hidden) { atualizar(dt); desenhar(); }
+  requestAnimationFrame(quadro);
+}
+
+btnAtender.addEventListener("click", atender);
+btnReiniciar.addEventListener("click", reiniciar);
+btnCaixa2.addEventListener("click", () => {
+  if (dinheiro >= PRECO_CAIXA2 && !temCaixa2) {
+    dinheiro -= PRECO_CAIXA2; temCaixa2 = true;
+    recado.textContent = "Caixa 2 aberto: a fila agora se divide sozinha.";
+    atualizarHud();
+  }
+});
+btnPrateleira.addEventListener("click", () => {
+  if (dinheiro >= PRECO_PRATELEIRA && !temPrateleira) {
+    dinheiro -= PRECO_PRATELEIRA; temPrateleira = true;
+    recado.textContent = "Prateleira nova no salão: preço médio +R$ 6 e mais gente entrando.";
+    atualizarHud();
+  }
+});
+tela.addEventListener("pointerdown", atender);
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space") { e.preventDefault(); atender(); }
+});
+window.addEventListener("resize", desenhar);
+reiniciar();
+ultimoInstante = performance.now();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

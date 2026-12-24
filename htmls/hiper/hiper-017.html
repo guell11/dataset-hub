@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panela de cobre martelado — pátina e vapor</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    font-family: Georgia, "Times New Roman", serif;
+    color: #f3e7d7;
+    background:
+      radial-gradient(ellipse 62% 54% at 18% 30%, rgba(255, 190, 120, .20), rgba(255,190,120,0) 62%),
+      radial-gradient(ellipse 90% 70% at 50% 108%, rgba(120, 62, 30, .34), rgba(0,0,0,0) 60%),
+      repeating-linear-gradient(90deg, rgba(255,255,255,.016) 0 2px, rgba(0,0,0,0) 2px 148px),
+      linear-gradient(180deg, #241a12 0%, #171009 46%, #0c0705 100%);
+  }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #vinheta {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse 78% 72% at 50% 46%, rgba(0,0,0,0) 52%, rgba(0,0,0,.58) 100%);
+  }
+  #hud {
+    position: fixed; top: 18px; left: 18px; z-index: 3;
+    width: min(338px, calc(100vw - 36px));
+    background: #17110c; border: 1px solid #7a5230; border-radius: 10px;
+    padding: 16px 18px 14px; box-shadow: 0 18px 44px rgba(0,0,0,.62);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 23px; line-height: 1.12; font-weight: 600; letter-spacing: .2px; }
+  #hud p { margin: 0; font-size: 14px; line-height: 1.45; color: #d8c3a5; }
+  #hud .material { color: #8fd0b2; font-style: italic; }
+  .controles { display: flex; align-items: center; gap: 12px; margin-top: 13px; flex-wrap: wrap; }
+  #btnMexer {
+    font: inherit; font-size: 14px; font-weight: 600; letter-spacing: .2px;
+    color: #1d1208; background: #d9905a; border: 1px solid #8a4f26;
+    border-radius: 6px; padding: 8px 14px; cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(255,220,180,.55), inset 0 -2px 0 rgba(90,45,15,.45);
+  }
+  #btnMexer:hover { background: #eba26c; }
+  #btnMexer:active { background: #c97f47; box-shadow: inset 0 2px 3px rgba(90,45,15,.5); }
+  #btnMexer:focus-visible, #faixaLuz:focus-visible { outline: 2px solid #8fd0b2; outline-offset: 2px; }
+  .luz { display: flex; align-items: center; gap: 7px; font-size: 13px; color: #d8c3a5; }
+  #faixaLuz { width: 104px; accent-color: #d9905a; }
+  .dica { margin-top: 10px !important; font-size: 12.5px !important; color: #a98f6f !important; }
+  @media (max-width: 560px) {
+    #hud { top: 12px; left: 12px; padding: 13px 15px 11px; }
+    #hud h1 { font-size: 19px; }
+    #hud p { font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Panela de cobre martelado com cabo de latão, pátina verde nas juntas e vapor subindo do caldo"></canvas>
+<div id="vinheta"></div>
+<section id="hud">
+  <h1>Panela de cobre martelado</h1>
+  <p>Cobre batido à mão, cabo e rebites de latão, <span class="material">pátina verde nas juntas</span> e vapor do caldo quente.</p>
+  <div class="controles">
+    <button id="btnMexer" type="button">Mexer o caldo</button>
+    <label class="luz" for="faixaLuz">Janela
+      <input id="faixaLuz" type="range" min="55" max="145" value="100" aria-label="Intensidade da luz da janela">
+    </label>
+  </div>
+  <p class="dica">Arraste para girar · role ou pinçe para aproximar</p>
+</section>
+<script>
+"use strict";
+/* Cobre martelado: WebGL puro offline, PBR próprio, F0 por metal, ACES. */
+const canvas = document.getElementById("cena");
+const btnMexer = document.getElementById("btnMexer");
+const faixaLuz = document.getElementById("faixaLuz");
+const gl = canvas.getContext("webgl", { alpha: true, antialias: true, depth: true });
+if (!gl) { document.querySelector("#hud p").textContent = "WebGL não disponível neste navegador."; throw new Error("sem webgl"); }
+
+const EXPOSICAO = 1.14;
+const F0_COBRE = [0.95, 0.64, 0.54];   /* cobre real: reflexo rosado, nunca cinza */
+const F0_LATAO = [0.91, 0.72, 0.42];   /* latão: reflexo dourado mais amarelo */
+const F0_ESTANHO = [0.72, 0.74, 0.76]; /* forro interno estanhado, fosco */
+const ROUGH_COBRE_MIN = 0.21, ROUGH_COBRE_MAX = 0.46;
+const LUZ_JANELA_POS = [-3.6, 4.6, 2.6];
+const LUZ_RECORTE_POS = [3.4, 2.1, -3.2];
+const MAT_COBRE = 0, MAT_LATAO = 1, MAT_ESTANHO = 2, MAT_CALDO = 3, MAT_PEDRA = 4, MAT_ORGANICO = 5;
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const VS_CENA = `
+attribute vec3 aPos; attribute vec3 aNor; attribute vec2 aUv; attribute float aMat;
+uniform mat4 uProj; uniform mat4 uVista;
+varying vec3 vObj; varying vec3 vNor; varying vec2 vUv; varying float vMat;
+void main() {
+  vObj = aPos; vNor = aNor; vUv = aUv; vMat = aMat;
+  gl_Position = uProj * uVista * vec4(aPos, 1.0);
+}`;
+
+const FS_CENA = `
+precision highp float;
+varying vec3 vObj; varying vec3 vNor; varying vec2 vUv; varying float vMat;
+uniform vec3 uCamera; uniform float uTempo; uniform float uLuz; uniform float uOndulacao;
+uniform vec3 uLuzJanela; uniform vec3 uLuzRecorte;
+
+float hash13(vec3 p) { p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float ruido3(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm3(vec3 p) {
+  float v = 0.0, a = 0.55;
+  for (int i = 0; i < 4; i++) { v += a * ruido3(p); p = p * 2.13 + vec3(7.7); a *= 0.5; }
+  return v;
+}
+/* Voronoi 3D (F1, F2, id): cada célula é uma batida do martelo. */
+vec3 voronoi3(vec3 p, out vec3 centro) {
+  vec3 ip = floor(p); float f1 = 8.0, f2 = 8.0, id = 0.0; centro = p;
+  for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec3 g = ip + vec3(float(x), float(y), float(z));
+    vec3 o = vec3(hash13(g), hash13(g + 19.19), hash13(g + 47.47));
+    vec3 c = g + 0.15 + 0.7 * o;
+    float d = dot(c - p, c - p);
+    if (d < f1) { f2 = f1; f1 = d; id = hash13(g + 3.3); centro = c; }
+    else if (d < f2) { f2 = d; }
+  }
+  return vec3(sqrt(f1), sqrt(f2), id);
+}
+/* Ambiente: quarto escuro + cards de borda definida (borra com o roughness). */
+float card(vec3 d, vec3 centro, vec3 eixoU, vec3 eixoV, vec2 meio, float borra) {
+  float w = dot(d, normalize(cross(eixoU, eixoV)));
+  if (w <= 0.02) return 0.0;
+  vec2 q = vec2(dot(d, eixoU), dot(d, eixoV)) / w;
+  vec2 b = (1.0-smoothstep(meio - borra, meio + borra, abs(q)));
+  return b.x * b.y;
+}
+vec3 ambiente(vec3 d, float rough) {
+  float borra = mix(0.012, 0.55, rough * rough);
+  vec3 cor = mix(vec3(0.055, 0.038, 0.026), vec3(0.16, 0.13, 0.10), smoothstep(-0.7, 0.9, d.y));
+  cor += vec3(0.10, 0.055, 0.028) * (1.0-smoothstep(-0.8, 0.1, d.y));            /* rebote quente da bancada */
+  cor += vec3(7.5, 5.6, 3.9) * card(d, vec3(-0.62, 0.42, 0.45), normalize(vec3(0.58, 0.0, 0.81)), normalize(vec3(-0.34, 0.91, 0.24)), vec2(0.42, 0.62), borra);
+  cor += vec3(3.4, 2.7, 1.9) * card(d, vec3(0.1, 1.0, -0.15), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.15, -0.99), vec2(1.15, 0.30), borra); /* faixa do teto */
+  cor += vec3(0.55, 0.72, 0.95) * card(d, vec3(0.85, 0.25, -0.45), normalize(vec3(-0.47, 0.0, -0.88)), vec3(0.0, 1.0, 0.0), vec2(0.36, 0.55), borra); /* janela fria ao fundo */
+  cor += vec3(1.15, 0.62, 0.30) * card(d, vec3(0.55, -0.05, 0.82), normalize(vec3(0.83, 0.0, -0.55)), vec3(0.0, 1.0, 0.0), vec2(0.55, 0.20), borra); /* brilho baixo da cozinha */
+  return cor;
+}
+float distribuicaoGGX(float ndh, float rough) {
+  float a = rough * rough, a2 = a * a;
+  float d = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / max(3.14159 * d * d, 1e-5);
+}
+float geometriaSmith(float ndv, float ndl, float rough) {
+  float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+vec3 fresnelSchlick(float cosT, vec3 f0) { return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0); }
+vec3 luzDireta(vec3 n, vec3 v, vec3 pos, vec3 cor, float forca, vec3 albedo, float metal, float rough, vec3 f0) {
+  vec3 l = normalize(pos - vObj);
+  vec3 h = normalize(l + v);
+  float ndl = max(dot(n, l), 0.0), ndv = max(dot(n, v), 0.001), ndh = max(dot(n, h), 0.0);
+  float dist = length(pos - vObj);
+  float atenua = forca / (1.0 + 0.055 * dist * dist);
+  vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
+  vec3 espec = distribuicaoGGX(ndh, rough) * geometriaSmith(ndv, ndl, rough) * f / max(4.0 * ndv * ndl, 0.001);
+  vec3 difuso = albedo * (1.0 - metal) * (1.0 - f) / 3.14159;
+  return (difuso + espec) * cor * ndl * atenua;
+}
+vec3 aces(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+
+/* Pátina só onde a umidade mora: juntas, placa do cabo, fendas. */
+float patinaMascara(float fenda, float mancha) {
+  float juntaBorda = (1.0-smoothstep(0.02, 0.16, abs(vObj.y - 1.015)));
+  float juntaBase = (1.0-smoothstep(0.02, 0.15, abs(vObj.y - 0.13)));
+  float placa = (1.0-smoothstep(0.10, 0.42, distance(vObj, vec3(1.14, 0.91, 0.0))));
+  float alca = (1.0-smoothstep(0.08, 0.34, distance(vObj, vec3(-1.15, 0.92, 0.0))));
+  float mora = max(max(juntaBorda, juntaBase), max(placa, alca));
+  float cru = mora * 0.85 + fenda * 0.55 + mancha * 0.45 - 0.52;
+  return smoothstep(0.0, 0.34, cru) * (0.35 + 0.65 * mora + 0.3 * fenda);
+}
+void main() {
+  vec3 n0 = normalize(vNor);
+  vec3 v = normalize(uCamera - vObj);
+  if (dot(n0, v) < 0.0 && vMat > 1.5 && vMat < 2.5) n0 = -n0; /* forro visto por dentro */
+  vec3 n = n0;
+  vec3 albedo = vec3(0.5); vec3 f0 = vec3(0.04);
+  float metal = 0.0, rough = 0.5, oclusao = 1.0;
+  float mancha = fbm3(vObj * 2.6 + 4.0);
+  float grao = ruido3(vObj * 90.0);
+
+  if (vMat < 0.5) { /* ===== COBRE MARTELADO ===== */
+    vec3 escala = vObj * 4.35;
+    vec3 centro;
+    vec3 vor = voronoi3(escala, centro);
+    float fenda = (1.0-smoothstep(0.015, 0.16, vor.y - vor.x));      /* 1 na fenda entre batidas */
+    float fundo = (1.0-smoothstep(0.03, 0.34, vor.x));               /* 1 no fundo da batida */
+    float anelPolido = smoothstep(0.10, 0.30, vor.x) * (1.0-smoothstep(0.34, 0.52, vor.x));
+    /* bump do martelado: inclina a normal para fora do centro da batida */
+    vec3 tangente = centro - escala;
+    tangente -= n0 * dot(tangente, n0);
+    float tl = length(tangente);
+    if (tl > 0.001) {
+      float inclinacao = sin(clamp(vor.x / 0.42, 0.0, 1.0) * 3.14159);
+      float parede = (1.0-smoothstep(0.45, 0.92, abs(n0.y))) * 0.75 + 0.25;
+      n = normalize(n0 - (tangente / tl) * inclinacao * 0.34 * parede);
+    }
+    float oxidado = smoothstep(0.52, 0.78, fbm3(vObj * 1.9 + 11.0));   /* véu marrom de uso */
+    float risco = smoothstep(0.965, 1.0, sin(atan(vObj.z, vObj.x) * 260.0 + fbm3(vObj * 6.0) * 22.0));
+    float patina = clamp(patinaMascara(fenda, mancha), 0.0, 1.0);
+    vec3 cobreLimpo = mix(vec3(0.72, 0.30, 0.16), vec3(0.85, 0.42, 0.22), anelPolido);
+    cobreLimpo *= 0.82 + 0.36 * vor.z;                                  /* cada batida com tom próprio */
+    cobreLimpo = mix(cobreLimpo, vec3(0.34, 0.17, 0.10), oxidado * 0.72);
+    cobreLimpo *= 1.0 - risco * 0.25;
+    vec3 verdePatina = mix(vec3(0.10, 0.42, 0.34), vec3(0.38, 0.68, 0.55), ruido3(vObj * 34.0));
+    verdePatina *= 0.75 + 0.5 * grao;                                   /* crosta granulada */
+    albedo = mix(cobreLimpo, verdePatina, patina);
+    metal = 1.0 - patina;                                               /* pátina é dielétrica */
+    f0 = mix(vec3(0.95, 0.64, 0.54), vec3(0.04), patina);
+    rough = mix(0.21, 0.46, clamp(fundo * 0.65 + oxidado * 0.55 + mancha * 0.3, 0.0, 1.0));
+    rough = mix(rough, 0.88, patina);
+    rough -= anelPolido * 0.07;                                         /* crista da batida polida pelo uso */
+    oclusao = 1.0 - fundo * 0.30 - fenda * 0.22;
+    oclusao *= 0.55 + 0.45 * smoothstep(0.0, 0.30, vObj.y);             /* sombra grudada na base */
+    oclusao *= 1.0 - (1.0-smoothstep(0.05, 0.30, distance(vObj, vec3(1.14, 0.91, 0.0)))) * 0.35;
+  } else if (vMat < 1.5) { /* ===== LATÃO DO CABO E REBITES ===== */
+    float borrao = fbm3(vec3(vObj.x * 1.4, vObj.y * 7.0, vObj.z * 7.0) + 2.0); /* digital e manuseio */
+    float riscoLongo = smoothstep(0.97, 1.0, sin(vObj.z * 320.0 + fbm3(vObj * 4.0) * 18.0));
+    float pertoJunta = (1.0-smoothstep(1.08, 1.55, vObj.x)) + (1.0-smoothstep(-1.28, -1.0, vObj.x));
+    float patina = smoothstep(0.58, 0.86, mancha * 0.7 + clamp(pertoJunta, 0.0, 1.0) * 0.45 + (1.0-smoothstep(-0.6, 0.2, n0.y)) * 0.22);
+    vec3 latao = mix(vec3(0.62, 0.42, 0.16), vec3(0.78, 0.56, 0.24), borrao);
+    latao *= 1.0 - riscoLongo * 0.2;
+    albedo = mix(latao, vec3(0.16, 0.46, 0.37), patina * 0.85);
+    metal = 1.0 - patina * 0.9;
+    f0 = mix(vec3(0.91, 0.72, 0.42), vec3(0.04), patina);
+    rough = mix(0.27, 0.52, borrao) + patina * 0.38;
+    oclusao = 0.72 + 0.28 * smoothstep(-0.9, 0.4, n0.y);
+  } else if (vMat < 2.5) { /* ===== FORRO ESTANHADO ===== */
+    float manchaCaldo = (1.0-smoothstep(0.84, 0.98, vObj.y)) * smoothstep(0.4, 0.75, fbm3(vObj * 5.0));
+    float verde = smoothstep(0.72, 0.92, fbm3(vObj * 4.2 + 23.0)) * (1.0-smoothstep(0.9, 1.06, vObj.y));
+    albedo = mix(vec3(0.55, 0.57, 0.58), vec3(0.38, 0.30, 0.20), manchaCaldo);
+    albedo = mix(albedo, vec3(0.22, 0.48, 0.39), verde * 0.7);
+    metal = 1.0 - verde * 0.8;
+    f0 = mix(vec3(0.72, 0.74, 0.76), vec3(0.04), verde);
+    rough = mix(0.42, 0.72, mancha) + verde * 0.2;
+    oclusao = 0.45 + 0.55 * smoothstep(0.80, 1.13, vObj.y);            /* fundo interno em sombra */
+  } else if (vMat < 3.5) { /* ===== CALDO QUENTE ===== */
+    float raio = length(vObj.xz);
+    float onda = sin(raio * 34.0 - uTempo * 2.6) * (0.25 + uOndulacao * 1.6);
+    float tremor = fbm3(vec3(vObj.x * 5.0, uTempo * 0.35, vObj.z * 5.0)) - 0.5;
+    n = normalize(n0 + vec3(vObj.x, 0.0, vObj.z) * onda * 0.035 + vec3(tremor, 0.0, -tremor) * 0.11);
+    vec3 centroBolha; vec3 vor = voronoi3(vec3(vObj.x * 13.0, uTempo * 0.22, vObj.z * 13.0), centroBolha);
+    float bolha = (1.0-smoothstep(0.05, 0.30, vor.x)) * step(0.72, vor.z);    /* bolhinhas subindo */
+    n = normalize(n + vec3(bolha * 0.35, 0.0, bolha * -0.2));
+    float gordura = smoothstep(0.55, 0.8, fbm3(vec3(vObj.x * 3.4, uTempo * 0.05, vObj.z * 3.4) + 8.0));
+    albedo = mix(vec3(0.16, 0.07, 0.025), vec3(0.42, 0.20, 0.06), gordura);
+    albedo *= 0.55 + 0.45 * (1.0-smoothstep(0.55, 1.0, raio));                /* menisco escuro na parede */
+    metal = 0.0; f0 = vec3(0.02);
+    rough = mix(0.07, 0.20, gordura) + bolha * 0.1;
+    oclusao = 0.8;
+  } else if (vMat < 4.5) { /* ===== BANCADA DE PEDRA ESCURA ===== */
+    float veio = fbm3(vec3(vObj.x * 0.8, 0.0, vObj.z * 3.2));
+    float salpico = step(0.93, ruido3(vObj * 160.0)) * 0.5 + step(0.96, ruido3(vObj * 70.0 + 5.0)) * 0.4;
+    albedo = mix(vec3(0.055, 0.048, 0.045), vec3(0.11, 0.10, 0.095), veio) + salpico * 0.10;
+    metal = 0.0; f0 = vec3(0.04);
+    rough = mix(0.38, 0.74, fbm3(vObj * 2.2 + 31.0));                   /* polido só em trechos */
+    /* sombra dura: elipse da panela + cápsula do cabo, borda curta */
+    vec2 q = (vObj.xz - vec2(0.22, 0.10)) / vec2(1.52, 1.18);
+    float sombraPanela = (1.0-smoothstep(0.90, 1.0, dot(q, q)));
+    vec2 a = vec2(1.15, 0.12), b = vec2(3.25, 0.42);
+    vec2 pa = vObj.xz - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    float sombraCabo = (1.0-smoothstep(0.16, 0.30, length(pa - ba * h)));
+    float contato = (1.0-smoothstep(1.02, 1.18, length(vObj.xz)));
+    oclusao = 1.0 - sombraPanela * 0.78 - sombraCabo * 0.55 - contato * 0.35;
+    oclusao = clamp(oclusao, 0.06, 1.0);
+    float respingo = smoothstep(0.78, 0.95, fbm3(vObj * 9.0 + 41.0)) * (1.0-smoothstep(1.3, 2.6, length(vObj.xz)));
+    rough = mix(rough, 0.12, respingo * 0.7);                           /* respingo molhado brilha */
+    albedo *= 1.0 - respingo * 0.35;
+  } else { /* ===== PIMENTA E LOURO NA BANCADA ===== */
+    float louro = step(0.5, vUv.x);
+    float fibra = fbm3(vObj * 26.0);
+    albedo = mix(vec3(0.035, 0.026, 0.02) * (0.7 + fibra), vec3(0.10, 0.16, 0.05) * (0.6 + fibra * 0.9), louro);
+    metal = 0.0; f0 = vec3(0.03);
+    rough = mix(0.55, 0.82, fibra);
+    oclusao = 0.55 + 0.45 * smoothstep(-0.5, 0.8, n0.y);
+  }
+
+  rough = clamp(rough, 0.04, 0.96);
+  vec3 cor = vec3(0.0);
+  cor += luzDireta(n, v, uLuzJanela, vec3(1.0, 0.82, 0.62), 26.0 * uLuz, albedo, metal, rough, f0);
+  cor += luzDireta(n, v, uLuzRecorte, vec3(0.62, 0.76, 1.0), 7.0, albedo, metal, rough, f0);
+  vec3 reflexo = reflect(-v, n);
+  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), f0);
+  vec3 especAmb = ambiente(reflexo, rough) * fres * (1.0 - rough * 0.45) * uLuz;
+  vec3 difAmb = mix(vec3(0.10, 0.06, 0.04), vec3(0.34, 0.28, 0.22), n.y * 0.5 + 0.5) * albedo * (1.0 - metal) * uLuz;
+  cor += (especAmb + difAmb) * oclusao;
+  cor *= oclusao * 0.35 + 0.65;
+  /* halo só no highlight estourado da janela, sem lavar a cena */
+  float brilho = max(dot(reflexo, normalize(uLuzJanela)), 0.0);
+  cor += vec3(1.0, 0.78, 0.52) * pow(brilho, 240.0) * 0.55 * uLuz * (1.0 - rough);
+  cor = aces(cor * 1.14);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+
+const VS_VAPOR = `
+attribute vec4 aSemente; attribute vec2 aCanto;
+uniform mat4 uProj; uniform mat4 uVista;
+uniform vec3 uDireita; uniform vec3 uCima;
+uniform float uTempo; uniform float uExplosao;
+varying vec2 vCanto; varying float vVida; varying float vSemente;
+void main() {
+  float ciclo = fract(uTempo * (0.055 + aSemente.w * 0.035) + aSemente.z);
+  vVida = ciclo; vSemente = aSemente.z;
+  float sobe = ciclo * (1.55 + uExplosao * 0.7);
+  float balanco = sin(uTempo * 0.7 + aSemente.z * 40.0 + ciclo * 5.2) * 0.14 * ciclo;
+  vec3 centro = vec3(aSemente.x + balanco + ciclo * ciclo * 0.35, 0.86 + sobe, aSemente.y + cos(uTempo * 0.55 + aSemente.z * 31.0) * 0.08 * ciclo);
+  float tamanho = (0.16 + ciclo * 0.62) * (0.75 + aSemente.w * 0.6) * (1.0 + uExplosao * 0.35);
+  vec3 pos = centro + (uDireita * aCanto.x + uCima * aCanto.y) * tamanho;
+  vCanto = aCanto;
+  gl_Position = uProj * uVista * vec4(pos, 1.0);
+}`;
+
+const FS_VAPOR = `
+precision highp float;
+varying vec2 vCanto; varying float vVida; varying float vSemente;
+uniform float uTempo; uniform float uLuz; uniform float uExplosao;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+  float r = length(vCanto);
+  float nuvem = ruido(vCanto * 2.6 + vec2(vSemente * 37.0, -uTempo * 0.22)) * 0.6
+              + ruido(vCanto * 5.4 + vec2(-uTempo * 0.13, vSemente * 19.0)) * 0.4;
+  float alfa = (1.0-smoothstep(0.15, 1.0, r + (nuvem - 0.5) * 0.85));
+  alfa *= sin(vVida * 3.14159);
+  alfa *= 0.13 + uExplosao * 0.10;
+  vec3 cor = mix(vec3(0.72, 0.74, 0.78), vec3(1.0, 0.90, 0.78), uLuz * 0.55);
+  gl_FragColor = vec4(cor, alfa);
+}`;
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function programa(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compilar(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compilar(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const progCena = programa(VS_CENA, FS_CENA);
+const progVapor = programa(VS_VAPOR, FS_VAPOR);
+
+/* --- malha acumulada: posição, normal, uv, material --- */
+const POS = [], NOR = [], UV = [], MAT = [], IDX = [];
+function vertice(p, n, u, v, mat) {
+  POS.push(p[0], p[1], p[2]); NOR.push(n[0], n[1], n[2]); UV.push(u, v); MAT.push(mat);
+  return POS.length / 3 - 1;
+}
+function triangulo(a, b, c) { IDX.push(a, b, c); }
+function quad(a, b, c, d) { triangulo(a, b, c); triangulo(a, c, d); }
+function normalDe(a, b, c) {
+  const u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], w = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+  const n = [u[1]*w[2]-u[2]*w[1], u[2]*w[0]-u[0]*w[2], u[0]*w[1]-u[1]*w[0]];
+  const l = Math.hypot(n[0], n[1], n[2]) || 1;
+  return [n[0]/l, n[1]/l, n[2]/l];
+}
+
+/* Panela em torno: cobre fora, estanho dentro, material por faixa. */
+function criarPanela() {
+  const perfil = [
+    [0.001, 0.035, MAT_COBRE], [0.55, 0.035, MAT_COBRE], [0.88, 0.045, MAT_COBRE],
+    [1.02, 0.09, MAT_COBRE], [1.10, 0.20, MAT_COBRE], [1.135, 0.48, MAT_COBRE],
+    [1.15, 0.80, MAT_COBRE], [1.16, 0.99, MAT_COBRE], [1.185, 1.06, MAT_COBRE],
+    [1.17, 1.125, MAT_COBRE], [1.10, 1.15, MAT_COBRE], [1.035, 1.125, MAT_ESTANHO],
+    [1.01, 1.04, MAT_ESTANHO], [1.00, 0.90, MAT_ESTANHO], [0.995, 0.825, MAT_ESTANHO]
+  ];
+  const seg = 128;
+  const normais = perfil.map((p, i) => {
+    const a = perfil[Math.max(0, i - 1)], b = perfil[Math.min(perfil.length - 1, i + 1)];
+    const dr = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dr, dy) || 1;
+    return [dy / l, -dr / l]; /* (radial, vertical) apontando para fora do perfil */
+  });
+  for (let faixa = 0; faixa < perfil.length - 1; faixa++) {
+    const mat = perfil[faixa + 1][2];
+    const anel = [];
+    for (let i = 0; i <= seg; i++) {
+      const t = (i / seg) * Math.PI * 2, ct = Math.cos(t), st = Math.sin(t);
+      anel.push([0, 1].map(k => {
+        const j = faixa + k, p = perfil[j], nr = normais[j];
+        return vertice([p[0] * ct, p[1], p[0] * st], [nr[0] * ct, nr[1], nr[0] * st], i / seg, p[1], mat);
+      }));
+    }
+    for (let i = 0; i < seg; i++) quad(anel[i][0], anel[i + 1][0], anel[i + 1][1], anel[i][1]);
+  }
+}
+/* Disco do caldo com anéis concêntricos (a ondulação mora no shader). */
+function criarCaldo() {
+  const seg = 96, aneis = 14, raio = 0.998, y = 0.825;
+  const grade = [];
+  for (let a = 0; a <= aneis; a++) {
+    grade.push([]);
+    for (let i = 0; i <= seg; i++) {
+      const t = (i / seg) * Math.PI * 2, r = (a / aneis) * raio;
+      grade[a].push(vertice([r * Math.cos(t), y, r * Math.sin(t)], [0, 1, 0], i / seg, a / aneis, MAT_CALDO));
+    }
+  }
+  for (let a = 0; a < aneis; a++) for (let i = 0; i < seg; i++)
+    quad(grade[a][i], grade[a + 1][i], grade[a + 1][i + 1], grade[a][i + 1]);
+}
+/* Toro genérico com eixo rotacionado por matriz 3x3 simples (colunas). */
+function criarToro(centro, raio, tubo, mat, eixo, achatarY) {
+  const segA = 72, segB = 20, grade = [];
+  const gira = p => [
+    centro[0] + eixo[0][0]*p[0] + eixo[1][0]*p[1] + eixo[2][0]*p[2],
+    centro[1] + (eixo[0][1]*p[0] + eixo[1][1]*p[1] + eixo[2][1]*p[2]) * (achatarY || 1),
+    centro[2] + eixo[0][2]*p[0] + eixo[1][2]*p[1] + eixo[2][2]*p[2]
+  ];
+  for (let i = 0; i <= segA; i++) {
+    grade.push([]);
+    const a = (i / segA) * Math.PI * 2;
+    for (let j = 0; j <= segB; j++) {
+      const b = (j / segB) * Math.PI * 2;
+      const local = [(raio + tubo * Math.cos(b)) * Math.cos(a), tubo * Math.sin(b), (raio + tubo * Math.cos(b)) * Math.sin(a)];
+      const nLocal = [Math.cos(b) * Math.cos(a), Math.sin(b), Math.cos(b) * Math.sin(a)];
+      const p = gira(local), q = gira(nLocal);
+      const nn = [q[0]-centro[0], q[1]-centro[1], q[2]-centro[2]];
+      const l = Math.hypot(nn[0], nn[1], nn[2]) || 1;
+      grade[i].push(vertice(p, [nn[0]/l, nn[1]/l, nn[2]/l], i / segA, j / segB, mat));
+    }
+  }
+  for (let i = 0; i < segA; i++) for (let j = 0; j < segB; j++)
+    quad(grade[i][j], grade[i + 1][j], grade[i + 1][j + 1], grade[i][j + 1]);
+}
+const EIXO_Y = [[1,0,0],[0,1,0],[0,0,1]];            /* toro deitado */
+const EIXO_Z = [[1,0,0],[0,0,1],[0,-1,0]];           /* toro em pé, plano XY */
+function criarEsfera(centro, raio, mat, escala, uvTipo) {
+  const segA = 28, segB = 18, grade = [];
+  for (let i = 0; i <= segA; i++) {
+    grade.push([]);
+    const a = (i / segA) * Math.PI * 2;
+    for (let j = 0; j <= segB; j++) {
+      const b = (j / segB) * Math.PI;
+      const d = [Math.sin(b) * Math.cos(a), Math.cos(b), Math.sin(b) * Math.sin(a)];
+      const p = [centro[0] + d[0]*raio*escala[0], centro[1] + d[1]*raio*escala[1], centro[2] + d[2]*raio*escala[2]];
+      const n = [d[0]/escala[0], d[1]/escala[1], d[2]/escala[2]];
+      const l = Math.hypot(n[0], n[1], n[2]) || 1;
+      grade[i].push(vertice(p, [n[0]/l, n[1]/l, n[2]/l], uvTipo, j / segB, mat));
+    }
+  }
+  for (let i = 0; i < segA; i++) for (let j = 0; j < segB; j++)
+    quad(grade[i][j], grade[i + 1][j], grade[i + 1][j + 1], grade[i][j + 1]);
+}
+/* Cabo de latão: barra chata afunilando, subindo de leve, com furo de pendurar. */
+function criarCabo() {
+  const passos = 10, aneis = [];
+  for (let i = 0; i <= passos; i++) {
+    const t = i / passos;
+    const x = 1.10 + t * 1.92;
+    const y = 0.93 + Math.sin(t * 1.25) * 0.17;
+    const meiaLargura = 0.155 - t * 0.05;
+    const meiaEspessura = 0.048 - t * 0.016;
+    const cantos = [[-meiaEspessura, -meiaLargura], [-meiaEspessura, meiaLargura], [meiaEspessura, meiaLargura], [meiaEspessura, -meiaLargura]];
+    aneis.push(cantos.map(c => [x, y + c[0], c[1]]));
+  }
+  for (let i = 0; i < passos; i++) {
+    for (let lado = 0; lado < 4; lado++) {
+      const prox = (lado + 1) % 4;
+      const a = aneis[i][lado], b = aneis[i + 1][lado], c = aneis[i + 1][prox], d = aneis[i][prox];
+      const n = normalDe(a, b, c);
+      quad(vertice(a, n, i / passos, lado / 4, MAT_LATAO), vertice(b, n, (i+1)/passos, lado / 4, MAT_LATAO),
+           vertice(c, n, (i+1)/passos, prox / 4, MAT_LATAO), vertice(d, n, i / passos, prox / 4, MAT_LATAO));
+    }
+  }
+  criarToro([3.13, 1.085, 0], 0.125, 0.037, MAT_LATAO, EIXO_Y, 0.62); /* argola do furo */
+  /* placa de fixação encostada na parede + 4 rebites */
+  const placa = [[1.10,0.76,-0.17],[1.10,0.76,0.17],[1.10,1.05,0.17],[1.10,1.05,-0.17],
+                 [1.17,0.76,-0.17],[1.17,0.76,0.17],[1.17,1.05,0.17],[1.17,1.05,-0.17]];
+  const faces = [[4,5,6,7],[1,0,3,2],[0,4,7,3],[5,1,2,6],[7,6,2,3],[0,1,5,4]];
+  for (const f of faces) {
+    const n = normalDe(placa[f[0]], placa[f[1]], placa[f[2]]);
+    quad(...f.map(k => vertice(placa[k], n, 0, 0, MAT_LATAO)));
+  }
+  for (const ry of [0.845, 0.975]) for (const rz of [-0.095, 0.095])
+    criarEsfera([1.175, ry, rz], 0.047, MAT_LATAO, [0.55, 1, 1], 0);
+}
+function criarBancada() {
+  const seg = 48, raio = 9.0, grade = [];
+  for (let a = 0; a <= 6; a++) {
+    grade.push([]);
+    for (let i = 0; i <= seg; i++) {
+      const t = (i / seg) * Math.PI * 2, r = Math.pow(a / 6, 1.6) * raio;
+      grade[a].push(vertice([r * Math.cos(t) + 0.4, 0, r * Math.sin(t)], [0, 1, 0], i / seg, a / 6, MAT_PEDRA));
+    }
+  }
+  for (let a = 0; a < 6; a++) for (let i = 0; i < seg; i++)
+    quad(grade[a][i], grade[a + 1][i], grade[a + 1][i + 1], grade[a][i + 1]);
+}
+function espalharTemperos() {
+  let semente = 7;
+  const aleatorio = () => { semente = (semente * 16807) % 2147483647; return semente / 2147483647; };
+  for (let i = 0; i < 16; i++) {
+    const ang = 2.4 + aleatorio() * 1.5, dist = 1.55 + aleatorio() * 0.9;
+    criarEsfera([Math.cos(ang) * dist + 0.3, 0.035, Math.sin(ang) * dist + 0.55],
+      0.037 + aleatorio() * 0.012, MAT_ORGANICO, [1, 0.88, 1], 0);
+  }
+  for (let i = 0; i < 3; i++) {
+    const ang = 3.5 + i * 0.35;
+    criarEsfera([Math.cos(ang) * 1.95 + 0.3, 0.022, Math.sin(ang) * 1.95 + 0.75],
+      0.17, MAT_ORGANICO, [1.7, 0.14, 0.62], 1);
+  }
+}
+criarPanela();
+criarCaldo();
+criarToro([0, 1.115, 0], 1.145, 0.042, MAT_COBRE, EIXO_Y, 1);      /* borda enrolada */
+criarToro([0, 0.085, 0], 1.045, 0.052, MAT_COBRE, EIXO_Y, 0.8);    /* anel da base */
+criarToro([-1.24, 0.92, 0], 0.20, 0.045, MAT_LATAO, EIXO_Z, 1);    /* alça oposta */
+criarCabo();
+criarBancada();
+espalharTemperos();
+
+function bufferDe(dados, tipo) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(tipo, b);
+  gl.bufferData(tipo, dados, gl.STATIC_DRAW);
+  return b;
+}
+const bufPos = bufferDe(new Float32Array(POS), gl.ARRAY_BUFFER);
+const bufNor = bufferDe(new Float32Array(NOR), gl.ARRAY_BUFFER);
+const bufUv = bufferDe(new Float32Array(UV), gl.ARRAY_BUFFER);
+const bufMat = bufferDe(new Float32Array(MAT), gl.ARRAY_BUFFER);
+const bufIdx = bufferDe(new Uint32Array(IDX), gl.ELEMENT_ARRAY_BUFFER);
+gl.getExtension("OES_element_index_uint");
+
+/* vapor: 110 cartazes billboard nascidos sobre o caldo */
+const N_VAPOR = 110, sementes = [], cantos = [], idxVapor = [];
+let sementeVapor = 12345;
+const aleaVapor = () => { sementeVapor = (sementeVapor * 16807) % 2147483647; return sementeVapor / 2147483647; };
+for (let i = 0; i < N_VAPOR; i++) {
+  const ang = aleaVapor() * Math.PI * 2, r = Math.sqrt(aleaVapor()) * 0.72;
+  const base = [Math.cos(ang) * r, Math.sin(ang) * r, aleaVapor(), aleaVapor()];
+  for (const c of [[-1,-1],[1,-1],[1,1],[-1,1]]) { sementes.push(...base); cantos.push(c[0], c[1]); }
+  const o = i * 4; idxVapor.push(o, o + 1, o + 2, o, o + 2, o + 3);
+}
+const bufSemente = bufferDe(new Float32Array(sementes), gl.ARRAY_BUFFER);
+const bufCanto = bufferDe(new Float32Array(cantos), gl.ARRAY_BUFFER);
+const bufIdxVapor = bufferDe(new Uint16Array(idxVapor), gl.ELEMENT_ARRAY_BUFFER);
+
+/* --- matrizes mínimas --- */
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / aspecto; m[5] = f; m[10] = (longe + perto) / (perto - longe);
+  m[11] = -1; m[14] = 2 * longe * perto / (perto - longe);
+  return m;
+}
+function olhar(olho, alvo, cima) {
+  const z = norm3(sub3(olho, alvo)), x = norm3(cruz(cima, z)), y = cruz(z, x);
+  const m = new Float32Array(16);
+  m[0]=x[0]; m[1]=y[0]; m[2]=z[0]; m[4]=x[1]; m[5]=y[1]; m[6]=z[1];
+  m[8]=x[2]; m[9]=y[2]; m[10]=z[2];
+  m[12]=-dot3(x,olho); m[13]=-dot3(y,olho); m[14]=-dot3(z,olho); m[15]=1;
+  return { matriz: m, direita: x, cimaReal: y };
+}
+const sub3 = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const cruz = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot3 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+function norm3(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+
+const uniCena = {}, uniVapor = {};
+for (const nome of ["uProj","uVista","uCamera","uTempo","uLuz","uOndulacao","uLuzJanela","uLuzRecorte"])
+  uniCena[nome] = gl.getUniformLocation(progCena, nome);
+for (const nome of ["uProj","uVista","uDireita","uCima","uTempo","uExplosao","uLuz"])
+  uniVapor[nome] = gl.getUniformLocation(progVapor, nome);
+const atrCena = {};
+for (const nome of ["aPos","aNor","aUv","aMat"]) atrCena[nome] = gl.getAttribLocation(progCena, nome);
+const atrVapor = { aSemente: gl.getAttribLocation(progVapor, "aSemente"), aCanto: gl.getAttribLocation(progVapor, "aCanto") };
+function ligar(buf, atr, tamanho) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(atr);
+  gl.vertexAttribPointer(atr, tamanho, gl.FLOAT, false, 0, 0);
+}
+
+let theta = -0.62, phi = 1.12, distancia = 5.6;
+let arrastando = false, ultimoX = 0, ultimoY = 0, ultimoToque = 0;
+const ponteiros = new Map();
+let pincaAnterior = 0;
+canvas.addEventListener("pointerdown", e => {
+  ponteiros.set(e.pointerId, [e.clientX, e.clientY]);
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY; ultimoToque = performance.now();
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!ponteiros.has(e.pointerId)) return;
+  ponteiros.set(e.pointerId, [e.clientX, e.clientY]);
+  ultimoToque = performance.now();
+  if (ponteiros.size === 2) {
+    const [p, q] = [...ponteiros.values()];
+    const d = Math.hypot(p[0]-q[0], p[1]-q[1]);
+    if (pincaAnterior > 0) distancia = Math.min(8.5, Math.max(3.4, distancia * pincaAnterior / d));
+    pincaAnterior = d;
+    return;
+  }
+  if (!arrastando) return;
+  theta -= (e.clientX - ultimoX) * 0.006;
+  phi = Math.min(1.42, Math.max(0.55, phi - (e.clientY - ultimoY) * 0.005));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+const soltar = e => { ponteiros.delete(e.pointerId); arrastando = ponteiros.size > 0; pincaAnterior = 0; };
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  distancia = Math.min(8.5, Math.max(3.4, distancia + Math.sign(e.deltaY) * 0.35));
+  ultimoToque = performance.now();
+}, { passive: false });
+
+let ondulacao = 0, explosaoVapor = 0;
+btnMexer.addEventListener("click", () => { ondulacao = 1; explosaoVapor = 1; });
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(innerWidth * dpr);
+  canvas.height = Math.floor(innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", redimensionar);
+redimensionar();
+
+let inicio = performance.now(), tempoAnterior = inicio, tempoCena = 0;
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { tempoAnterior = agora; return; }
+  const dt = Math.min((agora - tempoAnterior) / 1000, 0.05);
+  tempoAnterior = agora;
+  if (!reduzMovimento) {
+    tempoCena += dt;
+    if (!arrastando && agora - ultimoToque > 2600) theta += dt * 0.07; /* órbita lenta */
+    ondulacao = Math.max(0, ondulacao - dt * 0.45);
+    explosaoVapor = Math.max(0, explosaoVapor - dt * 0.4);
+  }
+  const aspecto = canvas.width / canvas.height;
+  const distEfetiva = distancia * (aspecto < 0.85 ? 1.45 : aspecto < 1.2 ? 1.18 : 1.0);
+  const alvo = [0.55, 0.62, 0];
+  const olho = [
+    alvo[0] + distEfetiva * Math.sin(phi) * Math.sin(theta),
+    alvo[1] + distEfetiva * Math.cos(phi),
+    alvo[2] + distEfetiva * Math.sin(phi) * Math.cos(theta)
+  ];
+  const proj = perspectiva(0.66, aspecto, 0.1, 40);
+  const vista = olhar(olho, alvo, [0, 1, 0]);
+  const luz = faixaLuz.value / 100;
+  /* janela respira de leve: nuvem passando, sem virar festa */
+  const respira = reduzMovimento ? 1 : 1 + Math.sin(tempoCena * 0.23) * 0.06;
+
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+
+  gl.useProgram(progCena);
+  gl.uniformMatrix4fv(uniCena.uProj, false, proj);
+  gl.uniformMatrix4fv(uniCena.uVista, false, vista.matriz);
+  gl.uniform3fv(uniCena.uCamera, olho);
+  gl.uniform1f(uniCena.uTempo, tempoCena);
+  gl.uniform1f(uniCena.uLuz, luz * respira);
+  gl.uniform1f(uniCena.uOndulacao, ondulacao);
+  gl.uniform3fv(uniCena.uLuzJanela, LUZ_JANELA_POS);
+  gl.uniform3fv(uniCena.uLuzRecorte, LUZ_RECORTE_POS);
+  ligar(bufPos, atrCena.aPos, 3);
+  ligar(bufNor, atrCena.aNor, 3);
+  ligar(bufUv, atrCena.aUv, 2);
+  ligar(bufMat, atrCena.aMat, 1);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIdx);
+  gl.drawElements(gl.TRIANGLES, IDX.length, gl.UNSIGNED_INT, 0);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.useProgram(progVapor);
+  gl.uniformMatrix4fv(uniVapor.uProj, false, proj);
+  gl.uniformMatrix4fv(uniVapor.uVista, false, vista.matriz);
+  gl.uniform3fv(uniVapor.uDireita, vista.direita);
+  gl.uniform3fv(uniVapor.uCima, vista.cimaReal);
+  gl.uniform1f(uniVapor.uTempo, reduzMovimento ? 14.0 : tempoCena);
+  gl.uniform1f(uniVapor.uExplosao, explosaoVapor);
+  gl.uniform1f(uniVapor.uLuz, luz);
+  ligar(bufSemente, atrVapor.aSemente, 4);
+  ligar(bufCanto, atrVapor.aCanto, 2);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIdxVapor);
+  gl.drawElements(gl.TRIANGLES, idxVapor.length, gl.UNSIGNED_SHORT, 0);
+  gl.depthMask(true);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>
+
+

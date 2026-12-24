@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fibra de carbono 2x2 com verniz — reflexo de janela</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0b0d; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; color: #eceef1; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  /* HUD sólido opaco: nada de pill translúcida sobre a peça */
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; width: 264px; max-width: calc(100vw - 36px);
+    background: #101114; border: 1px solid #2b2e35; border-radius: 14px;
+    padding: 16px 18px 14px; box-shadow: 0 18px 44px rgba(0,0,0,.62);
+  }
+  #hud .kicker { font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: #9aa3b2; margin: 0 0 6px; }
+  #hud h1 { font-size: 21px; line-height: 1.15; margin: 0 0 7px; font-weight: 650; letter-spacing: -.01em; }
+  #hud p { font-size: 12.5px; line-height: 1.55; color: #b9bfc9; margin: 0 0 12px; }
+  #hud p b { color: #f2f4f7; font-weight: 600; }
+  .linha { display: flex; flex-wrap: wrap; gap: 7px; margin: 0; }
+  button {
+    appearance: none; border: 1px solid #343945; background: #1a1d23; color: #dfe4ec;
+    font: inherit; font-size: 12px; font-weight: 600; padding: 7px 11px; border-radius: 8px; cursor: pointer;
+  }
+  button:hover { background: #232833; }
+  button:focus-visible { outline: 2px solid #d8e6ff; outline-offset: 2px; }
+  button[aria-pressed="true"] { background: #e8edf5; color: #11141a; border-color: #e8edf5; }
+  #dica { font-size: 11px; color: #7e8798; margin: 10px 0 0; }
+  #falha {
+    position: fixed; inset: 0; display: none; place-items: center; padding: 24px;
+    background: #0a0b0d; color: #eceef1; text-align: center; font-size: 15px; line-height: 1.6;
+  }
+  @media (max-width: 560px) {
+    #hud { left: 12px; right: 12px; bottom: 12px; width: auto; padding: 13px 15px 11px; }
+    #hud h1 { font-size: 18px; }
+    #hud p { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Peça curva de fibra de carbono tecida com verniz refletindo uma janela. Arraste para orbitar."></canvas>
+
+<section id="hud" aria-label="Controles da cena">
+  <p class="kicker">Compósito · clearcoat</p>
+  <h1>Fibra de carbono 2×2</h1>
+  <p>Cada feixe passa <b>por cima de dois, por baixo de dois</b>; o verniz devolve a <b>janela com caixilhos</b> deslizando sobre a curva.</p>
+  <div class="linha">
+    <button type="button" id="verniz" aria-pressed="true">Verniz brilhante</button>
+  </div>
+  <p id="dica">Arraste para orbitar · rolagem aproxima · clique duplo restaura a vista</p>
+</section>
+<div id="falha">Este navegador não conseguiu iniciar o WebGL, então a peça de carbono não aparece.</div>
+
+<script>
+"use strict";
+/* ============================================================
+   Peça curva de fibra de carbono 2x2 twill com verniz (clearcoat)
+   WebGL puro, offline, shader PBR próprio:
+   - trama procedural: feixe (tow) por cima de 2 / por baixo de 2,
+     coroa do feixe perturba a normal, fios dentro do feixe;
+   - especular anisotrópico (GGX anisotrópico): o brilho estica
+     perpendicular à direção da fibra de cada feixe;
+   - clearcoat separado: lobo GGX de roughness ~0.05, Fresnel
+     próprio, casca de laranja e marcas de dedo no roughness;
+   - ambiente procedural com cards: janela grande com caixilhos
+     (reflexo com borda definida), softbox no teto, cartão quente;
+   - ACES + gamma, sombra de contato dura no chão de concreto.
+   ============================================================ */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false }) ||
+           canvas.getContext("experimental-webgl");
+if (!gl) document.getElementById("falha").style.display = "grid";
+
+const VERT = `
+attribute vec3 aPos;
+attribute vec3 aNor;
+attribute vec3 aTan;
+attribute vec2 aUv;
+attribute float aKind;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+varying vec3 vPos;
+varying vec3 vNor;
+varying vec3 vTan;
+varying vec2 vUv;
+varying float vKind;
+void main() {
+  vec4 mundo = uModel * vec4(aPos, 1.0);
+  vPos = mundo.xyz;
+  vNor = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNor);
+  vTan = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aTan);
+  vUv = aUv;
+  vKind = aKind;
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}`;
+
+const FRAG = `
+precision highp float;
+varying vec3 vPos;
+varying vec3 vNor;
+varying vec3 vTan;
+varying vec2 vUv;
+varying float vKind;
+uniform vec3 uCam;
+uniform vec2 uRes;
+uniform float uTempo;
+uniform float uVerniz;     /* 1 brilhante, 0.32 fosco */
+const float PI = 3.14159265359;
+
+/* ---------- ruído procedural ---------- */
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 3; i++) { v += a * ruido(p); p = p * 2.03 + 11.7; a *= 0.5; }
+  return v;
+}
+
+/* ---------- ambiente: cards com borda (a janela tem caixilhos) ---------- */
+vec3 cartao(vec3 d, vec3 centro, vec2 meia, vec3 cor, float caixilho) {
+  vec3 c = normalize(centro);
+  vec3 dir = normalize(cross(vec3(0.0, 1.0, 0.0), c));
+  vec3 cima = cross(c, dir);
+  float frente = dot(d, c);
+  if (frente <= 0.02) return vec3(0.0);
+  vec2 q = vec2(dot(d, dir), dot(d, cima)) / frente;
+  vec2 dentro = 1.0 - smoothstep(meia - vec2(0.012), meia, abs(q));
+  float mascara = dentro.x * dentro.y;
+  if (mascara <= 0.001) return vec3(0.0);
+  /* caixilhos: montante central + duas travessas, bem escuros */
+  float barraV = 1.0 - smoothstep(0.0, 0.045, abs(q.x));
+  float barraH = max(1.0 - smoothstep(0.0, 0.04, abs(q.y - meia.y * 0.34)),
+                     1.0 - smoothstep(0.0, 0.04, abs(q.y + meia.y * 0.34)));
+  float barras = max(barraV, barraH) * caixilho;
+  /* vidros levemente diferentes entre si, como janela real */
+  float vidro = 0.88 + 0.24 * hash(floor((q / meia) * 1.5 + 2.0));
+  return cor * mascara * vidro * (1.0 - barras * 0.94);
+}
+vec3 ambiente(vec3 d) {
+  /* fundo escuro com gradiente: contraste, nada de parede branca estourada */
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.012, 0.013, 0.016), vec3(0.055, 0.06, 0.07), pow(h, 1.6));
+  /* janela grande à esquerda, luz do dia: é ela que o verniz reflete */
+  cor += cartao(d, vec3(-0.72, 0.52, 0.46), vec2(0.52, 0.78),
+                vec3(13.5, 14.6, 16.5), 1.0);
+  cor += cartao(d, vec3(0.25, 1.0, -0.15), vec2(0.85, 0.22),
+                vec3(2.6, 2.7, 2.9), 0.0);              /* softbox do teto */
+  cor += cartao(d, vec3(0.95, 0.08, -0.5), vec2(0.3, 0.5),
+                vec3(1.5, 0.95, 0.55), 0.0);            /* cartão quente baixo */
+  return cor;
+}
+/* ambiente desfocado por roughness: amostras em volta do reflexo */
+vec3 ambienteSuave(vec3 r, vec3 t, vec3 b, float aspereza) {
+  float s = aspereza * aspereza * 0.55;
+  if (s < 0.004) return ambiente(r);  /* verniz liso: janela nítida, 1 amostra */
+  vec3 soma = ambiente(r) * 0.4;
+  soma += ambiente(normalize(r + (t + b) * s)) * 0.15;
+  soma += ambiente(normalize(r + (t - b) * s)) * 0.15;
+  soma += ambiente(normalize(r + (-t + b) * s)) * 0.15;
+  soma += ambiente(normalize(r + (-t - b) * s)) * 0.15;
+  return soma;
+}
+
+/* ---------- PBR ---------- */
+float fresnel(float cosT, float f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+float ggxIso(vec3 n, vec3 h, float aspereza) {
+  float a = max(aspereza * aspereza, 0.0016);
+  float ndh = max(dot(n, h), 0.0);
+  float den = ndh * ndh * (a * a - 1.0) + 1.0;
+  return a * a / max(PI * den * den, 1e-5);
+}
+/* GGX anisotrópico: alfa ao longo da fibra pequeno, através dela grande,
+   por isso o brilho de cada feixe estica perpendicular ao feixe */
+float ggxAniso(vec3 n, vec3 h, vec3 fibra, float alfaFibra, float alfaAtraves) {
+  vec3 atraves = normalize(cross(n, fibra));
+  float th = dot(fibra, h) / max(alfaFibra, 0.004);
+  float bh = dot(atraves, h) / max(alfaAtraves, 0.004);
+  float nh = max(dot(n, h), 0.0);
+  float den = th * th + bh * bh + nh * nh;
+  return 1.0 / max(PI * alfaFibra * alfaAtraves * den * den, 1e-5);
+}
+float smith(float ndv, float aspereza) {
+  float k = aspereza * aspereza * 0.5;
+  return ndv / max(ndv * (1.0 - k) + k, 1e-4);
+}
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+/* ---------- a trama 2x2 twill ---------- */
+struct Trama {
+  vec3 normal;      /* normal perturbada pela coroa do feixe */
+  vec3 fibra;       /* direção das fibras do feixe visível */
+  vec3 albedo;      /* quase preto, com variação por feixe e por fio */
+  float aspereza;
+  float vale;       /* 0 no fundo entre feixes, 1 no topo da coroa */
+};
+Trama trama2x2(vec2 uv, vec3 nGeo, vec3 tanGeo) {
+  vec3 bitan = normalize(cross(nGeo, tanGeo));
+  /* ~72 feixes na largura: trama legível sem virar xadrez de brinquedo */
+  vec2 g = uv * vec2(72.0, 38.0);
+  vec2 celula = floor(g);
+  vec2 f = fract(g);
+  /* 2x2 twill: o feixe horizontal passa por cima em 2 colunas e por
+     baixo nas 2 seguintes, deslocando uma linha de cada vez (diagonal) */
+  float fase = mod(celula.x - celula.y, 4.0);
+  float horizontal = step(fase, 1.5);           /* 1 = feixe deitado visível */
+  /* coroa: perfil semicircular através do feixe visível */
+  float atraves = mix(f.x, f.y, horizontal);
+  float aoLongo = mix(f.y, f.x, horizontal);
+  float coroa = sin(PI * clamp(atraves, 0.0, 1.0));
+  float inclinacao = cos(PI * clamp(atraves, 0.0, 1.0)) * 0.62;
+  /* mergulho do feixe ao entrar/sair: ondulação ao longo do comprimento */
+  float mergulho = sin(PI * aoLongo) * 0.16 * (horizontal > 0.5 ? 1.0 : -1.0);
+  vec3 dirAtraves = mix(tanGeo, bitan, horizontal);
+  vec3 dirFibra = mix(bitan, tanGeo, horizontal);
+  vec3 n = normalize(nGeo - dirAtraves * inclinacao * coroa
+                          - dirFibra * mergulho * 0.35);
+  /* fios individuais dentro do feixe: estrias finas ao longo da fibra */
+  float fios = 0.5 + 0.5 * sin(atraves * 44.0 + hash(celula) * 6.28);
+  float fiapos = ruido(g * vec2(3.0, 26.0) * mix(vec2(0.12, 1.0), vec2(1.0, 0.12), horizontal));
+  /* vales entre feixes: escuros e mais ásperos, é onde a resina junta */
+  /* smoothstep sempre com edge0 < edge1 (forma definida na GLSL ES);
+     a rampa invertida se escreve 1.0 - smoothstep(min, max, x) */
+  float vale = smoothstep(0.0, 0.16, atraves) * (1.0 - smoothstep(0.84, 1.0, atraves))
+             * smoothstep(0.0, 0.1, aoLongo) * (1.0 - smoothstep(0.9, 1.0, aoLongo));
+  float variacaoFeixe = 0.82 + 0.36 * hash(celula * 1.7 + 4.0);
+  vec3 albedo = vec3(0.016, 0.017, 0.02) * variacaoFeixe
+              * (0.55 + 0.45 * fios) * (0.4 + 0.6 * vale)
+              * (0.8 + 0.4 * fiapos);
+  /* toque azulado num feixe, marrom em outro, como carbono real à luz */
+  albedo *= mix(vec3(1.05, 0.95, 0.85), vec3(0.9, 0.97, 1.12), hash(celula + 9.0));
+  Trama t;
+  t.normal = n;
+  t.fibra = normalize(dirFibra - n * dot(dirFibra, n));
+  t.albedo = albedo;
+  t.aspereza = mix(0.52, 0.3, vale) + (fios - 0.5) * 0.08;
+  t.vale = vale;
+  return t;
+}
+
+void main() {
+  vec3 V = normalize(uCam - vPos);
+  vec3 N = normalize(vNor);
+  vec3 T = normalize(vTan - N * dot(vTan, N));
+  vec3 B = normalize(cross(N, T));
+  float ndvGeo = max(dot(N, V), 0.0);
+
+  /* luz direta principal, vinda do lado da janela */
+  vec3 dirLuz = normalize(vec3(-0.72, 0.85, 0.46));
+  vec3 corLuz = vec3(3.4, 3.6, 4.0);
+  vec3 H = normalize(dirLuz + V);
+
+  vec3 cor = vec3(0.0);
+
+  if (vKind < 0.5) {
+    /* ===== face da peça: carbono sob verniz ===== */
+    Trama tr = trama2x2(vUv, N, T);
+    vec3 n = tr.normal;
+    float ndv = max(dot(n, V), 0.001);
+    float ndl = max(dot(n, dirLuz), 0.0);
+
+    /* marcas de dedo e poeira fina no verniz: roughness varia em manchas */
+    float dedo = fbm(vUv * vec2(9.0, 6.0) + 3.1);
+    float mancha = smoothstep(0.55, 0.85, dedo);
+    float aspVerniz = mix(0.045, 0.3, 1.0 - uVerniz) + mancha * 0.13
+                    + ruido(vUv * 90.0) * 0.02;
+    /* casca de laranja: micro-ondulação do verniz, amplitude mínima */
+    float casca = ruido(vUv * vec2(160.0, 110.0));
+    vec3 nVerniz = normalize(N + (T * (casca - 0.5) + B * (ruido(vUv * 140.0 + 7.0) - 0.5)) * 0.045);
+    float ndvVerniz = max(dot(nVerniz, V), 0.001);
+    float fVerniz = fresnel(ndvVerniz, 0.04);
+
+    /* --- camada de baixo: a trama, atenuada pelo verniz --- */
+    vec3 reflexoBase = reflect(-V, n);
+    vec3 envBase = ambienteSuave(reflexoBase, tr.fibra,
+                                 normalize(cross(n, tr.fibra)), tr.aspereza);
+    float fBase = fresnel(ndv, 0.045);
+    vec3 base = tr.albedo * (0.25 + ndl * corLuz * 0.55)
+              + envBase * fBase * (0.35 + 0.65 * tr.vale);
+    /* brilho direto anisotrópico: cada feixe acende na sua direção */
+    float dAniso = ggxAniso(n, H, tr.fibra, 0.07, 0.46);
+    float gAniso = smith(ndv, 0.3) * smith(max(ndl, 0.001), 0.3);
+    base += corLuz * dAniso * gAniso * fresnel(max(dot(H, V), 0.0), 0.045)
+          / max(4.0 * ndv * max(ndl, 0.001), 0.02) * ndl * 0.55;
+    /* luz de contorno fria desenhando a curva contra o fundo */
+    float rim = pow(1.0 - ndvGeo, 3.0);
+    base += vec3(0.35, 0.42, 0.55) * rim * 0.08;
+
+    /* --- camada de cima: verniz, onde a janela aparece com caixilhos --- */
+    vec3 reflexoVerniz = reflect(-V, nVerniz);
+    vec3 envVerniz = ambienteSuave(reflexoVerniz, T, B, aspVerniz);
+    float dVerniz = ggxIso(nVerniz, H, aspVerniz);
+    float gVerniz = smith(ndvVerniz, aspVerniz) *
+                    smith(max(dot(nVerniz, dirLuz), 0.001), aspVerniz);
+    vec3 especVerniz = envVerniz * fVerniz
+      + corLuz * dVerniz * gVerniz * fresnel(max(dot(H, V), 0.0), 0.04)
+        / max(4.0 * ndvVerniz * max(dot(nVerniz, dirLuz), 0.001), 0.02)
+        * max(dot(nVerniz, dirLuz), 0.0);
+    cor = base * (1.0 - fVerniz * 0.92) + especVerniz;
+  } else if (vKind < 1.5) {
+    /* ===== borda cortada: camadas do laminado, sem verniz ===== */
+    float camadas = 0.5 + 0.5 * sin(vUv.y * 260.0);
+    float fibraCorte = fbm(vec2(vUv.x * 220.0, vUv.y * 30.0));
+    vec3 albedo = vec3(0.02, 0.021, 0.024) * (0.55 + 0.7 * camadas)
+                * (0.7 + 0.6 * fibraCorte);
+    float ndl = max(dot(N, dirLuz), 0.0);
+    vec3 env = ambienteSuave(reflect(-V, N), T, B, 0.5);
+    cor = albedo * (0.3 + ndl * corLuz * 0.5)
+        + env * fresnel(ndvGeo, 0.04) * 0.26;
+  } else if (vKind < 2.5) {
+    /* ===== chão de concreto escuro, sombra de contato dura ===== */
+    vec2 p = vPos.xz;
+    float grao = fbm(p * 2.6);
+    float fino = ruido(p * 46.0);
+    float junta = min(smoothstep(0.0, 0.03, abs(fract(p.x * 0.25) - 0.5)),
+                      smoothstep(0.0, 0.03, abs(fract(p.y * 0.25) - 0.5)));
+    vec3 albedo = vec3(0.03, 0.031, 0.034) * (0.72 + 0.55 * grao)
+                * (0.88 + 0.24 * fino) * (0.82 + 0.18 * junta);
+    /* sombra projetada da peça: elipse deslocada para longe da janela,
+       borda dura (a luz da janela não é difusor de estúdio) */
+    vec2 centroSombra = vec2(0.62, 0.34);
+    vec2 q = (p - centroSombra) / vec2(2.12, 1.08);
+    float dSombra = length(q);
+    float sombra = 1.0 - smoothstep(0.94, 1.0, dSombra);
+    float nucleo = 1.0 - smoothstep(0.35, 0.82, dSombra);
+    float luzChao = 1.0 - sombra * 0.82 - nucleo * 0.12;
+    vec3 env = ambienteSuave(reflect(-V, N), T, B, 0.62);
+    cor = albedo * (0.32 + corLuz * 0.34) * luzChao
+        + env * fresnel(ndvGeo, 0.035) * 0.16 * luzChao;
+    /* névoa escura ao fundo para o chão morrer no preto, sem horizonte branco */
+    float dist = length(uCam - vPos);
+    cor = mix(cor, vec3(0.008, 0.009, 0.011), smoothstep(6.0, 17.0, dist));
+  } else {
+    /* ===== parafusos de titânio ===== */
+    float riscos = fbm(vec2(vUv.x * 60.0, vUv.y * 8.0));
+    float asp = 0.3 + riscos * 0.18;
+    vec3 f0 = vec3(0.52, 0.54, 0.57);   /* titânio, F0 próprio */
+    float ndl = max(dot(N, dirLuz), 0.0);
+    vec3 env = ambienteSuave(reflect(-V, N), T, B, asp);
+    float d = ggxIso(N, H, asp);
+    float g = smith(max(ndvGeo, 0.001), asp) * smith(max(ndl, 0.001), asp);
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+    cor = env * (f0 + (1.0 - f0) * pow(1.0 - ndvGeo, 5.0)) * 0.9
+        + corLuz * d * g * f / max(4.0 * max(ndvGeo, 0.001) * max(ndl, 0.001), 0.02) * ndl;
+  }
+
+  /* exposição, ACES, gamma, vinheta e grão quase invisível */
+  cor *= 1.12;  /* exposição fixa, calibrada para a janela não estourar */
+  cor = aces(cor);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  vec2 tela = gl_FragCoord.xy / uRes;
+  float vinheta = 1.0 - smoothstep(0.42, 1.25, length(tela - 0.5) * 1.55);
+  cor *= mix(0.72, 1.0, vinheta);
+  cor += (hash(gl_FragCoord.xy + fract(uTempo) * 37.0) - 0.5) * 0.006;
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+
+/* ---------- compilação ---------- */
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+let programa = null, loc = {};
+if (gl) {
+  programa = gl.createProgram();
+  gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  gl.useProgram(programa);
+  for (const nome of ["aPos", "aNor", "aTan", "aUv", "aKind"])
+    loc[nome] = gl.getAttribLocation(programa, nome);
+  for (const nome of ["uMvp", "uModel", "uCam", "uRes", "uTempo", "uVerniz"])
+    loc[nome] = gl.getUniformLocation(programa, nome);
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.CULL_FACE);
+}
+
+/* ---------- geometria da peça curva ----------
+   Painel tipo lâmina/aerofólio: coroa no meio, pontas subindo e
+   recuando, bordas enrolando para baixo. u,v em [-1,1].            */
+function pontoPeca(u, v) {
+  const x = u * 1.92;
+  let y = 0.42 * Math.cos(v * 1.12)          /* coroa transversal */
+        + 0.2 * (1 - u * u)                  /* barriga longitudinal */
+        + 0.34 * Math.pow(Math.abs(u), 4)    /* pontas levantando */
+        - 0.1 * u * v;                       /* torção leve, peça real */
+  let z = v * 0.86 + 0.3 * u * u;            /* pontas recuam */
+  /* enrolamento das bordas: perto da margem a superfície cai */
+  const margem = Math.max(Math.abs(u), Math.abs(v));
+  const enrolar = Math.max(0, (margem - 0.86) / 0.14);
+  y -= enrolar * enrolar * 0.17;
+  return [x, y, z];
+}
+function normalPeca(u, v) {
+  const e = 0.004;
+  const p = pontoPeca(u, v);
+  const pu = pontoPeca(Math.min(1, u + e), v);
+  const pv = pontoPeca(u, Math.min(1, v + e));
+  const du = [pu[0] - p[0], pu[1] - p[1], pu[2] - p[2]];
+  const dv = [pv[0] - p[0], pv[1] - p[1], pv[2] - p[2]];
+  let n = [dv[1] * du[2] - dv[2] * du[1],
+           dv[2] * du[0] - dv[0] * du[2],
+           dv[0] * du[1] - dv[1] * du[0]];
+  const l = Math.hypot(n[0], n[1], n[2]) || 1;
+  n = n.map(c => c / l);
+  if (n[1] < 0) n = n.map(c => -c);
+  const tl = Math.hypot(du[0], du[1], du[2]) || 1;
+  return { n, t: du.map(c => c / tl) };
+}
+
+function construirMalha() {
+  const pos = [], nor = [], tan = [], uv = [], kind = [], idx = [];
+  function vertice(p, n, t, u2, v2, k) {
+    pos.push(p[0], p[1], p[2]); nor.push(n[0], n[1], n[2]);
+    tan.push(t[0], t[1], t[2]); uv.push(u2, v2); kind.push(k);
+    return pos.length / 3 - 1;
+  }
+  /* face superior, grade densa para a curva ser suave */
+  const NU = 150, NV = 84, grade = [];
+  for (let j = 0; j <= NV; j++) {
+    grade.push([]);
+    for (let i = 0; i <= NU; i++) {
+      const u = i / NU * 2 - 1, v = j / NV * 2 - 1;
+      const { n, t } = normalPeca(u, v);
+      grade[j].push(vertice(pontoPeca(u, v), n, t,
+                             (u + 1) / 2, (v + 1) / 2, 0));
+    }
+  }
+  for (let j = 0; j < NV; j++) for (let i = 0; i < NU; i++) {
+    const a = grade[j][i], b = grade[j][i + 1];
+    const c = grade[j + 1][i], d = grade[j + 1][i + 1];
+    idx.push(a, c, b, b, c, d);
+  }
+  /* saia lateral: espessura do laminado aparecendo na borda */
+  const perimetro = [];
+  for (let i = 0; i <= NU; i++) perimetro.push([i / NU * 2 - 1, -1]);
+  for (let j = 1; j <= NV; j++) perimetro.push([1, j / NV * 2 - 1]);
+  for (let i = NU - 1; i >= 0; i--) perimetro.push([i / NU * 2 - 1, 1]);
+  for (let j = NV - 1; j >= 1; j--) perimetro.push([-1, j / NV * 2 - 1]);
+  const topo = [], fundo = [];
+  perimetro.forEach(([u, v], k) => {
+    const p = pontoPeca(u, v);
+    const { n, t } = normalPeca(u, v);
+    const fora = [u * 0.9, 0, v * 0.9];
+    const ol = Math.hypot(fora[0], fora[2]) || 1;
+    const nFora = [fora[0] / ol, 0.12, fora[2] / ol];
+    topo.push(vertice(p, nFora, t, k / perimetro.length * 8, 1, 1));
+    fundo.push(vertice([p[0] - n[0] * 0.085, p[1] - 0.085, p[2] - n[2] * 0.085],
+                       nFora, t, k / perimetro.length * 8, 0, 1));
+  });
+  for (let k = 0; k < perimetro.length; k++) {
+    const k2 = (k + 1) % perimetro.length;
+    idx.push(topo[k], topo[k2], fundo[k], topo[k2], fundo[k2], fundo[k]);
+  }
+  /* face inferior simples, fecha a peça vista de baixo */
+  const centroBaixo = vertice([0, 0.18, 0.12], [0, -1, 0], [1, 0, 0], .5, .5, 1);
+  for (let k = 0; k < perimetro.length; k++) {
+    const k2 = (k + 1) % perimetro.length;
+    idx.push(centroBaixo, fundo[k], fundo[k2]);
+  }
+  /* chão */
+  const chao = [
+    vertice([-22, -0.62, -22], [0, 1, 0], [1, 0, 0], 0, 0, 2),
+    vertice([22, -0.62, -22], [0, 1, 0], [1, 0, 0], 1, 0, 2),
+    vertice([22, -0.62, 22], [0, 1, 0], [1, 0, 0], 1, 1, 2),
+    vertice([-22, -0.62, 22], [0, 1, 0], [1, 0, 0], 0, 1, 2)
+  ];
+  idx.push(chao[0], chao[2], chao[1], chao[0], chao[3], chao[2]);
+  /* parafusos de titânio nos quatro cantos úteis da peça */
+  for (const [u, v] of [[-0.82, -0.66], [0.82, -0.66], [-0.82, 0.66], [0.82, 0.66]]) {
+    const p = pontoPeca(u, v);
+    const { n, t } = normalPeca(u, v);
+    const b = [n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2],
+               n[0] * t[1] - n[1] * t[0]];
+    const SEG = 28, raio = 0.052, anelTopo = [], anelBase = [];
+    const centro = vertice(
+      [p[0] + n[0] * 0.026, p[1] + n[1] * 0.026, p[2] + n[2] * 0.026],
+      n, t, 0.5, 0.5, 3);
+    for (let s = 0; s < SEG; s++) {
+      const a = s / SEG * Math.PI * 2;
+      const radial = [t[0] * Math.cos(a) + b[0] * Math.sin(a),
+                      t[1] * Math.cos(a) + b[1] * Math.sin(a),
+                      t[2] * Math.cos(a) + b[2] * Math.sin(a)];
+      anelTopo.push(vertice(
+        [p[0] + radial[0] * raio + n[0] * 0.022,
+         p[1] + radial[1] * raio + n[1] * 0.022,
+         p[2] + radial[2] * raio + n[2] * 0.022],
+        n, t, 0.5 + Math.cos(a) * 0.5, 0.5 + Math.sin(a) * 0.5, 3));
+      anelBase.push(vertice(
+        [p[0] + radial[0] * raio * 1.06 - n[0] * 0.012,
+         p[1] + radial[1] * raio * 1.06 - n[1] * 0.012,
+         p[2] + radial[2] * raio * 1.06 - n[2] * 0.012],
+        radial, t, s / SEG, 0, 3));
+    }
+    for (let s = 0; s < SEG; s++) {
+      const s2 = (s + 1) % SEG;
+      idx.push(centro, anelTopo[s2], anelTopo[s]);
+      idx.push(anelTopo[s], anelTopo[s2], anelBase[s]);
+      idx.push(anelTopo[s2], anelBase[s2], anelBase[s]);
+    }
+  }
+  return { pos, nor, tan, uv, kind, idx };
+}
+
+let totalIndices = 0;
+function enviarMalha() {
+  const m = construirMalha();
+  totalIndices = m.idx.length;
+  const ligacoes = [
+    [loc.aPos, m.pos, 3], [loc.aNor, m.nor, 3], [loc.aTan, m.tan, 3],
+    [loc.aUv, m.uv, 2], [loc.aKind, m.kind, 1]
+  ];
+  for (const [atributo, dados, tamanho] of ligacoes) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(atributo);
+    gl.vertexAttribPointer(atributo, tamanho, gl.FLOAT, false, 0, 0);
+  }
+  const bufIdx = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIdx);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(m.idx), gl.STATIC_DRAW);
+}
+if (gl) enviarMalha();
+
+/* ---------- matrizes mínimas ---------- */
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto, 0, 0, 0, 0, f, 0, 0,
+          0, 0, (longe + perto) * nf, -1, 0, 0, 2 * longe * perto * nf, 0];
+}
+function olharDe(olho, alvo, cima) {
+  const z = norm3(sub3(olho, alvo));
+  const x = norm3(cruz(cima, z));
+  const y = cruz(z, x);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0,
+          x[2], y[2], z[2], 0,
+          -dot3(x, olho), -dot3(y, olho), -dot3(z, olho), 1];
+}
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++)
+    for (let k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cruz = (a, b) => [a[1] * b[2] - a[2] * b[1],
+                        a[2] * b[0] - a[0] * b[2],
+                        a[0] * b[1] - a[1] * b[0]];
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function norm3(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return a.map(c => c / l); }
+
+/* ---------- estado, órbita e controles ---------- */
+const reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const estado = {
+  azimute: 0.15, elevacao: 0.58, distancia: 5.2,
+  velAzimute: reduzido ? 0 : 0.045, velElevacao: 0,
+  verniz: 1,
+  arrastando: false, ultimoX: 0, ultimoY: 0, ultimoToque: -1e9
+};
+const VISTA_INICIAL = { azimute: 0.15, elevacao: 0.58, distancia: 5.2 };
+
+canvas.addEventListener("pointerdown", e => {
+  estado.arrastando = true;
+  estado.ultimoX = e.clientX; estado.ultimoY = e.clientY;
+  estado.velAzimute = 0; estado.velElevacao = 0;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!estado.arrastando) return;
+  const dx = e.clientX - estado.ultimoX, dy = e.clientY - estado.ultimoY;
+  estado.ultimoX = e.clientX; estado.ultimoY = e.clientY;
+  estado.azimute -= dx * 0.0052;
+  estado.elevacao = Math.max(0.08, Math.min(1.35, estado.elevacao + dy * 0.0042));
+  estado.velAzimute = -dx * 0.22;
+  estado.velElevacao = dy * 0.16;
+  estado.ultimoToque = performance.now();
+});
+function soltar() {
+  estado.arrastando = false;
+  estado.ultimoToque = performance.now();
+}
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  estado.distancia = Math.max(3.1, Math.min(9.5,
+    estado.distancia * (1 + Math.sign(e.deltaY) * 0.07)));
+  estado.ultimoToque = performance.now();
+}, { passive: false });
+canvas.addEventListener("dblclick", () => Object.assign(estado, VISTA_INICIAL));
+
+const botaoVerniz = document.getElementById("verniz");
+botaoVerniz.addEventListener("click", () => {
+  const brilhante = estado.verniz < 0.9;
+  estado.verniz = brilhante ? 1 : 0.32;
+  botaoVerniz.textContent = brilhante ? "Verniz brilhante" : "Verniz fosco";
+  botaoVerniz.setAttribute("aria-pressed", String(brilhante));
+});
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", redimensionar);
+redimensionar();
+
+/* ---------- desenho ---------- */
+let anterior = performance.now(), tempo = 0, visivel = true;
+document.addEventListener("visibilitychange", () => {
+  visivel = !document.hidden;
+  anterior = performance.now();
+});
+function desenhar(agora) {
+  requestAnimationFrame(desenhar);
+  if (!gl || !visivel) return;
+  const dt = Math.min((agora - anterior) / 1000, 0.05);
+  anterior = agora;
+  tempo += dt;
+  /* órbita lenta sozinha; retoma uns segundos depois de soltar */
+  if (!estado.arrastando) {
+    const repouso = agora - estado.ultimoToque > 3500;
+    const alvo = (reduzido || !repouso) ? 0 : 0.045;
+    estado.velAzimute += (alvo - estado.velAzimute) * Math.min(1, dt * 1.6);
+    estado.velElevacao *= Math.pow(0.02, dt);
+    estado.azimute += estado.velAzimute * dt;
+    estado.elevacao = Math.max(0.08, Math.min(1.35,
+      estado.elevacao + estado.velElevacao * dt * 0.12));
+  }
+  const ce = Math.cos(estado.elevacao), se = Math.sin(estado.elevacao);
+  const olho = [
+    Math.sin(estado.azimute) * ce * estado.distancia,
+    se * estado.distancia + 0.25,
+    Math.cos(estado.azimute) * ce * estado.distancia
+  ];
+  const proj = perspectiva(0.72, canvas.width / canvas.height, 0.1, 60);
+  const vista = olharDe(olho, [0, 0.28, 0], [0, 1, 0]);
+  const modelo = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  gl.clearColor(0.008, 0.009, 0.011, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix4fv(loc.uMvp, false, multiplicar(proj, vista));
+  gl.uniformMatrix4fv(loc.uModel, false, modelo);
+  gl.uniform3fv(loc.uCam, olho);
+  gl.uniform2f(loc.uRes, canvas.width, canvas.height);
+  gl.uniform1f(loc.uTempo, tempo);
+  gl.uniform1f(loc.uVerniz, estado.verniz);
+  gl.drawElements(gl.TRIANGLES, totalIndices, gl.UNSIGNED_SHORT, 0);
+}
+requestAnimationFrame(desenhar);
+</script>
+</body>
+</html>

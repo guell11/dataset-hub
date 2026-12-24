@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Robô Minerador no Asteroide</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#05070f;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#f4f1e8}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{position:fixed;background:#10141f;border:3px solid #e8a33d;border-radius:16px;padding:12px 16px;z-index:5;box-shadow:0 8px 24px rgba(0,0,0,.55)}
+#hud{top:14px;left:14px;min-width:212px}
+#hud h1{font-size:16px;letter-spacing:.04em;color:#ffd28a;margin-bottom:8px}
+#hud .row{display:flex;justify-content:space-between;gap:18px;font-size:14px;line-height:1.55}
+#hud .row b{font-variant-numeric:tabular-nums;color:#7ef0d4}
+#hud .row b.warn{color:#ff7a5c}
+#goal{top:14px;right:14px;max-width:250px;font-size:13.5px;line-height:1.5}
+#goal b{color:#7ef0d4}
+#help{left:14px;bottom:14px;font-size:12.5px;line-height:1.6;color:#cfd6e4}
+#help b{color:#ffd28a}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;z-index:9;background:rgba(3,5,12,.45)}
+#msgCard{background:#10141f;border:3px solid #e8a33d;border-radius:20px;padding:28px 34px;text-align:center;max-width:min(440px,88vw);box-shadow:0 16px 48px rgba(0,0,0,.7)}
+#msgTitle{font-size:28px;color:#ffd28a;margin-bottom:10px}
+#msgText{font-size:15px;line-height:1.6;color:#e6eaf2;margin-bottom:18px}
+#restartBtn{background:#e8a33d;color:#171006;border:0;border-radius:12px;padding:12px 26px;font-size:16px;font-weight:700;cursor:pointer}
+#restartBtn:hover{background:#f4b95c}
+#touch{position:fixed;left:0;right:0;bottom:12px;z-index:6;display:none;justify-content:space-between;padding:0 14px;pointer-events:none}
+#touch .cluster{display:flex;gap:10px;pointer-events:auto}
+#touch button{width:58px;height:58px;border-radius:16px;border:3px solid #e8a33d;background:#10141f;color:#ffd28a;font-size:20px;font-weight:700;touch-action:none}
+#touch button:active{background:#e8a33d;color:#171006}
+@media(pointer:coarse){#touch{display:flex}#help{display:none}}
+@media(max-width:640px){#goal{display:none}#hud{min-width:178px;padding:10px 12px}#hud h1{font-size:14px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="panel" id="hud">
+<h1>⛏ ROBÔ MINERADOR</h1>
+<div class="row"><span>Minério</span><b id="hudOre">0 / 12</b></div>
+<div class="row"><span>Oxigênio</span><b id="hudO2">100s</b></div>
+<div class="row"><span>Velocidade</span><b id="hudSpeed">0.0 m/s</b></div>
+</div>
+<div class="panel" id="goal">Colete os <b>12 cristais de minério</b> espalhados pelo asteroide antes do oxigênio acabar. Cuidado com a borda: lá fora é o vazio.</div>
+<div class="panel" id="help"><b>W/S</b> andar · <b>A/D</b> virar · <b>Espaço</b> pular (gravidade baixa) · <b>R</b> reiniciar</div>
+<div id="msg"><div id="msgCard"><div id="msgTitle"></div><div id="msgText"></div><button id="restartBtn">Minerar de novo</button></div></div>
+<div id="touch">
+<div class="cluster"><button data-k="left" aria-label="Virar à esquerda">◀</button><button data-k="right" aria-label="Virar à direita">▶</button></div>
+<div class="cluster"><button data-k="jump" aria-label="Pular">⬆</button><button data-k="down" aria-label="Ré">▼</button><button data-k="up" aria-label="Avançar">▲</button></div>
+</div>
+<script>
+"use strict";
+const canvas=document.getElementById("glcanvas");
+const gl=canvas.getContext("webgl",{antialias:true});
+if(!gl){document.getElementById("msg").style.display="flex";document.getElementById("msgTitle").textContent="WebGL indisponível";document.getElementById("msgText").textContent="Este jogo precisa de WebGL para rodar.";throw new Error("WebGL indisponível");}
+const extUint=gl.getExtension("OES_element_index_uint");
+const extInst=gl.getExtension("ANGLE_instanced_arrays");
+const TOTAL_ORE=12,O2_START=100,GRAVITY=-5.5,JUMP_V=7.2,MAX_SPEED=9,TURN_RATE=1.9,AST_R=58;
+let gameState="jogando",ore=0,o2=O2_START,elapsed=0,lastT=0;
+let robotX=0,robotY=0,robotZ=26,heading=0,speed=0,velY=0,grounded=true,drillSpin=0,walkPhase=0,camHeading=0;
+const keys={up:false,down:false,left:false,right:false,jump:false};
+const reduced=window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- ruído e terreno do asteroide ---------- */
+function hash2(x,z){const s=Math.sin(x*127.1+z*311.7)*43758.5453;return s-Math.floor(s);}
+function vnoise(x,z){const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+const u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+return hash2(xi,zi)*(1-u)*(1-v)+hash2(xi+1,zi)*u*(1-v)+hash2(xi,zi+1)*(1-u)*v+hash2(xi+1,zi+1)*u*v;}
+function fbm(x,z){let a=0.5,f=1,s=0,n=0;for(let i=0;i<5;i++){s+=a*vnoise(x*f,z*f);n+=a;a*=0.5;f*=2.03;}return s/n;}
+const craters=[[-24,-18,9,1.7],[20,-30,12,2.1],[34,14,8,1.4],[-36,20,10,1.8],[2,-44,7,1.2],[-12,38,8,1.3],[44,-8,6,1.1]];
+function heightAt(x,z){
+  const r=Math.hypot(x,z);
+  let h=(fbm(x*0.045+7.3,z*0.045+2.9)-0.5)*5.2+(fbm(x*0.16,z*0.16)-0.5)*1.1;
+  h*=Math.min(1,Math.max(0.25,r/16)); /* platô calmo perto do pouso */
+  for(const c of craters){const d=Math.hypot(x-c[0],z-c[1]);
+    if(d<c[2]*1.6){const t=d/c[2];
+      if(t<1)h-=c[3]*(Math.cos(t*Math.PI)*0.5+0.5);
+      h+=c[3]*0.42*Math.exp(-Math.pow((t-1.12)*3.4,2));}}
+  if(r>AST_R)h-=Math.pow(r-AST_R,2)*0.11+ (r-AST_R)*0.55; /* borda despenca pro vazio */
+  return h;
+}
+let seed=1234567;
+function rnd(){seed=(seed*1103515245+12345)%2147483648;return seed/2147483648;}
+
+/* ---------- matrizes ---------- */
+function perspective(fov,asp,n,f){const t=1/Math.tan(fov/2),m=new Float32Array(16);
+m[0]=t/asp;m[5]=t;m[10]=(f+n)/(n-f);m[11]=-1;m[14]=2*f*n/(n-f);return m;}
+function lookAt(e,c,up){let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];let l=Math.hypot(zx,zy,zz);zx/=l;zy/=l;zz/=l;
+let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;const m=new Float32Array(16);
+m[0]=xx;m[1]=yx;m[2]=zx;m[4]=xy;m[5]=yy;m[6]=zy;m[8]=xz;m[9]=yz;m[10]=zz;
+m[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);m[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);m[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);m[15]=1;return m;}
+function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function modelMat(x,y,z,ry,rx,rz,sx,sy,sz){
+const cy=Math.cos(ry),sy2=Math.sin(ry),cx=Math.cos(rx),sx2=Math.sin(rx),cz=Math.cos(rz),sz2=Math.sin(rz);
+const m=new Float32Array(16);
+m[0]=(cy*cz+sy2*sx2*sz2)*sx;m[1]=(cx*sz2)*sx;m[2]=(-sy2*cz+cy*sx2*sz2)*sx;
+m[4]=(-cy*sz2+sy2*sx2*cz)*sy;m[5]=(cx*cz)*sy;m[6]=(sy2*sz2+cy*sx2*cz)*sy;
+m[8]=(sy2*cx)*sz;m[9]=(-sx2)*sz;m[10]=(cy*cx)*sz;
+m[12]=x;m[13]=y;m[14]=z;m[15]=1;return m;}
+
+/* ---------- shaders ---------- */
+function makeProgram(vs,fs){function sh(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){document.getElementById("msg").style.display="flex";document.getElementById("msgTitle").textContent="Shader não compilou";document.getElementById("msgText").textContent="O navegador recusou um shader do jogo: "+gl.getShaderInfoLog(s);throw new Error(gl.getShaderInfoLog(s));}return s;}
+const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS)){document.getElementById("msg").style.display="flex";document.getElementById("msgTitle").textContent="Shader não ligou";document.getElementById("msgText").textContent="O navegador recusou ligar os shaders do jogo: "+gl.getProgramInfoLog(p);throw new Error(gl.getProgramInfoLog(p));}return p;}
+const prog=makeProgram(
+"attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;attribute vec4 aI0;attribute vec4 aI1;attribute vec4 aI2;attribute vec4 aI3;"+
+"uniform mat4 uMVP;uniform mat4 uModel;uniform float uUseInst;varying vec3 vNor;varying vec3 vCol;varying vec3 vWorld;"+
+"void main(){mat4 M=uUseInst>0.5?mat4(aI0,aI1,aI2,aI3):uModel;vec4 w=M*vec4(aPos,1.0);vWorld=w.xyz;vNor=normalize(mat3(M[0].xyz,M[1].xyz,M[2].xyz)*aNor);vCol=aCol;gl_Position=uMVP*M*vec4(aPos,1.0);}",
+"precision mediump float;varying vec3 vNor;varying vec3 vCol;varying vec3 vWorld;"+
+"uniform vec3 uCam;uniform float uEmissive;uniform float uAlpha;"+
+"vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}"+
+"void main(){vec3 N=normalize(vNor);vec3 L=normalize(vec3(-0.58,0.42,-0.44));"+
+"float dif=max(dot(N,L),0.0);vec3 hemi=mix(vec3(0.10,0.09,0.13),vec3(0.30,0.34,0.44),N.y*0.5+0.5);"+
+"vec3 V=normalize(uCam-vWorld);float fres=pow(1.0-max(dot(N,V),0.0),3.0);"+
+"vec3 col=vCol*(hemi+dif*vec3(1.38,1.16,0.90))+vCol*uEmissive+fres*vec3(0.10,0.14,0.20);"+
+"float dist=length(uCam-vWorld);float fog=1.0-exp(-dist*dist*0.000045);"+
+"col=mix(col,vec3(0.035,0.045,0.085),fog*0.75);"+
+"col=aces(col*1.12);col=pow(col,vec3(0.4545));gl_FragColor=vec4(col,uAlpha);}");
+const skyProg=makeProgram(
+"attribute vec3 aPos;uniform mat4 uMVP;varying vec3 vDir;void main(){vDir=aPos;gl_Position=uMVP*vec4(aPos,1.0);}",
+"precision mediump float;varying vec3 vDir;"+
+"void main(){vec3 d=normalize(vDir);float t=clamp(d.y*0.5+0.5,0.0,1.0);"+
+"vec3 col=mix(vec3(0.10,0.11,0.19),vec3(0.012,0.016,0.045),pow(t,0.75));"+
+"col+=vec3(0.20,0.10,0.04)*pow(max(1.0-abs(d.y),0.0),6.0);"+
+"float band=exp(-pow(dot(d,normalize(vec3(0.30,0.80,0.52))),2.0)*14.0);col+=vec3(0.045,0.055,0.085)*band;"+
+"float s=max(dot(d,normalize(vec3(-0.58,0.16,-0.44))),0.0);"+
+"col+=vec3(1.0,0.82,0.55)*pow(s,900.0)*2.4+vec3(0.55,0.38,0.18)*pow(s,18.0)*0.55;"+
+"gl_FragColor=vec4(col,1.0);}");
+const ptProg=makeProgram(
+"attribute vec3 aPos;attribute vec3 aCol;uniform mat4 uMVP;uniform float uSize;uniform float uMax;varying vec3 vCol;"+
+"void main(){vCol=aCol;vec4 p=uMVP*vec4(aPos,1.0);gl_Position=p;gl_PointSize=clamp(uSize/max(p.w,1.0),1.0,uMax);}",
+"precision mediump float;varying vec3 vCol;void main(){vec2 q=gl_PointCoord-0.5;if(dot(q,q)>0.25)discard;gl_FragColor=vec4(vCol,1.0);}");
+function locs(p,names){const o={};for(const n of names){o[n]=n[0]==="a"?gl.getAttribLocation(p,n):gl.getUniformLocation(p,n);}return o;}
+const L=locs(prog,["aPos","aNor","aCol","aI0","aI1","aI2","aI3","uMVP","uModel","uUseInst","uCam","uEmissive","uAlpha"]);
+const LS=locs(skyProg,["aPos","uMVP"]);
+const LP=locs(ptProg,["aPos","aCol","uMVP","uSize","uMax"]);
+
+/* ---------- construtor de malha ---------- */
+function Mesh(){this.pos=[];this.nor=[];this.col=[];this.idx=[];}
+Mesh.prototype.tri=function(a,b,c,col){
+const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+const base=this.pos.length/3;
+for(const p of[a,b,c]){this.pos.push(p[0],p[1],p[2]);this.nor.push(nx,ny,nz);this.col.push(col[0],col[1],col[2]);}
+this.idx.push(base,base+1,base+2);};
+Mesh.prototype.quad=function(a,b,c,d,col){this.tri(a,b,c,col);this.tri(a,c,d,col);};
+Mesh.prototype.triN=function(a,b,c,na,nb,nc,col){const base=this.pos.length/3;
+for(const q of[[a,na],[b,nb],[c,nc]]){this.pos.push(q[0][0],q[0][1],q[0][2]);
+this.nor.push(q[1][0],q[1][1],q[1][2]);this.col.push(col[0],col[1],col[2]);}
+this.idx.push(base,base+1,base+2);};
+Mesh.prototype.quadN=function(a,b,c,d,na,nb,nc,nd,col){
+this.triN(a,b,c,na,nb,nc,col);this.triN(a,c,d,na,nc,nd,col);};
+/* caixa chanfrada: 6 faces, 12 chanfros de aresta, 8 cantos cortados */
+Mesh.prototype.beveledBox=function(cx,cy,cz,hx,hy,hz,col){
+const t=Math.min(hx,hy,hz)*0.42,P={};
+for(const sx of[-1,1])for(const sy of[-1,1])for(const sz of[-1,1]){
+P[sx+","+sy+","+sz+",x"]=[cx+sx*hx,cy+sy*(hy-t),cz+sz*(hz-t)];
+P[sx+","+sy+","+sz+",y"]=[cx+sx*(hx-t),cy+sy*hy,cz+sz*(hz-t)];
+P[sx+","+sy+","+sz+",z"]=[cx+sx*(hx-t),cy+sy*(hy-t),cz+sz*hz];}
+const self=this;
+function face(pts){const g=[0,0,0];for(const p of pts){g[0]+=p[0]/pts.length;g[1]+=p[1]/pts.length;g[2]+=p[2]/pts.length;}
+const ux=pts[1][0]-pts[0][0],uy=pts[1][1]-pts[0][1],uz=pts[1][2]-pts[0][2];
+const vx=pts[2][0]-pts[0][0],vy=pts[2][1]-pts[0][1],vz=pts[2][2]-pts[0][2];
+const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+const out=(g[0]-cx)*nx+(g[1]-cy)*ny+(g[2]-cz)*nz;
+const q=out<0?pts.slice().reverse():pts;
+if(q.length===3)self.tri(q[0],q[1],q[2],col);else self.quad(q[0],q[1],q[2],q[3],col);}
+for(const sx of[-1,1])face([P[sx+",-1,-1,x"],P[sx+",1,-1,x"],P[sx+",1,1,x"],P[sx+",-1,1,x"]]);
+for(const sy of[-1,1])face([P["-1,"+sy+",-1,y"],P["1,"+sy+",-1,y"],P["1,"+sy+",1,y"],P["-1,"+sy+",1,y"]]);
+for(const sz of[-1,1])face([P["-1,-1,"+sz+",z"],P["1,-1,"+sz+",z"],P["1,1,"+sz+",z"],P["-1,1,"+sz+",z"]]);
+/* chanfros de aresta */
+for(const sz of[-1,1])for(const sy of[-1,1])face([P["-1,"+sy+","+sz+",y"],P["1,"+sy+","+sz+",y"],P["1,"+sy+","+sz+",z"],P["-1,"+sy+","+sz+",z"]]);
+for(const sz of[-1,1])for(const sx of[-1,1])face([P[sx+",-1,"+sz+",x"],P[sx+",1,"+sz+",x"],P[sx+",1,"+sz+",z"],P[sx+",-1,"+sz+",z"]]);
+for(const sy of[-1,1])for(const sx of[-1,1])face([P[sx+","+sy+",-1,x"],P[sx+","+sy+",1,x"],P[sx+","+sy+",1,y"],P[sx+","+sy+",-1,y"]]);
+/* cantos */
+for(const sx of[-1,1])for(const sy of[-1,1])for(const sz of[-1,1])
+face([P[sx+","+sy+","+sz+",x"],P[sx+","+sy+","+sz+",y"],P[sx+","+sy+","+sz+",z"]]);};
+Mesh.prototype.cylinder=function(cx,cy,cz,r0,r1,h,seg,col,axis){
+const ring=(t)=>{const pts=[];for(let i=0;i<seg;i++){const a=i/seg*Math.PI*2,co=Math.cos(a),si=Math.sin(a);
+const r=r0+(r1-r0)*t,y=-h/2+h*t;
+if(axis==="z")pts.push([cx+co*r,cy+si*r,cz+y]);
+else if(axis==="x")pts.push([cx+y,cy+si*r,cz+co*r]);
+else pts.push([cx+co*r,cy+y,cz+si*r]);}return pts;};
+const nrm=(p)=>{let n=axis==="z"?[p[0]-cx,p[1]-cy,0]:axis==="x"?[0,p[1]-cy,p[2]-cz]:[p[0]-cx,0,p[2]-cz];
+const l=Math.hypot(n[0],n[1],n[2])||1;return[n[0]/l,n[1]/l,n[2]/l];};
+const A=ring(0),B=ring(1),flip=axis==="z";
+for(let i=0;i<seg;i++){const j=(i+1)%seg;
+if(flip)this.quadN(A[i],A[j],B[j],B[i],nrm(A[i]),nrm(A[j]),nrm(B[j]),nrm(B[i]),col);
+else this.quadN(A[j],A[i],B[i],B[j],nrm(A[j]),nrm(A[i]),nrm(B[i]),nrm(B[j]),col);}
+const dir=axis==="z"?[0,0,1]:axis==="x"?[1,0,0]:[0,1,0];
+const capT=[cx+dir[0]*h/2,cy+dir[1]*h/2,cz+dir[2]*h/2],capB=[cx-dir[0]*h/2,cy-dir[1]*h/2,cz-dir[2]*h/2];
+const nT=dir,nB=[-dir[0],-dir[1],-dir[2]];
+for(let i=0;i<seg;i++){const j=(i+1)%seg;
+if(flip){this.triN(capT,B[i],B[j],nT,nT,nT,col);this.triN(capB,A[j],A[i],nB,nB,nB,col);}
+else{this.triN(capT,B[j],B[i],nT,nT,nT,col);this.triN(capB,A[i],A[j],nB,nB,nB,col);}}};
+Mesh.prototype.sphere=function(cx,cy,cz,r,col,seg,flat){
+seg=seg||14;flat=flat||1;const rings=[],nrms=[];
+for(let i=0;i<=seg;i++){const ph=i/seg*Math.PI,pts=[],ns=[];
+for(let j=0;j<seg;j++){const th=j/seg*Math.PI*2;
+const dx=Math.sin(ph)*Math.cos(th),dy=Math.cos(ph),dz=Math.sin(ph)*Math.sin(th);
+pts.push([cx+r*dx,cy+r*dy*flat,cz+r*dz]);
+let nx=dx,ny=dy/Math.max(flat,0.2),nz=dz;const l=Math.hypot(nx,ny,nz)||1;ns.push([nx/l,ny/l,nz/l]);}
+rings.push(pts);nrms.push(ns);}
+for(let i=0;i<seg;i++)for(let j=0;j<seg;j++){const k=(j+1)%seg;
+this.quadN(rings[i][j],rings[i][k],rings[i+1][k],rings[i+1][j],
+nrms[i][j],nrms[i][k],nrms[i+1][k],nrms[i+1][j],col);}};
+function upload(mesh){const o={count:mesh.idx.length};
+o.pb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,o.pb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(mesh.pos),gl.STATIC_DRAW);
+o.nb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,o.nb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(mesh.nor),gl.STATIC_DRAW);
+o.cb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,o.cb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(mesh.col),gl.STATIC_DRAW);
+o.ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.ib);
+o.u32=!!extUint&&mesh.pos.length/3>65535;
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,o.u32?new Uint32Array(mesh.idx):new Uint16Array(mesh.idx),gl.STATIC_DRAW);return o;}
+
+/* ---------- asteroide: malha densa, normais suaves, cor procedural ---------- */
+function buildTerrain(){const N=150,S=150,m=new Mesh(),H=new Float32Array((N+1)*(N+1));
+for(let i=0;i<=N;i++)for(let j=0;j<=N;j++)H[i*(N+1)+j]=heightAt(-S/2+S*j/N,-S/2+S*i/N);
+const step=S/N;
+for(let i=0;i<=N;i++)for(let j=0;j<=N;j++){
+const x=-S/2+S*j/N,z=-S/2+S*i/N,h=H[i*(N+1)+j];
+const gx=(H[i*(N+1)+Math.min(N,j+1)]-H[i*(N+1)+Math.max(0,j-1)])/((Math.min(N,j+1)-Math.max(0,j-1))*step);
+const gz=(H[Math.min(N,i+1)*(N+1)+j]-H[Math.max(0,i-1)*(N+1)+j])/((Math.min(N,i+1)-Math.max(0,i-1))*step);
+let nx=-gx,ny=1,nz=-gz;const l=Math.hypot(nx,ny,nz);nx/=l;ny/=l;nz/=l;
+const slope=1-ny,speck=hash2(Math.floor(x*2.7),Math.floor(z*2.7));
+const n=fbm(x*0.09+31,z*0.09+17);
+let r=0.36+n*0.22,g=0.31+n*0.17,b=0.27+n*0.13;
+r+=speck*0.10;g+=speck*0.09;b+=speck*0.08;
+const rock=Math.min(1,slope*3.2);r=r*(1-rock)+0.20*rock;g=g*(1-rock)+0.18*rock;b=b*(1-rock)+0.19*rock;
+const dust=Math.max(0,n-0.55)*1.6;
+r+=dust*0.16;g+=dust*0.10;b+=dust*0.03;
+const hi=Math.max(0,Math.min(1,(h+1.5)/5))*0.08;r+=hi;g+=hi*0.9;b+=hi*0.75;
+m.pos.push(x,h,z);m.nor.push(nx,ny,nz);m.col.push(r,g,b);}
+for(let i=0;i<N;i++)for(let j=0;j<N;j++){const a=i*(N+1)+j,b=a+1,c=a+N+1,d=c+1;m.idx.push(a,c,b,b,c,d);}
+return upload(m);}
+const terrain=buildTerrain();
+
+/* céu: cúpula gradiente com disco do sol */
+function buildSky(){const m=new Mesh();m.sphere(0,0,0,320,[1,1,1],24,1);
+for(let i=0;i<m.idx.length;i+=3){const t=m.idx[i+1];m.idx[i+1]=m.idx[i+2];m.idx[i+2]=t;}
+const o={count:m.idx.length};o.pb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,o.pb);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(m.pos),gl.STATIC_DRAW);
+o.ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,o.ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(m.idx),gl.STATIC_DRAW);return o;}
+const sky=buildSky();
+
+/* estrelas pequenas */
+const starPos=[],starCol=[];
+for(let i=0;i<1400;i++){const th=rnd()*Math.PI*2,ph=Math.acos(rnd()*1.7-0.7),r=300;
+starPos.push(r*Math.sin(ph)*Math.cos(th),r*Math.cos(ph),r*Math.sin(ph)*Math.sin(th));
+const b=0.45+rnd()*0.55,warm=rnd()<0.25;
+starCol.push(b,b*(warm?0.85:0.95),b*(warm?0.65:1));}
+const starPB=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,starPB);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(starPos),gl.STATIC_DRAW);
+const starCB=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,starCB);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(starCol),gl.STATIC_DRAW);
+
+/* ---------- cristais e rochas instanciados ---------- */
+const crystals=[];
+seed=987654;
+for(let i=0;i<TOTAL_ORE;i++){let x=0,z=0,tries=0;
+do{const a=rnd()*Math.PI*2,r=13+rnd()*40;x=Math.cos(a)*r;z=Math.sin(a)*r;tries++;}
+while(Math.hypot(x,z-26)<10&&tries<40);
+crystals.push({x:x,z:z,y:heightAt(x,z),taken:false,phase:rnd()*6.28,tilt:(rnd()-0.5)*0.5});}
+function crystalMesh(){const m=new Mesh(),col=[0.10,0.85,0.72],dark=[0.05,0.45,0.42];
+const top=[0,1.55,0],bot=[0,-0.35,0],ring=[];
+for(let i=0;i<6;i++){const a=i/6*Math.PI*2;ring.push([Math.cos(a)*0.42,0.35,Math.sin(a)*0.42]);}
+for(let i=0;i<6;i++){const j=(i+1)%6;m.tri(ring[j],ring[i],top,i%2?col:dark);m.tri(ring[i],ring[j],bot,dark);}
+m.beveledBox(0,-0.30,0,0.52,0.16,0.52,[0.23,0.21,0.20]); /* base de pedra plantada */
+m.beveledBox(0.38,-0.34,0.30,0.24,0.12,0.24,[0.28,0.25,0.23]);
+m.beveledBox(-0.40,-0.36,-0.22,0.20,0.10,0.20,[0.20,0.19,0.18]);
+const small=new Mesh(); /* lasca lateral */
+const t2=[0.55,0.85,0.15],b2=[0.3,-0.2,0.1],r2=[];
+for(let i=0;i<5;i++){const a=i/5*Math.PI*2;r2.push([0.42+Math.cos(a)*0.2,0.12,0.12+Math.sin(a)*0.2]);}
+for(let i=0;i<5;i++){const j=(i+1)%5;small.tri(r2[j],r2[i],t2,col);small.tri(r2[i],r2[j],b2,dark);}
+m.pos=m.pos.concat(small.pos);m.nor=m.nor.concat(small.nor);m.col=m.col.concat(small.col);
+const off=m.idx.length?Math.max.apply(null,m.idx)+1:0;
+for(const ix of small.idx)m.idx.push(ix+off);return upload(m);}
+const crystalGeo=crystalMesh();
+const rocks=[],colliders=[];
+seed=24680;
+for(let i=0;i<110;i++){const a=rnd()*Math.PI*2,r=6+rnd()*50,x=Math.cos(a)*r,z=Math.sin(a)*r;
+if(Math.hypot(x,z-26)<5)continue;
+const s=0.35+rnd()*1.5;
+rocks.push({x:x,z:z,y:heightAt(x,z)+s*0.18,s:s,ry:rnd()*6.28,tilt:(rnd()-0.5)*0.7,shade:0.75+rnd()*0.5});
+if(s>1.05)colliders.push({x:x,z:z,r:s*0.85});}
+function rockMesh(seg){const m=new Mesh(),rings=[];seg=seg||12;
+for(let i=0;i<=seg;i++){const ph=i/seg*Math.PI,pts=[];
+for(let j=0;j<seg;j++){const th=j/seg*Math.PI*2;
+const rr=1+(fbm(Math.cos(th)*1.6+9,Math.sin(th)*1.6+ph*2.2)-0.5)*0.55;
+pts.push([rr*Math.sin(ph)*Math.cos(th),rr*Math.cos(ph)*0.78,rr*Math.sin(ph)*Math.sin(th)]);}rings.push(pts);}
+for(let i=0;i<seg;i++)for(let j=0;j<seg;j++){const k=(j+1)%seg;
+const c=0.30+hash2(i*3.1,j*7.7)*0.16;m.quad(rings[i][j],rings[i][k],rings[i+1][k],rings[i+1][j],[c,c*0.92,c*0.85]);}
+return upload(m);}
+const rockGeo=rockMesh(12),pebbleGeo=rockMesh(6);
+/* cascalho instanciado no chão (detalhe de apoio, sem colisão) */
+const pebbles=[];seed=13579;
+for(let i=0;i<240;i++){const a=rnd()*Math.PI*2,r=3+rnd()*53,x=Math.cos(a)*r,z=Math.sin(a)*r;
+const s=0.08+rnd()*0.24;
+pebbles.push({x:x,z:z,y:heightAt(x,z)+s*0.10,s:s,ry:rnd()*6.28,tilt:(rnd()-0.5)*0.8});}
+const pebbleMats=new Float32Array(pebbles.length*16);
+pebbles.forEach((r,i)=>pebbleMats.set(modelMat(r.x,r.y,r.z,r.ry,r.tilt,0,r.s,r.s,r.s),i*16));
+/* blocos de asteroide flutuando longe (camada de fundo, fora da rota) */
+const chunks=[];seed=97531;
+for(let i=0;i<26;i++){const a=rnd()*Math.PI*2,r=95+rnd()*70;
+chunks.push({x:Math.cos(a)*r,y:-14+rnd()*48,z:Math.sin(a)*r,s:3+rnd()*6.5,
+ry:rnd()*6.28,tilt:(rnd()-0.5)*1.2,phase:rnd()*6.28});}
+const chunkMats=new Float32Array(chunks.length*16);
+
+/* ---------- robô por partes chanfradas ---------- */
+const paint=[0.92,0.55,0.14],paintDark=[0.62,0.34,0.09],metal=[0.55,0.58,0.63],darkMetal=[0.20,0.21,0.25],
+cream=[0.93,0.89,0.80],visor=[0.08,0.75,0.85],rubber=[0.09,0.09,0.11],glow=[1.0,0.72,0.25];
+function buildRobotBody(){const m=new Mesh();
+m.beveledBox(0,1.05,0,0.62,0.52,0.46,paint);                 /* tronco */
+m.beveledBox(0,1.02,0.47,0.44,0.34,0.06,cream);              /* peitoral */
+m.beveledBox(0,0.62,0,0.48,0.16,0.40,darkMetal);             /* cintura */
+m.beveledBox(0,1.12,-0.56,0.50,0.46,0.20,metal);             /* mochila */
+m.cylinder(-0.26,1.18,-0.82,0.15,0.15,0.78,12,cream,"y");    /* tanques de O2 */
+m.cylinder(0.26,1.18,-0.82,0.15,0.15,0.78,12,cream,"y");
+m.cylinder(-0.26,1.62,-0.82,0.09,0.12,0.14,10,paintDark,"y");
+m.cylinder(0.26,1.62,-0.82,0.09,0.12,0.14,10,paintDark,"y");
+m.beveledBox(0,1.86,0,0.42,0.34,0.38,cream);                 /* cabeça */
+m.beveledBox(0,2.24,0,0.30,0.07,0.30,paint);                 /* capacete */
+m.cylinder(0.30,2.52,-0.08,0.025,0.025,0.55,6,metal,"y");    /* antena */
+m.cylinder(-0.46,1.88,0,0.11,0.11,0.10,10,paintDark,"x");    /* ouvidos */
+m.cylinder(0.46,1.88,0,0.11,0.11,0.10,10,paintDark,"x");
+m.sphere(-0.72,1.38,0,0.21,paintDark,10,1);                  /* ombros */
+m.sphere(0.72,1.38,0,0.21,paintDark,10,1);
+return upload(m);}
+function buildArm(withDrill){const m=new Mesh();
+m.beveledBox(0,-0.34,0,0.16,0.36,0.16,paint);
+m.sphere(0,-0.72,0,0.15,darkMetal,9,1);
+m.beveledBox(0,-1.02,0.04,0.14,0.30,0.14,metal);
+if(withDrill){m.beveledBox(0,-1.30,0.10,0.15,0.14,0.15,darkMetal);} /* punho da broca */
+else{m.beveledBox(-0.09,-1.38,0.06,0.06,0.16,0.10,darkMetal);
+m.beveledBox(0.09,-1.38,0.06,0.06,0.16,0.10,darkMetal);}
+return upload(m);}
+function buildLeg(){const m=new Mesh();
+m.beveledBox(0,-0.26,0,0.19,0.28,0.21,paintDark);
+m.sphere(0,-0.56,0.02,0.15,darkMetal,9,1);
+m.beveledBox(0,-0.82,0,0.16,0.26,0.18,metal);
+m.beveledBox(0,-1.10,0.12,0.24,0.10,0.40,rubber);            /* bota */
+m.beveledBox(0,-1.02,0.12,0.26,0.05,0.42,paint);
+return upload(m);}
+function buildGlow(){const m=new Mesh();
+m.beveledBox(0,1.14,0.55,0.20,0.10,0.03,glow);               /* luz do peito */
+m.beveledBox(0,1.90,0.37,0.34,0.17,0.05,visor);              /* viseira */
+m.sphere(0.30,2.84,-0.08,0.075,glow,8,1);                    /* ponta da antena */
+return upload(m);}
+function buildDrill(){const m=new Mesh();
+m.cylinder(0,0.16,0,0.23,0.23,0.16,10,paintDark,"y");        /* colar */
+m.cylinder(0,-0.20,0,0.02,0.20,0.62,9,metal,"y");            /* broca: ponta pra baixo */
+for(let i=0;i<3;i++){const a=i/3*Math.PI*2;
+m.beveledBox(Math.cos(a)*0.15,-0.18,Math.sin(a)*0.15,0.05,0.26,0.05,paintDark);} /* aletas */
+return upload(m);}
+const robotBody=buildRobotBody(),robotGlow=buildGlow(),drillGeo=buildDrill(),
+armL=buildArm(false),armR=buildArm(true),legGeo=buildLeg();
+/* sombra de contato */
+function discMesh(){const m=new Mesh(),c=[0,0,0],col=[0.02,0.02,0.03];
+for(let i=0;i<20;i++){const a=i/20*Math.PI*2,b=(i+1)/20*Math.PI*2;
+m.tri(c,[Math.cos(b),0,Math.sin(b)],[Math.cos(a),0,Math.sin(a)],col);}return upload(m);}
+const blob=discMesh();
+const rockMats=new Float32Array(rocks.length*16);
+rocks.forEach((r,i)=>rockMats.set(modelMat(r.x,r.y,r.z,r.ry,r.tilt,0,r.s,r.s,r.s),i*16));
+const rockShadowMats=new Float32Array(rocks.length*16);
+rocks.forEach((r,i)=>rockShadowMats.set(modelMat(r.x,heightAt(r.x,r.z)+0.05,r.z,0,0,0,r.s*1.15,1,r.s*1.15),i*16));
+const cryMats=new Float32Array(TOTAL_ORE*16),cryShadowMats=new Float32Array(TOTAL_ORE*16);
+
+/* ---------- partículas (poeira e faíscas, ≤4px) ---------- */
+const PMAX=320,particles=[];
+for(let i=0;i<PMAX;i++)particles.push({x:0,y:-999,z:0,vx:0,vy:0,vz:0,life:0,r:1,g:1,b:1});
+let pCursor=0;
+function spawnParticle(x,y,z,vx,vy,vz,life,col){if(reduced)return;
+const p=particles[pCursor];pCursor=(pCursor+1)%PMAX;
+p.x=x;p.y=y;p.z=z;p.vx=vx;p.vy=vy;p.vz=vz;p.life=life;p.r=col[0];p.g=col[1];p.b=col[2];}
+const pPos=new Float32Array(PMAX*3),pCol=new Float32Array(PMAX*3);
+const pPB=gl.createBuffer(),pCB=gl.createBuffer();
+function updateParticles(dt){for(const p of particles){if(p.life<=0)continue;
+p.life-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy+=GRAVITY*0.35*dt;
+if(p.life<=0)p.y=-999;}}
+function drawParticles(vp,cam){let n=0;
+for(const p of particles){if(p.life<=0)continue;
+pPos[n*3]=p.x;pPos[n*3+1]=p.y;pPos[n*3+2]=p.z;
+pCol[n*3]=p.r;pCol[n*3+1]=p.g;pCol[n*3+2]=p.b;n++;}
+if(!n)return;gl.useProgram(ptProg);gl.uniformMatrix4fv(LP.uMVP,false,vp);gl.uniform1f(LP.uSize,34*canvas.height/720);gl.uniform1f(LP.uMax,4);
+gl.bindBuffer(gl.ARRAY_BUFFER,pPB);gl.bufferData(gl.ARRAY_BUFFER,pPos.subarray(0,n*3),gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(LP.aPos);gl.vertexAttribPointer(LP.aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,pCB);gl.bufferData(gl.ARRAY_BUFFER,pCol.subarray(0,n*3),gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(LP.aCol);gl.vertexAttribPointer(LP.aCol,3,gl.FLOAT,false,0,0);
+gl.drawArrays(gl.POINTS,0,n);
+gl.disableVertexAttribArray(LP.aPos);gl.disableVertexAttribArray(LP.aCol);}
+
+/* ---------- desenho ---------- */
+function bindMesh(geo){gl.bindBuffer(gl.ARRAY_BUFFER,geo.pb);
+gl.enableVertexAttribArray(L.aPos);gl.vertexAttribPointer(L.aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,geo.nb);
+gl.enableVertexAttribArray(L.aNor);gl.vertexAttribPointer(L.aNor,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,geo.cb);
+gl.enableVertexAttribArray(L.aCol);gl.vertexAttribPointer(L.aCol,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,geo.ib);}
+function drawMesh(geo,vp,model,emissive,alpha){bindMesh(geo);
+gl.uniformMatrix4fv(L.uMVP,false,vp);gl.uniform1f(L.uUseInst,0);gl.uniformMatrix4fv(L.uModel,false,model);
+gl.uniform1f(L.uEmissive,emissive||0);gl.uniform1f(L.uAlpha,alpha===undefined?1:alpha);
+gl.drawElements(gl.TRIANGLES,geo.count,geo.u32?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,0);}
+
+const instBuf=gl.createBuffer();
+function drawInstanced(geo,vp,mats,count,emissive,alpha){
+ if(!extInst||count===0){for(let i=0;i<count;i++){const m=mats.subarray(i*16,i*16+16);drawMesh(geo,vp,m,emissive,alpha===undefined?1:alpha);}return;}
+ bindMesh(geo);gl.uniformMatrix4fv(L.uMVP,false,vp);gl.uniform1f(L.uUseInst,1);
+ gl.uniform1f(L.uEmissive,emissive||0);gl.uniform1f(L.uAlpha,alpha===undefined?1:alpha);
+ gl.bindBuffer(gl.ARRAY_BUFFER,instBuf);
+ gl.bufferData(gl.ARRAY_BUFFER,mats.subarray(0,count*16),gl.DYNAMIC_DRAW);
+ const locsI=[L.aI0,L.aI1,L.aI2,L.aI3];
+ for(let k=0;k<4;k++){if(locsI[k]<0)continue;gl.enableVertexAttribArray(locsI[k]);
+  gl.vertexAttribPointer(locsI[k],4,gl.FLOAT,false,64,k*16);
+  extInst.vertexAttribDivisorANGLE(locsI[k],1);}
+ extInst.drawElementsInstancedANGLE(gl.TRIANGLES,geo.count,geo.u32?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,0,count);
+ for(let k=0;k<4;k++){if(locsI[k]<0)continue;extInst.vertexAttribDivisorANGLE(locsI[k],0);gl.disableVertexAttribArray(locsI[k]);}
+ gl.uniform1f(L.uUseInst,0);}
+const IDENT=modelMat(0,0,0,0,0,0,1,1,1);
+function resize(){const d=Math.min(window.devicePixelRatio||1,2);
+canvas.width=Math.floor(innerWidth*d);canvas.height=Math.floor(innerHeight*d);
+gl.viewport(0,0,canvas.width,canvas.height);}
+addEventListener("resize",resize);resize();
+
+/* ---------- física e regras ---------- */
+const hudOre=document.getElementById("hudOre"),hudO2=document.getElementById("hudO2"),hudSpeed=document.getElementById("hudSpeed");
+const msg=document.getElementById("msg"),msgTitle=document.getElementById("msgTitle"),msgText=document.getElementById("msgText");
+function endGame(win,title,text){gameState=win?"vitoria":"derrota";
+msgTitle.textContent=title;msgText.textContent=text;msg.style.display="flex";}
+function reset(){gameState="jogando";ore=0;o2=O2_START;elapsed=0;
+robotX=0;robotZ=26;robotY=heightAt(0,26);heading=0;camHeading=0;
+speed=0;velY=0;grounded=true;
+for(const c of crystals)c.taken=false;
+msg.style.display="none";}
+document.getElementById("restartBtn").addEventListener("click",reset);
+function step(dt){
+  if(gameState!=="jogando")return;
+  elapsed+=dt;o2-=dt;
+  if(o2<=0){o2=0;endGame(false,"Oxigênio acabou","O robô desligou com "+ore+" de "+TOTAL_ORE+" cristais. Tente uma rota mais curta entre os brilhos verdes.");return;}
+  /* A vira para a esquerda da tela, D para a direita: câmera atrás, frente=(sin h,-cos h) */
+  if(keys.left)heading-=TURN_RATE*dt;
+  if(keys.right)heading+=TURN_RATE*dt;
+  const accel=keys.up?7.5:(keys.down?-6:0);
+  speed+=accel*dt;
+  if(!keys.up&&!keys.down)speed-=speed*Math.min(1,2.6*dt);
+  speed=Math.max(-4.5,Math.min(MAX_SPEED,speed));
+  const fx=Math.sin(heading),fz=-Math.cos(heading);
+  robotX+=fx*speed*dt;robotZ+=fz*speed*dt;
+  for(const c of colliders){const dx=robotX-c.x,dz=robotZ-c.z,d=Math.hypot(dx,dz);
+    if(d<c.r+0.7&&d>0.001&&robotY<heightAt(c.x,c.z)+1.6){
+      robotX=c.x+dx/d*(c.r+0.7);robotZ=c.z+dz/d*(c.r+0.7);}} /* desliza ao redor, sem penalidade por quadro */
+  const ground=heightAt(robotX,robotZ),distC=Math.hypot(robotX,robotZ),supported=distC<AST_R+1.5;
+  if(keys.jump&&grounded&&supported){velY=JUMP_V;grounded=false;
+    for(let i=0;i<10;i++)spawnParticle(robotX,robotY+0.15,robotZ,(Math.random()-0.5)*2.4,Math.random()*1.2,(Math.random()-0.5)*2.4,0.9,[0.62,0.55,0.45]);}
+  if(!supported&&grounded){grounded=false;velY=Math.min(velY,0);} /* passou da beirada: cai */
+  if(!grounded||robotY>ground+0.02){const prevY=robotY;velY+=GRAVITY*dt;robotY+=velY*dt;
+    if(robotY<=ground&&prevY>=ground-0.5&&supported){
+      if(velY<-3.2)for(let i=0;i<14;i++)spawnParticle(robotX,ground+0.15,robotZ,(Math.random()-0.5)*3.4,Math.random()*1.6,(Math.random()-0.5)*3.4,1.1,[0.66,0.58,0.47]);
+      robotY=ground;velY=0;grounded=true;}}
+  else if(supported){robotY=ground;velY=0;grounded=true;}
+  if(robotY<-16||Math.hypot(robotX,robotZ)>AST_R+34){
+    endGame(false,"Perdido no vazio","O robô escorregou pela borda do asteroide com "+ore+" de "+TOTAL_ORE+" cristais. A borda não perdoa.");return;}
+  if(grounded&&Math.abs(speed)>3&&Math.random()<0.5)
+    spawnParticle(robotX-fx*0.5,robotY+0.12,robotZ-fz*0.5,-fx*1.2,0.7,-fz*1.2,0.8,[0.58,0.51,0.42]);
+  walkPhase+=Math.abs(speed)*dt*1.15;
+  drillSpin+=dt*(keys.up?14:3);
+  for(const c of crystals){if(c.taken)continue;
+    if(Math.hypot(robotX-c.x,robotZ-c.z)<1.7&&Math.abs(robotY-c.y)<2.6){
+      c.taken=true;ore++;
+      for(let i=0;i<22;i++)spawnParticle(c.x,c.y+1.1,c.z,(Math.random()-0.5)*4,Math.random()*3.4,(Math.random()-0.5)*4,1.2,[0.35,1,0.88]);
+      if(ore>=TOTAL_ORE){endGame(true,"Carga completa!","Os "+TOTAL_ORE+" cristais estão na mochila com "+Math.ceil(o2)+"s de oxigênio de sobra. A nave de coleta já está a caminho.");return;}}}
+  hudOre.textContent=ore+" / "+TOTAL_ORE;
+  hudO2.textContent=Math.ceil(o2)+"s";
+  hudO2.className=o2<20?"warn":"";
+  hudSpeed.textContent=Math.abs(speed).toFixed(1)+" m/s";
+}
+
+/* ---------- entrada: teclado e toque ---------- */
+const keyMap={KeyW:"up",ArrowUp:"up",KeyS:"down",ArrowDown:"down",KeyA:"left",ArrowLeft:"left",KeyD:"right",ArrowRight:"right",Space:"jump"};
+function limparTeclas(){for(const k in keys)keys[k]=false;}
+addEventListener("blur",limparTeclas);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)limparTeclas();});
+addEventListener("keydown",e=>{if(e.repeat)return;if(e.code==="KeyR"){reset();return;}
+const k=keyMap[e.code];if(k){keys[k]=true;e.preventDefault();}});
+addEventListener("keyup",e=>{const k=keyMap[e.code];if(k)keys[k]=false;});
+document.querySelectorAll("#touch button").forEach(btn=>{
+const k=btn.getAttribute("data-k");
+const on=e=>{keys[k]=true;e.preventDefault();},off=e=>{keys[k]=false;e.preventDefault();};
+btn.addEventListener("pointerdown",on);btn.addEventListener("pointerup",off);
+btn.addEventListener("pointerleave",off);btn.addEventListener("pointercancel",off);});
+
+/* ---------- quadro ---------- */
+let timeSec=0;
+function frame(t){requestAnimationFrame(frame);
+const dt=Math.min(0.05,lastT?(t-lastT)/1000:0.016);lastT=t;timeSec=t*0.001;
+if(document.hidden)return;
+step(dt);updateParticles(dt);
+let dh=heading-camHeading;while(dh>Math.PI)dh-=Math.PI*2;while(dh<-Math.PI)dh+=Math.PI*2;
+camHeading+=dh*Math.min(1,4.5*dt);
+const cfx=Math.sin(camHeading),cfz=-Math.cos(camHeading);
+const cam=[robotX-cfx*11.5,robotY+5.6,robotZ-cfz*11.5];
+cam[1]=Math.max(cam[1],heightAt(cam[0],cam[2])+1.6); /* câmera nunca entra no chão */
+const look=[robotX+cfx*5,robotY+1.7,robotZ+cfz*5];
+const vp=mul(perspective(1.02,canvas.width/canvas.height,0.1,700),lookAt(cam,look,[0,1,0]));
+gl.clearColor(0.02,0.03,0.07,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);gl.disable(gl.BLEND);
+/* céu e estrelas */
+gl.depthMask(false);gl.useProgram(skyProg);
+gl.uniformMatrix4fv(LS.uMVP,false,mul(vp,modelMat(cam[0],cam[1],cam[2],0,0,0,1,1,1)));
+gl.bindBuffer(gl.ARRAY_BUFFER,sky.pb);gl.enableVertexAttribArray(LS.aPos);
+gl.vertexAttribPointer(LS.aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,sky.ib);
+gl.drawElements(gl.TRIANGLES,sky.count,gl.UNSIGNED_SHORT,0);
+gl.disableVertexAttribArray(LS.aPos);
+gl.useProgram(ptProg);gl.uniformMatrix4fv(LP.uMVP,false,mul(vp,modelMat(cam[0],cam[1],cam[2],0,0,0,1,1,1)));
+gl.uniform1f(LP.uSize,540*canvas.height/720);gl.uniform1f(LP.uMax,2.5);
+gl.bindBuffer(gl.ARRAY_BUFFER,starPB);gl.enableVertexAttribArray(LP.aPos);
+gl.vertexAttribPointer(LP.aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,starCB);gl.enableVertexAttribArray(LP.aCol);
+gl.vertexAttribPointer(LP.aCol,3,gl.FLOAT,false,0,0);
+gl.drawArrays(gl.POINTS,0,starPos.length/3);
+gl.disableVertexAttribArray(LP.aPos);gl.disableVertexAttribArray(LP.aCol);
+gl.depthMask(true);
+/* mundo */
+gl.useProgram(prog);gl.uniform3f(L.uCam,cam[0],cam[1],cam[2]);
+drawMesh(terrain,vp,IDENT,0,1);
+chunks.forEach((c,i)=>chunkMats.set(modelMat(c.x,c.y+Math.sin(timeSec*0.22+c.phase)*0.8,c.z,
+c.ry+timeSec*0.02,c.tilt,0,c.s,c.s,c.s),i*16));
+drawInstanced(rockGeo,vp,chunkMats,chunks.length,0);
+drawInstanced(rockGeo,vp,rockMats,rocks.length,0);
+drawInstanced(pebbleGeo,vp,pebbleMats,pebbles.length,0);
+let cryN=0;
+for(const c of crystals){if(c.taken)continue;
+const bob=Math.sin(timeSec*2.1+c.phase)*0.08;
+cryMats.set(modelMat(c.x,c.y+0.34+bob,c.z,timeSec*0.9+c.phase,c.tilt,0,1.2,1.2,1.2),cryN*16);
+cryShadowMats.set(modelMat(c.x,c.y+0.05,c.z,0,0,0,1.05,1,1.05),cryN*16);cryN++;}
+drawInstanced(crystalGeo,vp,cryMats,cryN,0.85);
+/* robô: corpo, brilhos, braços balançando, pernas alternando, broca girando */
+const bobY=grounded?Math.abs(Math.sin(walkPhase))*0.07:0;
+const lean=Math.max(-0.16,Math.min(0.22,speed*0.016));
+const base=modelMat(robotX,robotY+0.60+bobY,robotZ,heading+Math.PI,lean,0,1,1,1);
+drawMesh(robotBody,vp,base,0.04,1);
+drawMesh(robotGlow,vp,base,0.9,1);
+const swing=grounded?Math.sin(walkPhase)*Math.min(1,Math.abs(speed)/6)*0.65:0.35;
+drawMesh(armL,vp,mul(base,modelMat(-0.78,1.38,0,0,swing,0.10,1,1,1)),0,1);
+const armRMat=mul(base,modelMat(0.78,1.38,0,0,-swing,-0.10,1,1,1));
+drawMesh(armR,vp,armRMat,0,1);
+drawMesh(drillGeo,vp,mul(armRMat,modelMat(0,-1.42,0.10,drillSpin,0,0,1,1,1)),0,1);
+drawMesh(legGeo,vp,mul(base,modelMat(-0.30,0.55,0,0,-swing*0.6,0,1,1,1)),0,1);
+drawMesh(legGeo,vp,mul(base,modelMat(0.30,0.55,0,0,swing*0.6,0,1,1,1)),0,1);
+/* sombras de contato (transparente por último, sem escrever profundidade) */
+const gy=heightAt(robotX,robotZ),air=Math.max(0,robotY-gy);
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+drawInstanced(blob,vp,rockShadowMats,rocks.length,0,0.34);
+drawInstanced(blob,vp,cryShadowMats,cryN,0,0.40);
+drawMesh(blob,vp,modelMat(robotX,gy+0.06,robotZ,0,0,0,1.25,1,1.25),0,Math.max(0.12,0.5-air*0.05));
+gl.depthMask(true);gl.disable(gl.BLEND);
+drawParticles(vp,cam);
+for(const a of[L.aPos,L.aNor,L.aCol,L.aI0,L.aI1,L.aI2,L.aI3])if(a>=0)gl.disableVertexAttribArray(a);
+}
+robotY=heightAt(robotX,robotZ);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

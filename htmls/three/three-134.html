@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Balão sobre o vale do rio</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column;
+    background: #bfe3f2; color: #2f2418;
+  }
+  .barra {
+    background: #fff6e6; padding: 12px 20px;
+    display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap;
+  }
+  .barra h1 { font-size: 22px; margin: 0; letter-spacing: .01em; }
+  .barra p { margin: 0; font-size: 15px; color: #5b4632; }
+  main { flex: 1; min-height: 0; display: flex; }
+  #cena { flex: 1; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #cena:focus-visible, button:focus-visible { outline: 3px solid #c7512f; outline-offset: 2px; }
+  .controles {
+    background: #fff6e6; padding: 12px 20px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  button {
+    font: inherit; font-size: 15px; font-weight: 600;
+    background: #c7512f; color: #fff8ec; border: 0; border-radius: 10px;
+    padding: 10px 16px; cursor: pointer;
+  }
+  button:hover { background: #a93f21; }
+  button[aria-pressed="true"] { background: #2e7d6b; }
+  #estado { font-size: 15px; color: #5b4632; margin-left: auto; }
+  @media (max-width: 560px) {
+    .barra { padding: 10px 14px; gap: 4px 12px; }
+    .barra h1 { font-size: 19px; }
+    .barra p { font-size: 14px; }
+    .controles { padding: 10px 14px; }
+    button { padding: 9px 12px; font-size: 14px; }
+    #estado { margin-left: 0; width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header class="barra">
+  <h1>Balão sobre o vale do rio</h1>
+  <p>Arraste para olhar em volta, use a rodinha para aproximar e as setas do teclado também servem.</p>
+</header>
+<main>
+  <canvas id="cena" tabindex="0" aria-label="Cena 3D de um balão de ar quente listrado voando devagar sobre um rio sinuoso entre morros verdes, com árvores e nuvens"></canvas>
+</main>
+<footer class="controles">
+  <button id="btnPausa" type="button" aria-pressed="false">Pausar o voo</button>
+  <button id="btnLuz" type="button" aria-pressed="false">Ver o fim de tarde</button>
+  <button id="btnVista" type="button" aria-pressed="false">Vista do vale inteiro</button>
+  <span id="estado" role="status">Manhã tranquila, seguindo o balão</span>
+</footer>
+<script>
+"use strict";
+
+// ---------- estado ----------
+const canvas = document.getElementById("cena");
+const btnPausa = document.getElementById("btnPausa");
+const btnLuz = document.getElementById("btnLuz");
+const btnVista = document.getElementById("btnVista");
+const estado = document.getElementById("estado");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let tempo = 0;
+let ultimoTempo = performance.now();
+let pausado = reduzMovimento;
+let tarde = false;
+let vistaVale = false;
+let angulo = 0.35;
+let distancia = 30;
+let distanciaAlvo = 30;
+let alturaCam = 7;
+let alturaAlvo = 7;
+let arrastando = false;
+let ultimoX = 0;
+let ultimoY = 0;
+
+// ---------- terreno: vale com rio sinuoso ----------
+function centroRio(z) { return Math.sin(z * 0.08) * 7; }
+
+function alturaTerreno(x, z) {
+  const d = Math.abs(x - centroRio(z));
+  const sobe = Math.max(0, d - 14) / 30;
+  const morro = 16 * (1 - Math.exp(-sobe * sobe));
+  const ondulacao = (Math.sin(x * 0.16 + z * 0.11) * 0.7 + Math.cos(z * 0.19 - x * 0.07) * 0.6)
+    * Math.min(1, d / 18);
+  return -0.6 + morro + ondulacao;
+}
+
+// ---------- construção de malhas (posições, normais, cores) ----------
+function novaLista() { return { pos: [], nor: [], cor: [] }; }
+
+function adicionaTriangulo(lista, a, b, c, cor, tipo) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const comp = Math.hypot(nx, ny, nz) || 1;
+  nx /= comp; ny /= comp; nz /= comp;
+  for (const p of [a, b, c]) {
+    lista.pos.push(p[0], p[1], p[2]);
+    lista.nor.push(nx, ny, nz);
+    lista.cor.push(cor[0], cor[1], cor[2], tipo || 0);
+  }
+}
+
+function adicionaQuad(lista, a, b, c, d, cor, tipo) {
+  adicionaTriangulo(lista, a, b, c, cor, tipo);
+  adicionaTriangulo(lista, a, c, d, cor, tipo);
+}
+
+function hexParaRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function criaTerreno() {
+  const lista = novaLista();
+  const areia = hexParaRgb("#d9c08a");
+  const gramaBaixa = hexParaRgb("#6aa854");
+  const gramaAlta = hexParaRgb("#3f7d46");
+  const gramaTopo = hexParaRgb("#86b364");
+  const seg = 84, metade = 70, passo = (metade * 2) / seg;
+  for (let i = 0; i < seg; i++) {
+    for (let j = 0; j < seg; j++) {
+      const x = -metade + i * passo, z = -metade + j * passo;
+      const p = (dx, dz) => [x + dx, alturaTerreno(x + dx, z + dz), z + dz];
+      const cx = x + passo / 2, cz = z + passo / 2;
+      const d = Math.abs(cx - centroRio(cz));
+      const h = alturaTerreno(cx, cz);
+      const mistura = (a, b, t) => a.map((v, k) => v + (b[k] - v) * Math.max(0, Math.min(1, t)));
+      let cor = mistura(gramaBaixa, gramaAlta, h / 9);
+      cor = mistura(cor, gramaTopo, (h - 9) / 13);
+      cor = mistura(cor, areia, (7 - d) / 2.5);
+      const variacao = 0.97 + 0.05 * Math.abs(Math.sin(i * 12.9898 + j * 78.233));
+      cor = [cor[0] * variacao, cor[1] * variacao, cor[2] * variacao];
+      adicionaQuad(lista, p(0, 0), p(0, passo), p(passo, passo), p(passo, 0), cor, 0);
+    }
+  }
+  return lista;
+}
+
+function criaRio() {
+  const lista = novaLista();
+  const agua = hexParaRgb("#2e8fa3");
+  for (let z = -70; z < 70; z += 2.5) {
+    const z2 = z + 2.5;
+    adicionaQuad(lista,
+      [centroRio(z) - 3.4, 0.02, z], [centroRio(z2) - 3.4, 0.02, z2],
+      [centroRio(z2) + 3.4, 0.02, z2], [centroRio(z) + 3.4, 0.02, z], agua, 1);
+  }
+  return lista;
+}
+
+function criaEsfera(lista, centro, raio, cor, escalaY, tipo) {
+  const segLon = 18, segLat = 12;
+  const ponto = (v, i) => {
+    const ang = v * Math.PI, lon = (i / segLon) * Math.PI * 2;
+    const r = raio * Math.sin(ang);
+    return [centro[0] + r * Math.sin(lon),
+            centro[1] + raio * escalaY * Math.cos(ang),
+            centro[2] + r * Math.cos(lon)];
+  };
+  for (let j = 0; j < segLat; j++) {
+    for (let i = 0; i < segLon; i++) {
+      const a = ponto(j / segLat, i), b = ponto(j / segLat, i + 1);
+      const c = ponto((j + 1) / segLat, i + 1), d = ponto((j + 1) / segLat, i);
+      adicionaQuad(lista, a, d, c, b, cor, tipo || 0);
+    }
+  }
+}
+
+function criaCaixa(lista, centro, tamanho, cor) {
+  const [cx, cy, cz] = centro, [lx, ly, lz] = tamanho.map(v => v / 2);
+  const v = [
+    [cx - lx, cy - ly, cz - lz], [cx + lx, cy - ly, cz - lz],
+    [cx + lx, cy + ly, cz - lz], [cx - lx, cy + ly, cz - lz],
+    [cx - lx, cy - ly, cz + lz], [cx + lx, cy - ly, cz + lz],
+    [cx + lx, cy + ly, cz + lz], [cx - lx, cy + ly, cz + lz]
+  ];
+  adicionaQuad(lista, v[4], v[5], v[6], v[7], cor, 0);
+  adicionaQuad(lista, v[1], v[0], v[3], v[2], cor, 0);
+  adicionaQuad(lista, v[5], v[1], v[2], v[6], cor, 0);
+  adicionaQuad(lista, v[0], v[4], v[7], v[3], cor, 0);
+  adicionaQuad(lista, v[7], v[6], v[2], v[3], cor, 0);
+  adicionaQuad(lista, v[0], v[1], v[5], v[4], cor, 0);
+}
+
+function criaCilindroEntre(lista, a, b, raio, cor) {
+  const eixo = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const comp = Math.hypot(eixo[0], eixo[1], eixo[2]) || 1;
+  const e = eixo.map(v => v / comp);
+  const ref = Math.abs(e[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  let u = [e[1] * ref[2] - e[2] * ref[1], e[2] * ref[0] - e[0] * ref[2], e[0] * ref[1] - e[1] * ref[0]];
+  const cu = Math.hypot(u[0], u[1], u[2]) || 1;
+  u = u.map(v => v / cu);
+  const w = [e[1] * u[2] - e[2] * u[1], e[2] * u[0] - e[0] * u[2], e[0] * u[1] - e[1] * u[0]];
+  const seg = 7, anel = (centro, i) => {
+    const t = (i / seg) * Math.PI * 2, co = Math.cos(t) * raio, si = Math.sin(t) * raio;
+    return [centro[0] + u[0] * co + w[0] * si,
+            centro[1] + u[1] * co + w[1] * si,
+            centro[2] + u[2] * co + w[2] * si];
+  };
+  for (let i = 0; i < seg; i++) {
+    adicionaQuad(lista, anel(a, i), anel(a, i + 1), anel(b, i + 1), anel(b, i), cor, 0);
+  }
+}
+
+function criaBalao() {
+  const lista = novaLista();
+  const terracota = hexParaRgb("#c7512f");
+  const creme = hexParaRgb("#f2d492");
+  const faixa = hexParaRgb("#2e7d6b");
+  const segLon = 24, segLat = 16, vMax = 0.92;
+  const ponto = (v, i) => {
+    const ang = v * Math.PI, lon = (i / segLon) * Math.PI * 2;
+    const r = 5 * Math.pow(Math.sin(ang), 0.85);
+    return [r * Math.sin(lon), 5.6 * Math.cos(ang), r * Math.cos(lon)];
+  };
+  for (let j = 0; j < segLat; j++) {
+    const v0 = (j / segLat) * vMax, v1 = ((j + 1) / segLat) * vMax;
+    for (let i = 0; i < segLon; i++) {
+      let cor = Math.floor(i / 2) % 2 === 0 ? terracota : creme;
+      if (v0 > 0.66 && v0 < 0.76) cor = faixa;
+      const a = ponto(v0, i), b = ponto(v0, i + 1);
+      const c = ponto(v1, i + 1), d = ponto(v1, i);
+      adicionaQuad(lista, a, d, c, b, cor, 0);
+    }
+  }
+  const corda = hexParaRgb("#4a3423");
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    criaCilindroEntre(lista, [sx * 0.95, -5.1, sz * 0.95], [sx * 1.15, -8.1, sz * 1.15], 0.07, corda);
+  }
+  criaCaixa(lista, [0, -7.55, 0], [0.9, 0.7, 0.9], hexParaRgb("#3d3d42"));
+  criaEsfera(lista, [0, -6.85, 0], 0.34, hexParaRgb("#f59b3c"), 1.5, 2);
+  criaCaixa(lista, [0, -9.05, 0], [2.6, 1.8, 2.6], hexParaRgb("#8a5a33"));
+  criaCaixa(lista, [0, -8.2, 0], [2.85, 0.35, 2.85], hexParaRgb("#6e4525"));
+  return lista;
+}
+
+function criaArvores() {
+  const lista = novaLista();
+  const tronco = hexParaRgb("#6e4525");
+  const copas = [hexParaRgb("#2f6b3a"), hexParaRgb("#3c7d44"), hexParaRgb("#35704a")];
+  const lugares = [
+    [-16, -34, 1.1], [18, -28, 1.3], [-24, -14, 1.0], [15, -8, 0.9],
+    [-15, 2, 1.25], [26, 6, 1.1], [-30, 16, 1.35], [17, 20, 1.0],
+    [-18, 30, 1.15], [24, 34, 1.25], [-38, -26, 1.4], [36, -18, 1.2],
+    [-36, 38, 1.3], [34, 44, 1.15]
+  ];
+  lugares.forEach(([x, z, s], idx) => {
+    const y = alturaTerreno(x, z);
+    criaCilindroEntre(lista, [x, y - 0.3, z], [x, y + 2.2 * s, z], 0.28 * s, tronco);
+    criaEsfera(lista, [x, y + 3.6 * s, z], 1.9 * s, copas[idx % 3], 1.05, 0);
+    criaEsfera(lista, [x + 1.1 * s, y + 2.9 * s, z + 0.5 * s], 1.25 * s, copas[(idx + 1) % 3], 1, 0);
+  });
+  return lista;
+}
+
+function criaNuvens() {
+  const lista = novaLista();
+  const branco = hexParaRgb("#ffffff");
+  const grupos = [[-48, 38, -62, 1.5], [44, 42, -44, 1.3], [-40, 40, 48, 1.2], [50, 37, 58, 1.4]];
+  for (const [x, y, z, s] of grupos) {
+    criaEsfera(lista, [x, y, z], 4.6 * s, branco, 0.42, 3);
+    criaEsfera(lista, [x + 4.2 * s, y - 0.4, z + 1], 3.4 * s, branco, 0.42, 3);
+    criaEsfera(lista, [x - 4.2 * s, y - 0.5, z - 0.5], 3.1 * s, branco, 0.42, 3);
+  }
+  return lista;
+}
+
+// ---------- matrizes ----------
+function matPerspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto, 0, 0, 0, 0, f, 0, 0, 0, 0, (longe + perto) * nf, -1, 0, 0, 2 * longe * perto * nf, 0];
+}
+
+function matOlhar(olho, alvo, cima) {
+  let zx = olho[0] - alvo[0], zy = olho[1] - alvo[1], zz = olho[2] - alvo[2];
+  let c = Math.hypot(zx, zy, zz) || 1; zx /= c; zy /= c; zz /= c;
+  let xx = cima[1] * zz - cima[2] * zy, xy = cima[2] * zx - cima[0] * zz, xz = cima[0] * zy - cima[1] * zx;
+  c = Math.hypot(xx, xy, xz) || 1; xx /= c; xy /= c; xz /= c;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return [xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * olho[0] + xy * olho[1] + xz * olho[2]),
+    -(yx * olho[0] + yy * olho[1] + yz * olho[2]),
+    -(zx * olho[0] + zy * olho[1] + zz * olho[2]), 1];
+}
+
+function matMultiplica(a, b) {
+  const r = new Array(16).fill(0);
+  for (let col = 0; col < 4; col++) for (let lin = 0; lin < 4; lin++) {
+    let soma = 0;
+    for (let k = 0; k < 4; k++) soma += a[k * 4 + lin] * b[col * 4 + k];
+    r[col * 4 + lin] = soma;
+  }
+  return r;
+}
+
+function matModelo(x, y, z, giro, inclinacao) {
+  const cg = Math.cos(giro), sg = Math.sin(giro);
+  const ci = Math.cos(inclinacao), si = Math.sin(inclinacao);
+  const rotY = [cg, 0, -sg, 0, 0, 1, 0, 0, sg, 0, cg, 0, 0, 0, 0, 1];
+  const rotZ = [ci, si, 0, 0, -si, ci, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const trans = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
+  return matMultiplica(trans, matMultiplica(rotY, rotZ));
+}
+
+// ---------- WebGL ----------
+const gl = canvas.getContext("webgl");
+const fonteVert = `
+  attribute vec3 aPosicao; attribute vec3 aNormal; attribute vec4 aCor;
+  uniform mat4 uMvp; uniform mat4 uModelo;
+  varying vec3 vNormal; varying vec4 vCor; varying vec3 vMundo; varying float vProf;
+  void main() {
+    vec4 mundo = uModelo * vec4(aPosicao, 1.0);
+    vMundo = mundo.xyz;
+    vNormal = mat3(uModelo) * aNormal;
+    vCor = aCor;
+    vec4 clip = uMvp * vec4(aPosicao, 1.0);
+    vProf = clip.w;
+    gl_Position = clip;
+  }`;
+const fonteFrag = `
+  precision mediump float;
+  varying vec3 vNormal; varying vec4 vCor; varying vec3 vMundo; varying float vProf;
+  uniform vec3 uLuzDir; uniform vec3 uCorLuz; uniform vec3 uCorCeu; uniform float uTempo;
+  void main() {
+    vec3 cor = vCor.rgb;
+    if (vCor.a > 2.5) {
+      float dif = max(dot(normalize(vNormal), normalize(uLuzDir)), 0.0);
+      gl_FragColor = vec4(cor * (0.92 + 0.12 * dif), 1.0); return;
+    }
+    if (vCor.a > 1.5) { gl_FragColor = vec4(cor, 1.0); return; }
+    vec3 n = normalize(vNormal);
+    float difusa = max(dot(n, normalize(uLuzDir)), 0.0);
+    vec3 iluminada = cor * (0.44 + 0.72 * difusa) * uCorLuz;
+    if (vCor.a > 0.5) {
+      iluminada += 0.035 * sin(vMundo.x * 2.1 + vMundo.z * 1.7 - uTempo * 2.2);
+    }
+    float nevoa = smoothstep(62.0, 138.0, vProf);
+    gl_FragColor = vec4(mix(iluminada, uCorCeu, nevoa), 1.0);
+  }`;
+
+function compilaShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  return shader;
+}
+
+const programa = gl.createProgram();
+gl.attachShader(programa, compilaShader(gl.VERTEX_SHADER, fonteVert));
+gl.attachShader(programa, compilaShader(gl.FRAGMENT_SHADER, fonteFrag));
+gl.linkProgram(programa);
+gl.useProgram(programa);
+gl.enable(gl.DEPTH_TEST);
+
+const locais = {
+  aPosicao: gl.getAttribLocation(programa, "aPosicao"),
+  aNormal: gl.getAttribLocation(programa, "aNormal"),
+  aCor: gl.getAttribLocation(programa, "aCor"),
+  uMvp: gl.getUniformLocation(programa, "uMvp"),
+  uModelo: gl.getUniformLocation(programa, "uModelo"),
+  uLuzDir: gl.getUniformLocation(programa, "uLuzDir"),
+  uCorLuz: gl.getUniformLocation(programa, "uCorLuz"),
+  uCorCeu: gl.getUniformLocation(programa, "uCorCeu"),
+  uTempo: gl.getUniformLocation(programa, "uTempo")
+};
+
+function criaBuffer(lista) {
+  const faz = dados => {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    return buf;
+  };
+  return { pos: faz(lista.pos), nor: faz(lista.nor), cor: faz(lista.cor), total: lista.pos.length / 3 };
+}
+
+const malhaTerreno = criaBuffer(criaTerreno());
+const malhaRio = criaBuffer(criaRio());
+const malhaArvores = criaBuffer(criaArvores());
+const malhaNuvens = criaBuffer(criaNuvens());
+const malhaBalao = criaBuffer(criaBalao());
+const identidade = matModelo(0, 0, 0, 0, 0);
+let vistaProjecao = identidade;
+
+function desenhaMalha(malha, modelo) {
+  gl.uniformMatrix4fv(locais.uModelo, false, modelo);
+  gl.uniformMatrix4fv(locais.uMvp, false, matMultiplica(vistaProjecao, modelo));
+  const liga = (buf, loc, tam) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+  };
+  liga(malha.pos, locais.aPosicao, 3);
+  liga(malha.nor, locais.aNormal, 3);
+  liga(malha.cor, locais.aCor, 4);
+  gl.drawArrays(gl.TRIANGLES, 0, malha.total);
+}
+
+function posicaoBalao(t) {
+  const z = Math.sin(t * 0.045) * 22;
+  return [centroRio(z), 15 + Math.sin(t * 0.5) * 0.8, z];
+}
+
+function redimensiona() {
+  const escala = Math.min(window.devicePixelRatio || 1, 2);
+  const larg = Math.round(canvas.clientWidth * escala);
+  const alt = Math.round(canvas.clientHeight * escala);
+  if (canvas.width !== larg || canvas.height !== alt) {
+    canvas.width = larg; canvas.height = alt;
+  }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  const dt = Math.min((agora - ultimoTempo) / 1000, 0.05);
+  ultimoTempo = agora;
+  if (document.hidden) return;
+  if (!pausado) {
+    tempo += dt;
+    if (!arrastando) angulo += dt * 0.045;
+  }
+  distancia += (distanciaAlvo - distancia) * Math.min(1, dt * 3);
+  alturaCam += (alturaAlvo - alturaCam) * Math.min(1, dt * 3);
+  redimensiona();
+
+  const ceu = tarde ? hexParaRgb("#f6c99b") : hexParaRgb("#bfe3f2");
+  gl.clearColor(ceu[0], ceu[1], ceu[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniform3fv(locais.uCorCeu, ceu);
+  gl.uniform3fv(locais.uCorLuz, tarde ? [1.08, 0.82, 0.62] : [1.02, 1.0, 0.94]);
+  gl.uniform3fv(locais.uLuzDir, tarde ? [-0.75, 0.45, -0.4] : [-0.45, 0.85, -0.35]);
+  gl.uniform1f(locais.uTempo, tempo);
+
+  const pos = posicaoBalao(tempo);
+  const alvo = vistaVale ? [0, 9, 0] : pos;
+  const olho = [
+    alvo[0] + Math.sin(angulo) * distancia,
+    alvo[1] + alturaCam + Math.sin(tempo * 0.13) * 1.4,
+    alvo[2] + Math.cos(angulo) * distancia
+  ];
+  const projecao = matPerspectiva(0.88, canvas.width / canvas.height, 0.1, 320);
+  vistaProjecao = matMultiplica(projecao, matOlhar(olho, alvo, [0, 1, 0]));
+
+  desenhaMalha(malhaTerreno, identidade);
+  desenhaMalha(malhaRio, identidade);
+  desenhaMalha(malhaArvores, identidade);
+  desenhaMalha(malhaNuvens, matModelo(Math.sin(tempo * 0.02) * 4, 0, 0, 0, 0));
+  desenhaMalha(malhaBalao, matModelo(pos[0], pos[1], pos[2],
+    Math.sin(tempo * 0.07) * 0.35, Math.sin(tempo * 0.4) * 0.03));
+}
+
+// ---------- interação ----------
+function atualizaEstado() {
+  const luz = tarde ? "Fim de tarde dourado" : "Manhã tranquila";
+  const vista = vistaVale ? "olhando o vale inteiro" : "seguindo o balão";
+  estado.textContent = pausado ? luz + ", voo pausado" : luz + ", " + vista;
+}
+
+function alternaPausa() {
+  pausado = !pausado;
+  btnPausa.textContent = pausado ? "Retomar o voo" : "Pausar o voo";
+  btnPausa.setAttribute("aria-pressed", String(pausado));
+  atualizaEstado();
+}
+
+function alternaLuz() {
+  tarde = !tarde;
+  btnLuz.textContent = tarde ? "Voltar para a manhã" : "Ver o fim de tarde";
+  btnLuz.setAttribute("aria-pressed", String(tarde));
+  atualizaEstado();
+}
+
+function alternaVista() {
+  vistaVale = !vistaVale;
+  distanciaAlvo = vistaVale ? 56 : 30;
+  alturaAlvo = vistaVale ? 20 : 7;
+  btnVista.textContent = vistaVale ? "Seguir o balão de perto" : "Vista do vale inteiro";
+  btnVista.setAttribute("aria-pressed", String(vistaVale));
+  atualizaEstado();
+}
+
+btnPausa.addEventListener("click", alternaPausa);
+btnLuz.addEventListener("click", alternaLuz);
+btnVista.addEventListener("click", alternaVista);
+
+canvas.addEventListener("pointerdown", e => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!arrastando) return;
+  angulo -= (e.clientX - ultimoX) * 0.005;
+  alturaAlvo = Math.max(2, Math.min(26, alturaAlvo + (e.clientY - ultimoY) * 0.06));
+  alturaCam = alturaAlvo;
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("pointercancel", () => { arrastando = false; });
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  distanciaAlvo = Math.max(22, Math.min(60, distanciaAlvo + e.deltaY * 0.03));
+}, { passive: false });
+canvas.addEventListener("keydown", e => {
+  if (e.key === "ArrowLeft") angulo += 0.12;
+  else if (e.key === "ArrowRight") angulo -= 0.12;
+  else if (e.key === "ArrowUp") alturaAlvo = Math.min(26, alturaAlvo + 1.5);
+  else if (e.key === "ArrowDown") alturaAlvo = Math.max(2, alturaAlvo - 1.5);
+  else return;
+  e.preventDefault();
+});
+window.addEventListener("resize", redimensiona);
+
+if (pausado) {
+  btnPausa.textContent = "Retomar o voo";
+  btnPausa.setAttribute("aria-pressed", "true");
+}
+atualizaEstado();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

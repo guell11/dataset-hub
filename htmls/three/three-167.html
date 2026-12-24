@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buggy na praia — guarda-sol, coqueiros e onda</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#fdf3dc;color:#173a3d;display:flex;flex-direction:column;min-height:100vh}
+header{background:#fffaf0;border-bottom:3px solid #f2b04e;padding:10px 16px;display:flex;flex-wrap:wrap;gap:6px 20px;align-items:center;justify-content:space-between}
+h1{font-size:20px;margin:0;color:#0d5c63}
+header p{margin:0;font-size:14px}
+main{flex:1;position:relative;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+footer{background:#fffaf0;border-top:3px solid #f2b04e;padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.ajuda{font-size:14px;max-width:460px}
+.botoes{display:flex;flex-wrap:wrap;gap:8px}
+button{font:inherit;font-weight:700;border:2px solid #0d5c63;background:#ffd98a;color:#173a3d;border-radius:12px;padding:10px 14px;cursor:pointer}
+button.ativo{background:#0d7d88;color:#fff}
+button:focus-visible{outline:3px solid #e06c1f;outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>🏖️ Buggy na praia, visse?</h1>
+<p>Bandeiras <b id="placar">0 / 5</b> · Tempo <b id="tempoJogo">0:00</b> · <span id="estadoJogo">Acelera até a bandeira laranja!</span></p>
+</header>
+<main><canvas id="cena" aria-label="Jogo 3D de buggy na praia com guarda-sol, coqueiros e mar com ondas. Use W A S D ou os botões para dirigir até as bandeiras."></canvas></main>
+<footer>
+<div class="ajuda"><b>W/↑</b> acelera, <b>S/↓</b> freia e dá ré, <b>A/D</b> vira, <b>R</b> recomeça. Arrasta pra olhar. Pega as 5 bandeiras!</div>
+<div class="botoes">
+<button id="btnEsq" type="button">◀ Virar</button>
+<button id="btnDir" type="button">Virar ▶</button>
+<button id="btnFreio" type="button">Freio</button>
+<button id="btnGas" type="button">Acelerar</button>
+<button id="btnOnda" type="button">Onda forte</button>
+<button id="btnSol" type="button">Pôr do sol</button>
+<button id="btnReiniciar" type="button">Reiniciar</button>
+</div>
+</footer>
+<script>
+"use strict";
+const tela=document.getElementById("cena");
+const gl=tela.getContext("webgl",{antialias:true,alpha:false});
+const reduz=matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimute=0,elevacao=0.40,distancia=12.5,ondaForte=false,porDoSol=false;
+let tempo=0,ultimo=0,arrastando=false,px=0,py=0;
+const vs=`attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCor;attribute float aAlfa;
+uniform mat4 uMVP;uniform mat4 uModelo;uniform vec3 uLuz;uniform vec3 uSol;uniform vec3 uAmb;
+uniform vec3 uOlho;uniform float uBrilho;uniform float uTempo;uniform float uVento;
+uniform float uEmissivo;uniform float uFresnel;uniform vec3 uCeuRefl;uniform vec3 uTint;
+varying vec3 vCor;varying float vAlfa;varying float vDist;
+void main(){vec3 pos=aPos;
+float balanco=uVento>1.5?clamp(aPos.y,0.0,1.2)*0.09:clamp(aPos.y-4.5,0.0,4.0)*0.04;
+pos.x+=sin(uTempo*1.7+aPos.x*0.6+aPos.z*0.45)*balanco*min(uVento,1.0);
+vec4 mundo=uModelo*vec4(pos,1.0);
+vec3 n=normalize(mat3(uModelo[0].xyz,uModelo[1].xyz,uModelo[2].xyz)*aNor);
+float dif=max(dot(n,normalize(uLuz)),0.0);
+vec3 vista=normalize(uOlho-mundo.xyz);
+vec3 meio=normalize(normalize(uLuz)+vista);
+float esp=pow(max(dot(n,meio),0.0),42.0)*uBrilho;
+float fres=pow(1.0-max(dot(n,vista),0.0),3.0)*uFresnel;
+vec3 iluminado=aCor*(uAmb+uSol*dif)+vec3(1.0,0.97,0.9)*esp+uCeuRefl*fres;
+vCor=mix(iluminado,aCor,uEmissivo)*uTint;
+vAlfa=aAlfa;vDist=length(uOlho-mundo.xyz);
+gl_Position=uMVP*vec4(pos,1.0);}`;
+const fs=`precision mediump float;varying vec3 vCor;varying float vAlfa;varying float vDist;
+uniform vec3 uNeblina;uniform float uNeblinaForca;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){float f=smoothstep(30.0,80.0,vDist)*uNeblinaForca;
+vec3 cor=mix(vCor,uNeblina,f);
+gl_FragColor=vec4(pow(aces(cor*1.3),vec3(1.02)),vAlfa);}`;
+function compilar(tipo,fonte){const s=gl.createShader(tipo);gl.shaderSource(s,fonte);gl.compileShader(s);return s;}
+const prog=gl.createProgram();
+gl.attachShader(prog,compilar(gl.VERTEX_SHADER,vs));
+gl.attachShader(prog,compilar(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(prog);gl.useProgram(prog);
+const loc={};for(const n of["aPos","aNor","aCor","aAlfa"])loc[n]=gl.getAttribLocation(prog,n);
+const uni={};for(const n of["uMVP","uModelo","uLuz","uSol","uAmb","uOlho","uBrilho","uNeblina","uTempo","uVento","uEmissivo","uFresnel","uCeuRefl","uNeblinaForca","uTint"])
+  uni[n]=gl.getUniformLocation(prog,n);
+function ident(){return[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];}
+function mult(a,b){const r=new Array(16).fill(0);
+  for(let c=0;c<4;c++)for(let l=0;l<4;l++)for(let k=0;k<4;k++)r[c*4+l]+=a[k*4+l]*b[c*4+k];
+  return r;}
+function trans(x,y,z){const m=ident();m[12]=x;m[13]=y;m[14]=z;return m;}
+function esc(x,y,z){const m=ident();m[0]=x;m[5]=y;m[10]=z;return m;}
+function rotX(a){const m=ident(),c=Math.cos(a),s=Math.sin(a);m[5]=c;m[6]=s;m[9]=-s;m[10]=c;return m;}
+function rotY(a){const m=ident(),c=Math.cos(a),s=Math.sin(a);m[0]=c;m[2]=-s;m[8]=s;m[10]=c;return m;}
+function rotZ(a){const m=ident(),c=Math.cos(a),s=Math.sin(a);m[0]=c;m[1]=s;m[4]=-s;m[5]=c;return m;}
+function compor(x,y,z,rx,ry,rz,sx,sy,sz){
+  let m=trans(x,y,z);m=mult(m,rotY(ry||0));m=mult(m,rotX(rx||0));m=mult(m,rotZ(rz||0));
+  return mult(m,esc(sx===undefined?1:sx,sy===undefined?sx:sy,sz===undefined?sx:sz));}
+function perspectiva(fov,asp,perto,longe){const f=1/Math.tan(fov/2),m=new Array(16).fill(0);
+  m[0]=f/asp;m[5]=f;m[10]=(longe+perto)/(perto-longe);m[11]=-1;m[14]=2*longe*perto/(perto-longe);return m;}
+function olhar(olho,alvo){const z=norm(sub(olho,alvo)),x=norm(cruz([0,1,0],z)),y=cruz(z,x);
+  return[x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,olho),-dot(y,olho),-dot(z,olho),1];}
+function sub(a,b){return[a[0]-b[0],a[1]-b[1],a[2]-b[2]];}
+function cruz(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+function norm(a){const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];}
+function hex(h){return[parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255];}
+function Malha(){this.p=[];this.n=[];this.c=[];this.a=[];this.i=[];}
+Malha.prototype.vert=function(x,y,z,nx,ny,nz,cor,alfa){
+  this.p.push(x,y,z);const v=norm([nx,ny,nz]);this.n.push(v[0],v[1],v[2]);
+  this.c.push(cor[0],cor[1],cor[2]);this.a.push(alfa===undefined?1:alfa);return this.p.length/3-1;};
+Malha.prototype.tri=function(a,b,c){this.i.push(a,b,c);};
+Malha.prototype.quad=function(a,b,c,d){this.i.push(a,b,c,a,c,d);};
+Malha.prototype.caixa=function(m,cor){
+  const faces=[[[0,0,1],[1,0,0],[0,1,0]],[[0,0,-1],[-1,0,0],[0,1,0]],
+    [[1,0,0],[0,0,-1],[0,1,0]],[[-1,0,0],[0,0,1],[0,1,0]],
+    [[0,1,0],[1,0,0],[0,0,-1]],[[0,-1,0],[1,0,0],[0,0,1]]];
+  for(const[n,u,v]of faces){const ids=[];
+    for(const[su,sv]of[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]]){
+      const p=[n[0]*.5+u[0]*su+v[0]*sv,n[1]*.5+u[1]*su+v[1]*sv,n[2]*.5+u[2]*su+v[2]*sv];
+      ids.push(this.vert(...aplicar(m,p),n[0],n[1],n[2],cor));}
+    this.quad(...ids);}};
+Malha.prototype.cilindro=function(m,corTopo,corBase,seg,raioTopo){
+  seg=seg||14;raioTopo=raioTopo===undefined?1:raioTopo;
+  for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+    const cor=typeof corBase==="function"?corBase(s):corBase;
+    const ids=[];
+    for(const[a,y,r]of[[a0,-.5,1],[a1,-.5,1],[a1,.5,raioTopo],[a0,.5,raioTopo]])
+      ids.push(this.vert(...aplicar(m,[Math.cos(a)*r*.5,y,Math.sin(a)*r*.5]),Math.cos(a),0.25,Math.sin(a),cor));
+    this.quad(...ids);}
+  const ct=this.vert(...aplicar(m,[0,.5,0]),0,1,0,corTopo);
+  for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+    const i0=this.vert(...aplicar(m,[Math.cos(a0)*raioTopo*.5,.5,Math.sin(a0)*raioTopo*.5]),0,1,0,corTopo);
+    const i1=this.vert(...aplicar(m,[Math.cos(a1)*raioTopo*.5,.5,Math.sin(a1)*raioTopo*.5]),0,1,0,corTopo);
+    this.tri(ct,i1,i0);}};
+Malha.prototype.esfera=function(m,cor,seg,aneis){
+  seg=seg||16;aneis=aneis||11;const grade=[];
+  for(let j=0;j<=aneis;j++){const fi=j/aneis*Math.PI;grade.push([]);
+    for(let s=0;s<=seg;s++){const te=s/seg*Math.PI*2;
+      const p=[Math.sin(fi)*Math.cos(te)*.5,Math.cos(fi)*.5,Math.sin(fi)*Math.sin(te)*.5];
+      const c=typeof cor==="function"?cor(s,j,p):cor;
+      grade[j].push(this.vert(...aplicar(m,p),p[0],p[1],p[2],c));}}
+  for(let j=0;j<aneis;j++)for(let s=0;s<seg;s++)
+    this.quad(grade[j][s],grade[j][s+1],grade[j+1][s+1],grade[j+1][s]);};
+Malha.prototype.disco=function(m,cor,alfa){
+  const c=this.vert(...aplicar(m,[0,0,0]),0,1,0,cor,alfa);const seg=24;
+  for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+    const i0=this.vert(...aplicar(m,[Math.cos(a0)*.5,0,Math.sin(a0)*.5]),0,1,0,cor,alfa);
+    const i1=this.vert(...aplicar(m,[Math.cos(a1)*.5,0,Math.sin(a1)*.5]),0,1,0,cor,alfa);
+    this.tri(c,i0,i1);}};
+function aplicar(m,p){return[
+  m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],
+  m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
+  m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];}
+function finalizar(malha){
+  function buf(dados,tipo){const b=gl.createBuffer();gl.bindBuffer(tipo,b);
+    gl.bufferData(tipo,dados,gl.STATIC_DRAW);return b;}
+  return{p:buf(new Float32Array(malha.p),gl.ARRAY_BUFFER),
+    n:buf(new Float32Array(malha.n),gl.ARRAY_BUFFER),
+    c:buf(new Float32Array(malha.c),gl.ARRAY_BUFFER),
+    a:buf(new Float32Array(malha.a),gl.ARRAY_BUFFER),
+    i:buf(new Uint16Array(malha.i),gl.ELEMENT_ARRAY_BUFFER),qtd:malha.i.length};}
+const cena=new Malha(),sombras=new Malha(),nuvens=new Malha();
+const copa=new Malha(),capim=new Malha(),ceuMalha=new Malha();
+function alturaAreia(x,z){
+  const borda=Math.max(0,(Math.abs(x)-17)/13),fundo=Math.max(0,(z-11)/9);
+  const fbm=0.75+0.42*Math.sin(x*0.33+z*0.47)+0.28*Math.sin(x*0.91-z*0.66)
+    +0.16*Math.sin(x*2.1+z*1.7);
+  return (borda*borda*1.5+fundo*fundo*1.2)*fbm-Math.max(0,(-1-z))*0.05;}
+function mistura(c1,c2,t){return[c1[0]+(c2[0]-c1[0])*t,c1[1]+(c2[1]-c1[1])*t,c1[2]+(c2[2]-c1[2])*t];}
+{const NX=44,NZ=18,grade=[];
+ for(let j=0;j<=NZ;j++){grade.push([]);
+  for(let i=0;i<=NX;i++){const x=-40+i/NX*80,z=-3.6+j/NZ*28,h=alturaAreia(x,z);
+   const e=0.55,nx=alturaAreia(x-e,z)-alturaAreia(x+e,z),nz=alturaAreia(x,z-e)-alturaAreia(x,z+e);
+   let cor=mistura(hex("#dda96a"),hex("#f0cd8a"),Math.min(1,Math.max(0,(z+2)/6)));
+   cor=mistura(cor,hex("#cfa15e"),Math.min(1,Math.max(0,h/1.6)));
+   if(h>1.05)cor=mistura(cor,hex("#93ad62"),Math.min(0.65,(h-1.05)/1.4));
+   const ruido=0.96+0.07*Math.sin(x*3.7+z*5.3);
+   grade[j].push(cena.vert(x,h,z,nx,2*e,nz,[cor[0]*ruido,cor[1]*ruido,cor[2]*ruido]));}}
+ for(let j=0;j<NZ;j++)for(let i=0;i<NX;i++)
+   cena.quad(grade[j][i],grade[j][i+1],grade[j+1][i+1],grade[j+1][i]);}
+for(let i=0;i<24;i++){const x=-14+((i*37)%29),z=-2+((i*53)%11);
+  cena.esfera(compor(x,alturaAreia(x,z)+0.05,z,0,i,0,0.34,0.1,0.24),hex(i%3?"#fff3da":"#f2b8a0"),8,5);}
+function sombra(x,z,rx,rz){sombras.disco(compor(x+rx*0.55,0.045,z+rz*0.3,0,-0.35,0,rx*2.9,1,rz*1.7),hex("#453016"),0.45);}
+function coqueiro(bx,bz,altura,inclina,giro){
+  let x=bx,z=bz,y=0;const seg=7;
+  for(let s=0;s<seg;s++){const t=s/seg;
+    const nx=bx+Math.sin(inclina)*altura*t*t,nz=bz+Math.cos(giro)*inclina*altura*t*t*0.4;
+    const ny=altura*(s+0.5)/seg;
+    cena.cilindro(compor((x+nx)/2,ny,(z+nz)/2,Math.cos(giro)*inclina*t*0.8,0,-Math.sin(inclina)*t*0.9,
+      0.62-0.3*t,altura/seg+0.06,0.62-0.3*t),
+      hex("#8a5a33"),hex(s%2?"#9c6a3d":"#7c4f2a"),10,0.88);
+    x=nx;z=nz;y=altura;}
+  const topoX=bx+Math.sin(inclina)*altura,topoZ=bz+Math.cos(giro)*inclina*altura*0.4;
+  for(let f=0;f<10;f++){
+    const ang=giro+f/10*Math.PI*2,compr=3.4+((f*29)%10)/9;
+    let ant=null;
+    for(let s=0;s<=6;s++){const t=s/6;
+      const cx=topoX+Math.cos(ang)*compr*t,cz=topoZ+Math.sin(ang)*compr*t;
+      const cy=y+0.55+Math.sin(t*Math.PI*0.62)*1.15-t*t*1.9;
+      const larg=0.52*(1-t*0.8)+0.04;
+      const px=-Math.sin(ang)*larg,pz=Math.cos(ang)*larg;
+      const cor=hex(f%2?"#1e8a46":"#27a355");
+      const e=copa.vert(cx+px,cy,cz+pz,0,1,0,cor);
+      const d=copa.vert(cx-px,cy,cz-pz,0,1,0,hex("#17703a"));
+      if(ant)copa.quad(ant[0],ant[1],d,e);
+      ant=[e,d];}}
+  for(let f=0;f<7;f++){const ang=giro+0.3+f/7*Math.PI*2;
+    copa.cilindro(compor(topoX+Math.cos(ang)*1.15,y+0.95,topoZ+Math.sin(ang)*1.15,
+      Math.sin(ang)*1.05,0,-Math.cos(ang)*1.05,0.34,2.5,0.34),
+      hex("#27a355"),hex("#1e8a46"),5,0.04);}
+  for(let c=0;c<4;c++)
+    copa.esfera(compor(topoX+Math.cos(c*1.7)*0.34,y-0.28,topoZ+Math.sin(c*1.7)*0.34,0,0,0,0.52),
+      hex("#6e4a22"),10,7);
+  sombra(bx+1.6,bz+0.7,2.6,1.1);
+  return[topoX,y,topoZ];
+}
+coqueiro(-7.6,1.6,7.6,0.30,0.4);
+coqueiro(8.2,0.4,8.6,-0.26,2.2);
+coqueiro(-12.5,-1.6,6.4,0.22,1.1);
+coqueiro(13.2,-2.0,7.0,-0.2,3.4);
+const gx=0.4,gz=3.4;
+cena.cilindro(compor(gx,1.75,gz,0.1,0,0.16,0.13,3.6,0.13),hex("#e8e2d4"),hex("#cfc6b2"),8);
+cena.cilindro(compor(gx-0.28,3.62,gz-0.18,0.1,0,0.16,6.4,1.25,6.4),
+  hex("#ff8a5c"),s=>hex(s%2?"#fff6e8":"#ff6b4a"),16,0.06);
+for(let s=0;s<16;s++){const a=s/16*Math.PI*2;
+  cena.esfera(compor(gx-0.28+Math.cos(a)*3.18,3.06,gz-0.18+Math.sin(a)*3.18,0,0,0,0.34),
+    hex(s%2?"#fff6e8":"#ff6b4a"),8,5);}
+cena.esfera(compor(gx-0.36,4.42,gz-0.24,0,0,0,0.3),hex("#ffd23f"),10,7);
+sombra(gx+1.1,gz+0.8,3.3,2.2);
+for(let s=0;s<6;s++)
+  cena.caixa(compor(-1.7+s*0.62,0.09,5.6,0,0.22,0,0.6,0.09,2.5),
+    hex(s%2?"#fff6e8":"#1595a3"));
+cena.caixa(compor(2.9,0.42,5.2,-0.5,0.35,0,1.15,0.12,1.7),hex("#ffb347"));
+cena.caixa(compor(2.9,0.16,5.85,0,0.35,0,1.15,0.12,0.9),hex("#f29a2e"));
+cena.caixa(compor(3.15,0.42,3.1,0,0.3,0,1.15,0.85,0.8),hex("#2a7fbf"));
+cena.caixa(compor(3.15,0.92,3.1,0,0.3,0,1.25,0.16,0.9),hex("#ffffff"));
+cena.esfera(compor(-1.6,0.55,7.6,0,0.6,0,1.1),
+  s=>hex(["#ff6b4a","#fff6e8","#ffd23f","#1595a3"][s%4]),18,12);
+cena.cilindro(compor(-0.7,0.4,8.6,0,0,0,0.85,0.8,0.85),hex("#ffd23f"),hex("#ff8a5c"),14,1.15);
+cena.caixa(compor(0.05,0.5,8.9,0,0.7,0.5,0.16,0.95,0.3),hex("#e85d75"));
+sombra(3.2,5.5,1.0,0.8);sombra(-1.4,7.9,0.75,0.6);
+function rocha(x,z,s,giro){
+  cena.esfera(compor(x,s*0.32,z,0.2,giro,0.12,s*1.7,s*0.95,s*1.25),hex("#8d8578"),9,6);
+  cena.esfera(compor(x+s*0.7,s*0.2,z+s*0.3,0,giro+1,0,s*1.0,s*0.6,s*0.8),hex("#a39a8a"),8,5);
+  cena.esfera(compor(x-s*0.55,s*0.14,z+s*0.45,0,giro+2,0,s*0.7,s*0.42,s*0.6),hex("#7c7466"),8,5);
+  sombra(x+0.5,z+0.4,s*1.25,s*0.7);}
+rocha(-10.8,5.8,1.35,0.6);rocha(11.4,4.9,1.6,2.1);rocha(15.5,-1.2,1.1,1.2);rocha(-15.8,-0.6,1.2,2.8);
+for(let i=0;i<70;i++){const x=-19+((i*61)%39)+((i*37)%17)/6,z=5.5+((i*41)%11)+((i*53)%13)/5;
+  if(Math.abs(x)<6.5&&z<10.5)continue;
+  const base=alturaAreia(x,z);
+  for(let f=0;f<6;f++)
+    capim.cilindro(compor(x+(f-2.5)*0.09,base+0.34,z+(f%3)*0.1,(f-2.5)*0.09,0,(f-2.5)*0.13,0.075,0.72,0.075),
+      hex("#3da85c"),hex("#22703d"),5,0.04);}
+for(const[cx,cy,cz,s]of[[-17,10.5,-32,1.25],[5,12,-38,1.55],[20,9.5,-30,1.0],[-5,13.5,-44,1.8]])
+  for(const[dx,dy,ds]of[[0,0,1],[2.6,-0.25,0.72],[-2.7,-0.3,0.66],[1.1,0.65,0.6]])
+    nuvens.esfera(compor(cx+dx*s,cy+dy*s,cz,0,0,0,5.6*s*ds,1.9*s*ds,3.2*s*ds),hex("#ffffff"),14,9);
+ceuMalha.esfera(compor(0,0,0,0,0,0,190,120,190),(s,j,p)=>{
+  const t=Math.min(1,Math.max(0,p[1]*2+0.32));
+  return mistura(hex("#ffd9a3"),hex("#2f9fd8"),Math.pow(t,0.75));},24,14);
+const solMalha=new Malha();
+solMalha.esfera(compor(0,0,0,0,0,0,4.6),hex("#ffdf6b"),20,14);
+solMalha.esfera(compor(0,0,0,0,0,0,6.4),hex("#ffeeb0"),16,11);
+const particulas=new Malha();
+for(let i=0;i<42;i++){
+  const a=i*2.399,r=3+((i*37)%11);
+  particulas.esfera(compor(Math.cos(a)*r,0.7+((i*53)%34)/10,2+Math.sin(a)*r*0.55,0,0,0,0.11),
+    hex(i%3?"#fff0b3":"#ffffff"),6,4);}
+const MARX=36,MARZ=12,marPos=new Float32Array((MARX+1)*(MARZ+1)*3);
+const marNor=new Float32Array((MARX+1)*(MARZ+1)*3);
+const marCor=new Float32Array((MARX+1)*(MARZ+1)*3);
+const marAlfa=new Float32Array((MARX+1)*(MARZ+1)).fill(1);
+const marIdx=[];
+for(let j=0;j<=MARZ;j++)for(let i=0;i<=MARX;i++){
+  const t=j/MARZ,c1=hex("#2fb9c6"),c2=hex("#055f86");
+  const k=(j*(MARX+1)+i)*3;
+  marCor[k]=c1[0]+(c2[0]-c1[0])*t;marCor[k+1]=c1[1]+(c2[1]-c1[1])*t;marCor[k+2]=c1[2]+(c2[2]-c1[2])*t;
+  marNor[k+1]=1;}
+for(let j=0;j<MARZ;j++)for(let i=0;i<MARX;i++){
+  const a=j*(MARX+1)+i,b=a+1,c=a+MARX+1,d=c+1;marIdx.push(a,c,b,b,c,d);}
+function bufDinamico(dados){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,dados,gl.DYNAMIC_DRAW);return b;}
+const mar={p:bufDinamico(marPos),n:bufDinamico(marNor),
+  c:(()=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,marCor,gl.STATIC_DRAW);return b;})(),
+  a:(()=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,marAlfa,gl.STATIC_DRAW);return b;})(),
+  i:(()=>{const b=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,b);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(marIdx),gl.STATIC_DRAW);return b;})(),
+  qtd:marIdx.length};
+function atualizarMar(){
+  const amp=ondaForte?0.42:0.18,vel=ondaForte?2.3:1.25;
+  for(let j=0;j<=MARZ;j++)for(let i=0;i<=MARX;i++){
+    const x=-42+i/MARX*84,z=-3.2-j/MARZ*38,k=(j*(MARX+1)+i)*3;
+    const perto=j/MARZ;
+    let y=-0.12+Math.sin(x*0.32+tempo*vel+z*0.55)*amp*(0.35+perto)
+      +Math.sin(z*1.15-tempo*vel*1.7)*amp*0.55;
+    if(j===0)y=-0.05+Math.sin(tempo*vel*1.7)*0.09;
+    marPos[k]=x;marPos[k+1]=y;marPos[k+2]=z;
+    marNor[k]=Math.cos(x*0.32+tempo*vel+z*0.55)*0.35;marNor[k+1]=1;
+    marNor[k+2]=Math.cos(z*1.15-tempo*vel*1.7)*0.4;}
+  gl.bindBuffer(gl.ARRAY_BUFFER,mar.p);gl.bufferSubData(gl.ARRAY_BUFFER,0,marPos);
+  gl.bindBuffer(gl.ARRAY_BUFFER,mar.n);gl.bufferSubData(gl.ARRAY_BUFFER,0,marNor);
+}
+const espumaMalha=new Malha();
+for(let i=0;i<40;i++){
+  const x0=-30+i*1.5,x1=x0+1.55;
+  const z0=-3.15+Math.sin(i*0.9)*0.28,z1=-3.15+Math.sin((i+1)*0.9)*0.28;
+  const a=espumaMalha.vert(x0,0.02,z0,0,1,0,hex("#ffffff"),0.92);
+  const b=espumaMalha.vert(x1,0.02,z1,0,1,0,hex("#ffffff"),0.92);
+  const c=espumaMalha.vert(x1,0.02,z1+0.85,0,1,0,hex("#eafcf8"),0.55);
+  const d=espumaMalha.vert(x0,0.02,z0+0.85,0,1,0,hex("#eafcf8"),0.55);
+  espumaMalha.quad(a,b,c,d);}
+const objCena=finalizar(cena),objSombras=finalizar(sombras),objNuvens=finalizar(nuvens);
+const objSol=finalizar(solMalha);
+const objParticulas=finalizar(particulas),objEspuma=finalizar(espumaMalha);
+const objCopa=finalizar(copa),objCapim=finalizar(capim),objCeu=finalizar(ceuMalha);
+const buggy=new Malha(),rodaMalha=new Malha(),bandeira=new Malha(),sombraBuggy=new Malha();
+buggy.caixa(compor(0,0.52,0,0,0,0,2.5,0.42,1.35),hex("#ff7a2f"));
+buggy.caixa(compor(0.95,0.78,0,0,0,-0.18,1.15,0.34,1.2),hex("#ff9a3d"));
+buggy.caixa(compor(-0.55,0.82,0,0,0,0,1.25,0.3,1.22),hex("#e85d1f"));
+buggy.caixa(compor(-0.62,1.06,0.3,0,0,0.12,0.62,0.62,0.52),hex("#274156"));
+buggy.caixa(compor(-0.62,1.06,-0.3,0,0,0.12,0.62,0.62,0.52),hex("#274156"));
+for(const[px2,pz2]of[[-1.05,0.58],[-1.05,-0.58],[0.05,0.58],[0.05,-0.58]])
+  buggy.cilindro(compor(px2,1.45,pz2,0,0,px2<0?0.16:-0.2,0.11,1.35,0.11),hex("#33302c"),hex("#33302c"),7);
+buggy.cilindro(compor(-0.5,2.12,0,Math.PI/2,0,0,0.11,1.28,0.11),hex("#33302c"),hex("#33302c"),7);
+buggy.cilindro(compor(-1.18,2.05,0,Math.PI/2,0,0,0.11,1.28,0.11),hex("#33302c"),hex("#33302c"),7);
+buggy.caixa(compor(-0.82,2.16,0,0,0,0,0.95,0.09,1.3),hex("#ffd23f"));
+buggy.esfera(compor(-0.55,1.52,0.3,0,0,0,0.58,0.78,0.52),hex("#1595a3"),12,9);
+buggy.esfera(compor(-0.5,2.02,0.3,0,0,0,0.5),hex("#ffd23f"),14,10);
+buggy.esfera(compor(-0.36,2.0,0.3,0,0,0,0.34,0.3,0.42),hex("#173a3d"),10,7);
+buggy.cilindro(compor(-0.2,1.62,0.3,0,0,1.15,0.17,0.85,0.17),hex("#8a5a33"),hex("#8a5a33"),7);
+buggy.cilindro(compor(0.28,1.28,0.3,0,0,0.5,0.09,0.62,0.09),hex("#33302c"),hex("#33302c"),7);
+for(const fz of[0.42,-0.42])
+  buggy.esfera(compor(1.48,0.82,fz,0,0,0,0.3),hex("#fff3b0"),10,7);
+buggy.cilindro(compor(-1.42,0.42,0.45,0,0,Math.PI/2,0.17,0.55,0.17),hex("#8d8578"),hex("#6e675c"),8);
+buggy.cilindro(compor(-1.25,1.7,-0.58,0,0,0.1,0.06,1.7,0.06),hex("#e8e2d4"),hex("#cfc6b2"),6);
+{const a=buggy.vert(-1.34,2.52,-0.58,0,0,1,hex("#ff6b4a"));
+ const b=buggy.vert(-1.34,2.05,-0.58,0,0,1,hex("#ff6b4a"));
+ const c=buggy.vert(-2.05,2.32,-0.58,0,0,1,hex("#ffd23f"));buggy.tri(a,b,c);}
+rodaMalha.cilindro(compor(0,0,0,Math.PI/2,0,0,0.78,0.34,0.78),hex("#26221f"),
+  s=>hex(s%2?"#33302c":"#1d1a17"),14);
+rodaMalha.cilindro(compor(0,0,0,Math.PI/2,0,0,0.4,0.38,0.4),hex("#e8e2d4"),hex("#cfc6b2"),10);
+bandeira.cilindro(compor(0,1.5,0,0,0,0,0.09,3.0,0.09),hex("#e8e2d4"),hex("#cfc6b2"),7);
+{const a=bandeira.vert(0.05,2.95,0,0,0,1,hex("#ffffff"));
+ const b=bandeira.vert(0.05,2.25,0,0,0,1,hex("#ffffff"));
+ const c=bandeira.vert(1.25,2.62,0,0,0,1,hex("#f2f2f2"));bandeira.tri(a,b,c);}
+bandeira.disco(compor(0,0.06,0,0,0,0,3.4,1,3.4),hex("#ffffff"),0.4);
+sombraBuggy.disco(compor(0.5,0,0.35,0,-0.3,0,4.6,1,2.5),hex("#453016"),0.48);
+const objBuggy=finalizar(buggy),objRoda=finalizar(rodaMalha);
+const objBandeira=finalizar(bandeira),objSombraBuggy=finalizar(sombraBuggy);
+const bandeiras=[[6.5,7.5],[11.5,1.5],[3.5,-1.4],[-6.5,-1.0],[-11.5,4.5]];
+const obstaculos=[[-7.6,1.6,0.75],[8.2,0.4,0.75],[-12.5,-1.6,0.75],[13.2,-2,0.75],
+  [0.4,3.4,0.65],[-10.8,5.8,1.7],[11.4,4.9,2.0],[15.5,-1.2,1.4],[-15.8,-0.6,1.5],
+  [-1.6,7.6,0.7],[3.15,3.1,0.8]];
+let bx=-7,bz=9.2,rumo=-0.85,velocidade=0,giroRoda=0,direcao=0;
+let bandeiraAtual=0,tempoJogo=0,jogando=false,ganhouJogo=false;
+let camPos=null;
+const teclas={},segurando={gas:false,freio:false,esq:false,dir:false};
+const elPlacar=document.getElementById("placar"),elTempoJogo=document.getElementById("tempoJogo");
+const elEstadoJogo=document.getElementById("estadoJogo");
+function reiniciarJogo(){bx=-7;bz=9.2;rumo=-0.85;velocidade=0;bandeiraAtual=0;
+  tempoJogo=0;jogando=false;ganhouJogo=false;camPos=null;
+  elPlacar.textContent="0 / 5";elTempoJogo.textContent="0:00";
+  elEstadoJogo.textContent="Acelera até a bandeira laranja!";}
+function passoJogo(dt){
+  const gas=teclas["w"]||teclas["arrowup"]||segurando.gas;
+  const freio=teclas["s"]||teclas["arrowdown"]||segurando.freio;
+  direcao=((teclas["d"]||teclas["arrowright"]||segurando.dir)?1:0)
+    -((teclas["a"]||teclas["arrowleft"]||segurando.esq)?1:0);
+  if(gas&&!ganhouJogo)jogando=true;
+  if(jogando&&!ganhouJogo)tempoJogo+=dt;
+  if(gas)velocidade+=9.5*dt;
+  if(freio)velocidade-=(velocidade>0.4?13:6)*dt;
+  velocidade-=velocidade*0.55*dt;
+  velocidade=Math.max(-4.5,Math.min(13,velocidade));
+  rumo+=direcao*dt*1.55*Math.max(-1,Math.min(1,velocidade/5));
+  bx+=Math.cos(rumo)*velocidade*dt;bz+=Math.sin(rumo)*velocidade*dt;
+  giroRoda+=velocidade*dt/0.39;
+  if(bx<-17){bx=-17;velocidade*=-0.35;}if(bx>17){bx=17;velocidade*=-0.35;}
+  if(bz<-2.3){bz=-2.3;velocidade*=-0.35;elEstadoJogo.textContent="Eita, molhou a roda! Volta pra areia.";}
+  if(bz>13.5){bz=13.5;velocidade*=-0.35;}
+  for(const[ox,oz,or2]of obstaculos){const dx=bx-ox,dz=bz-oz,d=Math.hypot(dx,dz);
+    if(d<or2+0.85&&d>0.001){bx=ox+dx/d*(or2+0.85);bz=oz+dz/d*(or2+0.85);
+      if(Math.abs(velocidade)>3)elEstadoJogo.textContent="Bateu! Devagar, cabra da peste.";
+      velocidade*=0.4;}}
+  if(bandeiraAtual<bandeiras.length){
+    const[fx,fz]=bandeiras[bandeiraAtual];
+    if(Math.hypot(bx-fx,bz-fz)<1.9){bandeiraAtual++;
+      elPlacar.textContent=bandeiraAtual+" / 5";
+      if(bandeiraAtual>=5){ganhouJogo=true;
+        elEstadoJogo.textContent="🏁 Pegou todas! Campeão da praia, visse?";}
+      else elEstadoJogo.textContent="Boa! Agora a próxima bandeira laranja.";}}
+  const s=Math.floor(tempoJogo);
+  elTempoJogo.textContent=Math.floor(s/60)+":"+String(s%60).padStart(2,"0");
+}
+function desenharObjeto(obj,modelo,vp,olho,brilho,op){
+  op=op||{};
+  gl.uniformMatrix4fv(uni.uModelo,false,modelo);
+  gl.uniformMatrix4fv(uni.uMVP,false,mult(vp,modelo));
+  gl.uniform1f(uni.uBrilho,brilho||0);
+  gl.uniform1f(uni.uVento,op.vento||0);
+  gl.uniform1f(uni.uEmissivo,op.emissivo||0);
+  gl.uniform1f(uni.uFresnel,op.fresnel||0);
+  gl.uniform1f(uni.uNeblinaForca,op.semNeblina?0:1);
+  gl.uniform3fv(uni.uTint,op.tint||[1,1,1]);
+  for(const[nome,buf,tam]of[["aPos",obj.p,3],["aNor",obj.n,3],["aCor",obj.c,3],["aAlfa",obj.a,1]]){
+    gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc[nome]);
+    gl.vertexAttribPointer(loc[nome],tam,gl.FLOAT,false,0,0);}
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,obj.i);
+  gl.drawElements(gl.TRIANGLES,obj.qtd,gl.UNSIGNED_SHORT,0);
+}
+function redimensionar(){
+  const r=tela.getBoundingClientRect(),d=Math.min(1.5,devicePixelRatio||1);
+  tela.width=r.width*d;tela.height=r.height*d;gl.viewport(0,0,tela.width,tela.height);
+}
+addEventListener("resize",redimensionar);
+function quadro(t){
+  requestAnimationFrame(quadro);
+  const rAtual=tela.getBoundingClientRect();
+  if(Math.abs(rAtual.width*Math.min(1.5,devicePixelRatio||1)-tela.width)>4)redimensionar();
+  if(document.hidden){ultimo=t;return;}
+  const dt=Math.min(0.05,(t-ultimo)/1000||0.016);ultimo=t;
+  if(!reduz)tempo+=dt; else tempo+=dt*0.15;
+  passoJogo(dt);
+  const ceu=porDoSol?hex("#f7b267"):hex("#a5ddf2");
+  gl.clearColor(ceu[0],ceu[1],ceu[2],1);
+  gl.enable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const dirX=Math.cos(rumo),dirZ=Math.sin(rumo);
+  const alvo=[bx+dirX*2.4,1.35,bz+dirZ*2.4];
+  const angCam=rumo+Math.PI+azimute;
+  const olhoAlvo=[bx+Math.cos(angCam)*Math.cos(elevacao)*distancia,
+    1.2+Math.sin(elevacao)*distancia,
+    bz+Math.sin(angCam)*Math.cos(elevacao)*distancia];
+  if(!camPos)camPos=olhoAlvo.slice();
+  const suav=Math.min(1,dt*3.2);
+  camPos=camPos.map((v,i)=>v+(olhoAlvo[i]-v)*suav);
+  const olho=camPos;
+  const vp=mult(perspectiva(0.92,tela.width/tela.height,0.1,160),olhar(olho,alvo));
+  gl.uniform3fv(uni.uOlho,olho);
+  gl.uniform3fv(uni.uNeblina,porDoSol?hex("#f9c784"):hex("#cdeef7"));
+  gl.uniform1f(uni.uTempo,tempo);
+  gl.uniform3fv(uni.uCeuRefl,porDoSol?hex("#f7a56b"):hex("#9fdcf2"));
+  if(porDoSol){gl.uniform3fv(uni.uLuz,[-0.85,0.2,-0.42]);
+    gl.uniform3fv(uni.uSol,[1.12,0.58,0.32]);gl.uniform3fv(uni.uAmb,[0.4,0.32,0.34]);}
+  else{gl.uniform3fv(uni.uLuz,[-0.62,0.46,-0.38]);
+    gl.uniform3fv(uni.uSol,[1.02,0.88,0.68]);gl.uniform3fv(uni.uAmb,[0.42,0.47,0.52]);}
+  const solPos=porDoSol?[-34,5.5,-46]:[-27,15,-46];
+  gl.depthMask(false);
+  desenharObjeto(objCeu,trans(olho[0],0,olho[2]-20),vp,olho,0,{emissivo:1,semNeblina:true});
+  desenharObjeto(objSol,trans(solPos[0],solPos[1],solPos[2]),vp,olho,0,{emissivo:1,semNeblina:true});
+  desenharObjeto(objNuvens,trans(Math.sin(tempo*0.03)*1.6,0,0),vp,olho,0,{emissivo:0.88,semNeblina:true});
+  gl.depthMask(true);
+  atualizarMar();
+  desenharObjeto(mar,ident(),vp,olho,0.9,{fresnel:0.55});
+  const avanco=Math.sin(tempo*(ondaForte?2.3:1.25)*1.7)*0.55;
+  desenharObjeto(objEspuma,trans(0,0,avanco*0.7),vp,olho,0.15,{emissivo:0.35});
+  desenharObjeto(objCena,ident(),vp,olho,0.05);
+  bandeiras.forEach(([fx,fz],i)=>{
+    const ativa=i===bandeiraAtual,feita=i<bandeiraAtual;
+    const pulso=ativa?1+Math.sin(tempo*4)*0.1:0.82;
+    desenharObjeto(objBandeira,
+      compor(fx,alturaAreia(fx,fz)+(ativa?Math.abs(Math.sin(tempo*3))*0.22:0),fz,
+        0,tempo*(ativa?0.7:0.15)+i,0,pulso),
+      vp,olho,0.1,{emissivo:ativa?0.45:0.1,
+        tint:feita?[0.35,0.95,0.45]:ativa?[1.25,0.55,0.16]:[0.62,0.7,0.85]});});
+  const by=alturaAreia(bx,bz);
+  const inclinacao=Math.atan2(alturaAreia(bx+dirX,bz+dirZ)-alturaAreia(bx-dirX,bz-dirZ),2);
+  const baseBuggy=compor(bx,by+0.06,bz,0,-rumo,-inclinacao*0.7
+    -direcao*Math.min(Math.abs(velocidade),10)*0.008,1);
+  gl.depthMask(false);
+  desenharObjeto(objSombraBuggy,compor(bx,by+0.05,bz,0,-rumo,0,1),vp,olho,0);
+  gl.depthMask(true);
+  desenharObjeto(objBuggy,baseBuggy,vp,olho,0.22);
+  for(const[rx,rz,frente]of[[0.92,0.72,1],[0.92,-0.72,1],[-0.95,0.72,0],[-0.95,-0.72,0]])
+    desenharObjeto(objRoda,mult(baseBuggy,
+      mult(compor(rx,0.4,rz,0,frente?-direcao*0.42:0,0,1),rotZ(-giroRoda))),vp,olho,0.08);
+  desenharObjeto(objCopa,ident(),vp,olho,0.03,{vento:1});
+  desenharObjeto(objCapim,ident(),vp,olho,0,{vento:2});
+  gl.depthMask(false);
+  desenharObjeto(objSombras,trans(porDoSol?1.8:0,0,0),vp,olho,0);
+  desenharObjeto(objParticulas,compor(0,Math.sin(tempo*0.7)*0.22,0,0,tempo*0.05,0,1),vp,olho,0.4);
+  gl.depthMask(true);
+}
+tela.addEventListener("pointerdown",e=>{arrastando=true;px=e.clientX;py=e.clientY;
+  tela.setPointerCapture(e.pointerId);});
+tela.addEventListener("pointermove",e=>{if(!arrastando)return;
+  azimute-=(e.clientX-px)*0.006;elevacao+=(e.clientY-py)*0.005;
+  azimute=Math.max(-2.6,Math.min(2.6,azimute));
+  elevacao=Math.max(0.14,Math.min(1.05,elevacao));px=e.clientX;py=e.clientY;});
+tela.addEventListener("pointerup",()=>arrastando=false);
+tela.addEventListener("pointercancel",()=>arrastando=false);
+tela.addEventListener("wheel",e=>{e.preventDefault();
+  distancia=Math.max(8,Math.min(21,distancia+e.deltaY*0.02));},{passive:false});
+function alternar(id,fn){const b=document.getElementById(id);
+  b.addEventListener("click",()=>{const ligado=fn();b.classList.toggle("ativo",ligado);});}
+alternar("btnOnda",()=>{ondaForte=!ondaForte;
+  document.getElementById("btnOnda").textContent=ondaForte?"Onda calma":"Onda forte";return ondaForte;});
+alternar("btnSol",()=>{porDoSol=!porDoSol;
+  document.getElementById("btnSol").textContent=porDoSol?"Meio-dia":"Pôr do sol";return porDoSol;});
+document.getElementById("btnReiniciar").addEventListener("click",reiniciarJogo);
+addEventListener("keydown",e=>{
+  if(["ArrowRight","ArrowLeft","ArrowUp","ArrowDown"].includes(e.key))e.preventDefault();
+  teclas[e.key.toLowerCase()]=true;
+  if(e.key.toLowerCase()==="r")reiniciarJogo();});
+addEventListener("keyup",e=>teclas[e.key.toLowerCase()]=false);
+function ligarBotao(id,chave){const b=document.getElementById(id);
+  const liga=e=>{e.preventDefault();segurando[chave]=true;b.classList.add("ativo");};
+  const desliga=()=>{segurando[chave]=false;b.classList.remove("ativo");};
+  b.addEventListener("pointerdown",liga);b.addEventListener("pointerup",desliga);
+  b.addEventListener("pointerleave",desliga);b.addEventListener("pointercancel",desliga);}
+ligarBotao("btnGas","gas");ligarBotao("btnFreio","freio");
+ligarBotao("btnEsq","esq");ligarBotao("btnDir","dir");
+redimensionar();requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

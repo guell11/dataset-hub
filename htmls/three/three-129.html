@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Farol da ilha — mar em shader</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; height: 100dvh;
+    background: #0d2b3e; color: #f2f7f5;
+  }
+  header {
+    background: #0d2b3e; padding: 14px 20px 12px;
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 22px; letter-spacing: .2px; }
+  header p { font-size: 14px; color: #b9d4de; }
+  main { flex: 1; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer {
+    background: #0d2b3e; padding: 12px 20px 16px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600;
+    background: #f4b942; color: #23180a; border: 0; border-radius: 10px;
+    padding: 9px 16px; cursor: pointer;
+  }
+  button[aria-pressed="false"] { background: #1d4a63; color: #dceef5; }
+  button:focus-visible { outline: 3px solid #ffffff; outline-offset: 2px; }
+  footer span { font-size: 13px; color: #b9d4de; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Farol da ilha</h1>
+  <p>Mar mexendo em shader, feixe girando. Direto, sem enrolação.</p>
+</header>
+<main>
+  <canvas id="cena" aria-label="Cena 3D de um farol listrado numa ilha verde cercada pelo mar com ondas" role="img"></canvas>
+</main>
+<footer>
+  <button id="btnFarol" type="button" aria-pressed="true">Farol aceso</button>
+  <button id="btnOndas" type="button" aria-pressed="false">Ondas fortes</button>
+  <button id="btnPausa" type="button" aria-pressed="false">Pausar</button>
+  <span>Arraste para girar em volta da ilha. Setas do teclado também giram.</span>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const btnFarol = document.getElementById("btnFarol");
+const btnOndas = document.getElementById("btnOndas");
+const btnPausa = document.getElementById("btnPausa");
+
+let azimute = 0.55;          // rad, giro em volta da ilha
+let elevacao = 0.26;         // rad, altura da câmera
+let tempo = 0;               // s acumulados da animação
+let farolAceso = true;
+let ondasFortes = false;
+let pausado = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let arrastando = false;
+let ultimoX = 0, ultimoY = 0;
+let ultimoInstante = performance.now();
+
+const COR_CEU = [0.62, 0.82, 0.92];
+const COR_NEBLINA = [0.66, 0.84, 0.92];
+const LUZ_DIR = normalizar([-0.55, 0.85, 0.45]);
+
+function normalizar(v) {
+  const n = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / n, v[1] / n, v[2] / n];
+}
+function hexParaRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+/* ---------- matrizes 4x4 (coluna-maior, padrão WebGL) ---------- */
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++)
+    for (let l = 0; l < 4; l++)
+      for (let k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), d = 1 / (perto - longe);
+  return [f / aspecto,0,0,0, 0,f,0,0, 0,0,(longe + perto) * d,-1, 0,0,2 * longe * perto * d,0];
+}
+function olharDe(olho, alvo) {
+  const z = normalizar([olho[0] - alvo[0], olho[1] - alvo[1], olho[2] - alvo[2]]);
+  const x = normalizar([z[2], 0, -z[0]]);
+  const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -(x[0]*olho[0] + x[1]*olho[1] + x[2]*olho[2]),
+    -(y[0]*olho[0] + y[1]*olho[1] + y[2]*olho[2]),
+    -(z[0]*olho[0] + z[1]*olho[1] + z[2]*olho[2]), 1];
+}
+function transladar(m, x, y, z) {
+  return multiplicar(m, [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);
+}
+function girarY(m, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return multiplicar(m, [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+}
+function girarZ(m, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return multiplicar(m, [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]);
+}
+function escalar(m, x, y, z) {
+  return multiplicar(m, [x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]);
+}
+
+/* ---------- geometrias: posição + normal + cor por vértice ---------- */
+function novaMalha() { return { pos: [], nor: [], cor: [] }; }
+function vertice(m, p, n, c) { m.pos.push(p[0], p[1], p[2]); m.nor.push(n[0], n[1], n[2]); m.cor.push(c[0], c[1], c[2]); }
+function triangulo(m, a, b, c, na, nb, nc, cor) {
+  vertice(m, a, na, cor); vertice(m, b, nb, cor); vertice(m, c, nc, cor);
+}
+// cilindro aberto (tronco de cone) com base em y=0 e topo em y=altura
+function cilindro(m, rBase, rTopo, altura, lados, cor) {
+  for (let i = 0; i < lados; i++) {
+    const a0 = i / lados * Math.PI * 2, a1 = (i + 1) / lados * Math.PI * 2;
+    const incl = Math.atan2(rBase - rTopo, altura);
+    const n0 = [Math.cos(a0) * Math.cos(incl), Math.sin(incl), Math.sin(a0) * Math.cos(incl)];
+    const n1 = [Math.cos(a1) * Math.cos(incl), Math.sin(incl), Math.sin(a1) * Math.cos(incl)];
+    const b0 = [Math.cos(a0) * rBase, 0, Math.sin(a0) * rBase];
+    const b1 = [Math.cos(a1) * rBase, 0, Math.sin(a1) * rBase];
+    const t0 = [Math.cos(a0) * rTopo, altura, Math.sin(a0) * rTopo];
+    const t1 = [Math.cos(a1) * rTopo, altura, Math.sin(a1) * rTopo];
+    triangulo(m, b0, b1, t1, n0, n1, n1, cor);
+    triangulo(m, b0, t1, t0, n0, n1, n0, cor);
+  }
+}
+// disco horizontal em y=0, normal para cima
+function disco(m, raio, lados, cor) {
+  for (let i = 0; i < lados; i++) {
+    const a0 = i / lados * Math.PI * 2, a1 = (i + 1) / lados * Math.PI * 2;
+    triangulo(m, [0,0,0], [Math.cos(a1) * raio, 0, Math.sin(a1) * raio],
+      [Math.cos(a0) * raio, 0, Math.sin(a0) * raio], [0,1,0], [0,1,0], [0,1,0], cor);
+  }
+}
+// esfera centrada na origem, raio 1 (escala vem na matriz)
+function esfera(m, fatias, aneis, cor) {
+  for (let j = 0; j < aneis; j++) {
+    const f0 = j / aneis * Math.PI, f1 = (j + 1) / aneis * Math.PI;
+    for (let i = 0; i < fatias; i++) {
+      const a0 = i / fatias * Math.PI * 2, a1 = (i + 1) / fatias * Math.PI * 2;
+      const p = (f, a) => [Math.sin(f) * Math.cos(a), Math.cos(f), Math.sin(f) * Math.sin(a)];
+      const p00 = p(f0, a0), p01 = p(f0, a1), p10 = p(f1, a0), p11 = p(f1, a1);
+      triangulo(m, p00, p10, p11, p00, p10, p11, cor);
+      triangulo(m, p00, p11, p01, p00, p11, p01, cor);
+    }
+  }
+}
+// caixa centrada na origem, lado 1
+function caixa(m, cor) {
+  const faces = [
+    [[0,0,1],[-.5,-.5,.5],[.5,-.5,.5],[.5,.5,.5],[-.5,.5,.5]],
+    [[0,0,-1],[.5,-.5,-.5],[-.5,-.5,-.5],[-.5,.5,-.5],[.5,.5,-.5]],
+    [[1,0,0],[.5,-.5,.5],[.5,-.5,-.5],[.5,.5,-.5],[.5,.5,.5]],
+    [[-1,0,0],[-.5,-.5,-.5],[-.5,-.5,.5],[-.5,.5,.5],[-.5,.5,-.5]],
+    [[0,1,0],[-.5,.5,.5],[.5,.5,.5],[.5,.5,-.5],[-.5,.5,-.5]],
+    [[0,-1,0],[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5]]
+  ];
+  for (const [n, a, b, c, d] of faces) {
+    triangulo(m, a, b, c, n, n, n, cor);
+    triangulo(m, a, c, d, n, n, n, cor);
+  }
+}
+
+function enviarMalha(m) {
+  const criar = (dados) => {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    return buf;
+  };
+  return { pos: criar(m.pos), nor: criar(m.nor), cor: criar(m.cor), total: m.pos.length / 3 };
+}
+
+/* ---------- cena montada uma vez ---------- */
+const malhas = {};
+(function montarCena() {
+  let m = novaMalha();
+  cilindro(m, 4.6, 3.3, 1.5, 28, hexParaRgb("#8a6a4f"));       // barranco da ilha
+  malhas.barranco = enviarMalha(m);
+  m = novaMalha(); disco(m, 3.3, 28, hexParaRgb("#4f9e57"));  // grama do topo
+  malhas.grama = enviarMalha(m);
+  m = novaMalha(); disco(m, 4.75, 28, hexParaRgb("#e8d29a")); // faixa de areia na água
+  malhas.areia = enviarMalha(m);
+
+  // torre: quatro faixas empilhadas, branco e vermelho alternando
+  malhas.faixas = [];
+  const coresFaixa = ["#f6f1e7", "#d64541", "#f6f1e7", "#d64541"];
+  for (let i = 0; i < 4; i++) {
+    m = novaMalha();
+    cilindro(m, 1.05 - i * 0.11, 0.94 - i * 0.11, 1.35, 24, hexParaRgb(coresFaixa[i]));
+    malhas.faixas.push(enviarMalha(m));
+  }
+  m = novaMalha(); cilindro(m, 0.95, 0.95, 0.16, 24, hexParaRgb("#33424f")); // galeria
+  malhas.galeria = enviarMalha(m);
+  m = novaMalha(); cilindro(m, 0.58, 0.58, 0.85, 16, hexParaRgb("#22303c")); // sala da lâmpada
+  malhas.sala = enviarMalha(m);
+  m = novaMalha(); esfera(m, 16, 12, hexParaRgb("#ffd76a"));                 // lâmpada
+  malhas.lampada = enviarMalha(m);
+  m = novaMalha(); cilindro(m, 0.85, 0.02, 0.95, 20, hexParaRgb("#b33a36")); // telhado cônico
+  malhas.telhado = enviarMalha(m);
+  m = novaMalha(); caixa(m, hexParaRgb("#5b3a26"));                          // porta
+  malhas.porta = enviarMalha(m);
+  m = novaMalha(); caixa(m, hexParaRgb("#22303c"));                          // janelinha
+  malhas.janela = enviarMalha(m);
+
+  m = novaMalha(); cilindro(m, 0.02, 1.35, 8.5, 24, hexParaRgb("#ffe9a3"));   // feixe (cone)
+  malhas.feixe = enviarMalha(m);
+
+  m = novaMalha(); esfera(m, 10, 7, hexParaRgb("#7d8a91"));                  // pedra
+  malhas.pedra = enviarMalha(m);
+  m = novaMalha(); esfera(m, 14, 10, hexParaRgb("#2e7d46"));                 // arbusto
+  malhas.arbusto = enviarMalha(m);
+  m = novaMalha(); cilindro(m, 0.09, 0.07, 0.7, 8, hexParaRgb("#6b4a2f"));   // tronco
+  malhas.tronco = enviarMalha(m);
+  m = novaMalha(); cilindro(m, 0.62, 0.05, 1.5, 12, hexParaRgb("#27693c"));  // copa do pinheiro
+  malhas.copa = enviarMalha(m);
+
+  m = novaMalha(); esfera(m, 16, 10, hexParaRgb("#a8542f"));                 // casco do barco
+  malhas.casco = enviarMalha(m);
+  m = novaMalha(); cilindro(m, 0.045, 0.045, 1.7, 8, hexParaRgb("#6b4a2f"));// mastro
+  malhas.mastro = enviarMalha(m);
+  m = novaMalha();                                                           // vela triangular
+  triangulo(m, [0,0,0], [0,1.45,0], [0.95,0.08,0], [0,0,1], [0,0,1], [0,0,1], hexParaRgb("#fbf7ec"));
+  triangulo(m, [0,0,0], [0.95,0.08,0], [0,1.45,0], [0,0,-1], [0,0,-1], [0,0,-1], hexParaRgb("#fbf7ec"));
+  malhas.vela = enviarMalha(m);
+
+  // grade do mar: 72x72 sobre 130x130, a onda nasce no vertex shader
+  const grade = { pos: [], nor: [], cor: [] };
+  const N = 72, TAM = 130;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const x0 = -TAM / 2 + i / N * TAM, x1 = -TAM / 2 + (i + 1) / N * TAM;
+    const z0 = -TAM / 2 + j / N * TAM, z1 = -TAM / 2 + (j + 1) / N * TAM;
+    const branco = [1, 1, 1], cima = [0, 1, 0];
+    triangulo(grade, [x0,0,z0], [x0,0,z1], [x1,0,z1], cima, cima, cima, branco);
+    triangulo(grade, [x0,0,z0], [x1,0,z1], [x1,0,z0], cima, cima, cima, branco);
+  }
+  malhas.mar = enviarMalha(grade);
+})();
+
+/* ---------- shaders ---------- */
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function programa(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compilar(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compilar(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const locais = {};
+  const totalA = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (let i = 0; i < totalA; i++) { const a = gl.getActiveAttrib(p, i); locais[a.name] = gl.getAttribLocation(p, a.name); }
+  const totalU = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < totalU; i++) { const u = gl.getActiveUniform(p, i); locais[u.name] = gl.getUniformLocation(p, u.name); }
+  return { prog: p, loc: locais };
+}
+
+const progSolido = programa(`
+  attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCor;
+  uniform mat4 uMvp; uniform mat4 uModelo;
+  varying vec3 vNor; varying vec3 vCor; varying vec3 vMundo;
+  void main() {
+    vec4 mundo = uModelo * vec4(aPos, 1.0);
+    vMundo = mundo.xyz;
+    vNor = mat3(uModelo) * aNor;
+    vCor = aCor;
+    gl_Position = uMvp * vec4(aPos, 1.0);
+  }`, `
+  precision mediump float;
+  uniform vec3 uLuz; uniform vec3 uOlho; uniform vec3 uNeblina; uniform float uAlfa;
+  varying vec3 vNor; varying vec3 vCor; varying vec3 vMundo;
+  void main() {
+    vec3 n = normalize(vNor);
+    float difusa = max(dot(n, uLuz), 0.0);
+    vec3 cor = vCor * (0.42 + 0.72 * difusa);
+    float dist = length(uOlho - vMundo);
+    float neblina = smoothstep(24.0, 55.0, dist);
+    cor = mix(cor, uNeblina, neblina);
+    gl_FragColor = vec4(cor, uAlfa);
+  }`);
+
+const progMar = programa(`
+  precision mediump float;
+  attribute vec3 aPos;
+  uniform mat4 uMvp; uniform float uTempo; uniform float uAmplitude;
+  varying vec3 vMundo; varying vec3 vNor;
+  float onda(vec2 p, float t) {
+    return sin(p.x * 0.55 + t * 1.6) * 0.55
+         + sin(p.y * 0.42 - t * 1.15) * 0.45
+         + sin((p.x + p.y) * 0.28 + t * 0.8) * 0.6;
+  }
+  void main() {
+    vec3 p = aPos;
+    float perto = smoothstep(4.2, 9.0, length(p.xz)) * (1.0 - smoothstep(18.0, 40.0, length(p.xz))); // calma na ilha e no horizonte
+    float amp = uAmplitude * perto;
+    float h = onda(p.xz, uTempo) * amp;
+    float e = 0.55;
+    float hx = onda(p.xz + vec2(e, 0.0), uTempo) * amp;
+    float hz = onda(p.xz + vec2(0.0, e), uTempo) * amp;
+    p.y += h;
+    vNor = normalize(vec3(h - hx, e, h - hz));
+    vMundo = p;
+    gl_Position = uMvp * vec4(p, 1.0);
+  }`, `
+  precision mediump float;
+  uniform float uTempo; uniform vec3 uLuz; uniform vec3 uOlho; uniform vec3 uNeblina;
+  varying vec3 vMundo; varying vec3 vNor;
+  void main() {
+    vec3 n = normalize(vNor);
+    float distIlha = length(vMundo.xz);
+    vec3 rasa = vec3(0.16, 0.62, 0.68);
+    vec3 funda = vec3(0.03, 0.34, 0.52);
+    vec3 cor = mix(rasa, funda, smoothstep(4.5, 20.0, distIlha));
+    float difusa = max(dot(n, uLuz), 0.0);
+    cor *= 0.72 + 0.45 * difusa;
+    vec3 vista = normalize(uOlho - vMundo);
+    vec3 reflexo = reflect(-uLuz, n);
+    float brilho = pow(max(dot(reflexo, vista), 0.0), 60.0);
+    cor += vec3(1.0, 0.95, 0.8) * brilho * 0.55;
+    float anel = sin(distIlha * 2.6 - uTempo * 2.2);
+    float espuma = smoothstep(0.75, 0.98, anel) * smoothstep(7.5, 4.9, distIlha);
+    cor = mix(cor, vec3(0.97), espuma * 0.45);
+    float dist = length(uOlho - vMundo);
+    cor = mix(cor, uNeblina, smoothstep(24.0, 55.0, dist));
+    gl_FragColor = vec4(cor, 1.0);
+  }`);
+
+function desenharMalha(prog, malha, matrizModelo, matrizMvp, olho, alfa) {
+  gl.useProgram(prog.prog);
+  const ligar = (nome, buf) => {
+    const loc = prog.loc[nome];
+    if (loc === undefined || loc < 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  };
+  ligar("aPos", malha.pos); ligar("aNor", malha.nor); ligar("aCor", malha.cor);
+  gl.uniformMatrix4fv(prog.loc.uMvp, false, matrizMvp);
+  if (prog.loc.uModelo) gl.uniformMatrix4fv(prog.loc.uModelo, false, matrizModelo);
+  gl.uniform3fv(prog.loc.uLuz, LUZ_DIR);
+  gl.uniform3fv(prog.loc.uOlho, olho);
+  gl.uniform3fv(prog.loc.uNeblina, COR_NEBLINA);
+  if (prog.loc.uAlfa) gl.uniform1f(prog.loc.uAlfa, alfa);
+  gl.drawArrays(gl.TRIANGLES, 0, malha.total);
+}
+
+function ajustarTamanho() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+const ALTURA_ILHA = 1.5;
+const ALTURA_TORRE = 4 * 1.35;                 // 5.4
+const Y_LAMPADA = ALTURA_ILHA + ALTURA_TORRE + 0.16 + 0.42;
+
+function desenhar() {
+  ajustarTamanho();
+  const aspecto = canvas.width / canvas.height;
+  const distancia = aspecto < 0.9 ? 27 : aspecto < 1.3 ? 22 : 19.5;
+  const alvo = [0, 3.3, 0];
+  const olho = [
+    Math.sin(azimute) * Math.cos(elevacao) * distancia,
+    alvo[1] + Math.sin(elevacao) * distancia,
+    Math.cos(azimute) * Math.cos(elevacao) * distancia
+  ];
+  const vistaProj = multiplicar(perspectiva(0.74, aspecto, 0.1, 140), olharDe(olho, alvo));
+  const mvpDe = (modelo) => multiplicar(vistaProj, modelo);
+  const I = identidade();
+
+  gl.clearColor(COR_CEU[0], COR_CEU[1], COR_CEU[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+
+  // mar primeiro, com o shader de ondas
+  gl.useProgram(progMar.prog);
+  gl.uniform1f(progMar.loc.uTempo, tempo);
+  gl.uniform1f(progMar.loc.uAmplitude, ondasFortes ? 0.34 : 0.15);
+  desenharMalha(progMar, malhas.mar, I, mvpDe(I), olho, 1);
+
+  const solido = (malha, modelo, alfa = 1) =>
+    desenharMalha(progSolido, malha, modelo, mvpDe(modelo), olho, alfa);
+
+  solido(malhas.areia, transladar(I, 0, 0.04, 0));
+  solido(malhas.barranco, I);
+  solido(malhas.grama, transladar(I, 0, ALTURA_ILHA, 0));
+
+  for (let i = 0; i < 4; i++)
+    solido(malhas.faixas[i], transladar(I, 0, ALTURA_ILHA + i * 1.35, 0));
+  solido(malhas.galeria, transladar(I, 0, ALTURA_ILHA + ALTURA_TORRE, 0));
+  solido(malhas.sala, escalar(transladar(I, 0, ALTURA_ILHA + ALTURA_TORRE + 0.16, 0), 1, 0.22, 1));
+  solido(malhas.sala, escalar(transladar(I, 0, ALTURA_ILHA + ALTURA_TORRE + 0.83, 0), 1, 0.22, 1));
+  solido(malhas.lampada, escalar(transladar(I, 0, Y_LAMPADA, 0),
+    farolAceso ? 0.46 : 0.36, farolAceso ? 0.46 : 0.36, farolAceso ? 0.46 : 0.36));
+  solido(malhas.telhado, transladar(I, 0, ALTURA_ILHA + ALTURA_TORRE + 1.01, 0));
+  solido(malhas.porta, escalar(transladar(I, 0, ALTURA_ILHA + 0.42, 0.99), 0.44, 0.84, 0.14));
+  solido(malhas.janela, escalar(transladar(I, 0, ALTURA_ILHA + 3.4, 0.82), 0.34, 0.5, 0.12));
+
+  // vegetação pouca e grande: dois pinheiros, três arbustos
+  const pinheiro = (x, z, s) => {
+    solido(malhas.tronco, escalar(transladar(I, x, ALTURA_ILHA, z), s, s, s));
+    solido(malhas.copa, escalar(transladar(I, x, ALTURA_ILHA + 0.55 * s, z), s, s, s));
+  };
+  pinheiro(-2.1, -1.2, 1.15);
+  pinheiro(2.3, -1.7, 0.9);
+  const arbusto = (x, z, s) =>
+    solido(malhas.arbusto, escalar(transladar(I, x, ALTURA_ILHA + 0.22 * s, z), s, s * 0.72, s));
+  arbusto(-1.9, 1.5, 0.55); arbusto(2.0, 1.3, 0.45); arbusto(0.4, -2.5, 0.5);
+
+  // pedras meio afundadas
+  const pedra = (x, z, s, giro) =>
+    solido(malhas.pedra, escalar(girarY(transladar(I, x, -0.3, z), giro), s, s * 0.55, s * 0.8));
+  pedra(-5.6, 2.6, 0.85, 0.6); pedra(4.8, -6.0, 1.05, 2.1); pedra(-4.4, -4.8, 0.6, 1.2);
+
+  // barco balançando na onda
+  const balanco = Math.sin(tempo * 1.5) * 0.09;
+  let barco = transladar(I, 7.6, 0.16 + balanco, 2.4);
+  barco = girarY(barco, -0.7 + Math.sin(tempo * 0.6) * 0.05);
+  barco = girarZ(barco, Math.sin(tempo * 1.5 + 0.8) * 0.045);
+  solido(malhas.casco, escalar(barco, 1.25, 0.34, 0.46));
+  solido(malhas.mastro, transladar(barco, -0.1, 0.12, 0));
+  solido(malhas.vela, transladar(barco, -0.04, 0.28, 0));
+
+  // feixe girando por último, translúcido, sem escrever profundidade
+  if (farolAceso) {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    let feixe = transladar(I, 0, Y_LAMPADA, 0);
+    feixe = girarY(feixe, tempo * 0.55);
+    feixe = girarZ(feixe, Math.PI / 2 + 0.05); // cone deitado, ponta na lâmpada
+    solido(malhas.feixe, feixe, 0.16);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+}
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  const dt = Math.min((agora - ultimoInstante) / 1000, 0.05);
+  ultimoInstante = agora;
+  if (!pausado && !document.hidden) tempo += dt;
+  desenhar();
+}
+
+/* ---------- interação ---------- */
+canvas.addEventListener("pointerdown", (e) => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!arrastando) return;
+  azimute -= (e.clientX - ultimoX) * 0.008;
+  elevacao = Math.min(0.95, Math.max(0.1, elevacao + (e.clientY - ultimoY) * 0.005));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("pointercancel", () => { arrastando = false; });
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") azimute += 0.12;
+  if (e.key === "ArrowRight") azimute -= 0.12;
+  if (e.key === "ArrowUp") elevacao = Math.min(0.95, elevacao + 0.06);
+  if (e.key === "ArrowDown") elevacao = Math.max(0.1, elevacao - 0.06);
+});
+window.addEventListener("resize", ajustarTamanho);
+document.addEventListener("visibilitychange", () => { ultimoInstante = performance.now(); });
+
+function refletirBotoes() {
+  btnFarol.setAttribute("aria-pressed", String(farolAceso));
+  btnFarol.textContent = farolAceso ? "Farol aceso" : "Farol apagado";
+  btnOndas.setAttribute("aria-pressed", String(ondasFortes));
+  btnOndas.textContent = ondasFortes ? "Ondas fortes" : "Ondas calmas";
+  btnPausa.setAttribute("aria-pressed", String(pausado));
+  btnPausa.textContent = pausado ? "Continuar" : "Pausar";
+}
+btnFarol.addEventListener("click", () => { farolAceso = !farolAceso; refletirBotoes(); });
+btnOndas.addEventListener("click", () => { ondasFortes = !ondasFortes; refletirBotoes(); });
+btnPausa.addEventListener("click", () => { pausado = !pausado; refletirBotoes(); });
+
+refletirBotoes();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

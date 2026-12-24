@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barra de ouro escovada sobre veludo</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #140b08; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3e2c2; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  .hud {
+    position: fixed; left: 18px; top: 18px; max-width: 320px;
+    background: #1d120b; border: 1px solid #6b4a22; border-left: 5px solid #c9962e;
+    padding: 14px 16px 12px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  .hud h1 { margin: 0 0 4px; font-size: 21px; font-weight: 600; letter-spacing: .02em; color: #f7e7c3; }
+  .hud p { margin: 0; font-size: 13.5px; line-height: 1.45; color: #d8bd8d; }
+  .hud .selo { margin-top: 9px; font-size: 11px; letter-spacing: .22em; text-transform: uppercase; color: #a97f3d; }
+  .painel {
+    position: fixed; right: 18px; bottom: 18px; width: 248px;
+    background: #1d120b; border: 1px solid #6b4a22; padding: 13px 15px 11px;
+    box-shadow: 0 14px 34px rgba(0,0,0,.55); font-family: system-ui, sans-serif;
+  }
+  .painel label { display: block; font-size: 12px; color: #d8bd8d; margin: 0 0 3px; }
+  .painel .linha { margin-bottom: 10px; }
+  .painel input[type="range"] { width: 100%; accent-color: #c9962e; margin: 0; }
+  .painel button {
+    width: 100%; padding: 8px 10px; border: 1px solid #8a6428; background: #2c1b0e;
+    color: #f3e2c2; font-size: 13px; cursor: pointer;
+  }
+  .painel button:hover { background: #3a2412; }
+  .dica {
+    position: fixed; left: 18px; bottom: 18px; background: #1d120b; border: 1px solid #6b4a22;
+    padding: 8px 12px; font-family: system-ui, sans-serif; font-size: 12px; color: #d8bd8d;
+  }
+  @media (max-width: 640px) {
+    .hud { left: 10px; top: 10px; max-width: 240px; padding: 10px 12px; }
+    .hud h1 { font-size: 17px; } .hud p { font-size: 12px; }
+    .painel { right: 10px; bottom: 10px; width: 196px; padding: 10px 12px; }
+    .dica { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Barra de ouro escovada com carimbo e moedas sobre veludo vinho, reflexo quente de janela"></canvas>
+
+<header class="hud">
+  <h1>Barra de ouro, 999,9</h1>
+  <p>Ouro escovado com carimbo fundo, micro-riscos de manuseio e moedas de borda serrilhada sobre veludo vinho. A janela quente da esquerda é que desenha o reflexo — sem ela, ouro vira plástico amarelo.</p>
+  <div class="selo">F0 do ouro · GGX · ACES</div>
+</header>
+
+<div class="dica">Arraste para orbitar · role para aproximar</div>
+
+<section class="painel" aria-label="Controles da cena">
+  <div class="linha">
+    <label for="exposicao">Exposição da janela</label>
+    <input id="exposicao" type="range" min="55" max="165" value="108">
+  </div>
+  <div class="linha">
+    <label for="aspereza">Aspereza do escovado</label>
+    <input id="aspereza" type="range" min="40" max="190" value="100">
+  </div>
+  <button id="girar" type="button">Pausar a órbita</button>
+</section>
+
+<script>
+"use strict";
+/* Cena hiper-realista em WebGL2 puro, offline.
+   Materiais PBR próprios: ouro com F0 físico (1.000, 0.766, 0.336),
+   GGX + Fresnel de Schlick, ambiente procedural com cards de borda
+   definida, ACES, sombra de contato dura e veludo com sheen.
+   Nada de textura externa: carimbo, serrilha, riscos e fibra do
+   veludo nascem de funções procedurais no fragment shader. */
+
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
+if (!gl) {
+  document.querySelector(".hud p").textContent =
+    "Este navegador não abriu WebGL2, então a barra de ouro não pôde ser desenhada.";
+  throw new Error("WebGL2 indisponível");
+}
+
+const VERT = `#version 300 es
+layout(location = 0) in vec2 posicao;
+out vec2 vUv;
+void main() {
+  vUv = posicao * 0.5 + 0.5;
+  gl_Position = vec4(posicao, 0.0, 1.0);
+}`;
+
+const FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 corFinal;
+
+uniform vec2  uResolucao;
+uniform float uTempo;
+uniform float uAzimute;
+uniform float uElevacao;
+uniform float uDistancia;
+uniform float uExposicao;
+uniform float uAspereza;
+
+/* ---------- constantes físicas ---------- */
+const vec3  F0_OURO   = vec3(1.000, 0.766, 0.336); /* reflectância do ouro puro */
+const vec3  F0_OURO_VELHO = vec3(0.985, 0.720, 0.310);
+const vec3  VELUDO    = vec3(0.145, 0.018, 0.030); /* vinho escuro, linear */
+const vec3  LUZ_CHAVE = normalize(vec3(-0.62, 0.72, 0.42));
+const vec3  COR_CHAVE = vec3(1.00, 0.78, 0.52) * 3.4;
+const vec3  LUZ_FRIA  = normalize(vec3(0.78, 0.34, -0.30));
+const vec3  COR_FRIA  = vec3(0.45, 0.58, 0.80) * 0.55;
+
+/* ---------- utilidades ---------- */
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i), b = hash21(i + vec2(1, 0));
+  float c = hash21(i + vec2(0, 1)), d = hash21(i + vec2(1, 1));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, amp = 0.55;
+  for (int i = 0; i < 5; i++) {
+    v += amp * ruido(p);
+    p = p * 2.03 + vec2(17.3, 9.1);
+    amp *= 0.5;
+  }
+  return v;
+}
+mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+/* ---------- ambiente procedural: cards com borda ----------
+   Ouro só lê como ouro se refletir um ambiente com contraste:
+   janela quente grande à esquerda, faixa de softbox no teto,
+   card frio pequeno à direita e o resto do quarto quase preto.
+   O parâmetro borrao alarga as bordas conforme a aspereza. */
+vec3 ambiente(vec3 d, float borrao) {
+  float b = 0.012 + borrao * 0.30;
+  vec3 cor = mix(vec3(0.012, 0.008, 0.006), vec3(0.045, 0.030, 0.020),
+                 smoothstep(-0.7, 0.9, d.y));
+  /* janela quente: retângulo em direção, com caixilho escuro no meio */
+  vec3 nj = normalize(vec3(-0.78, 0.42, 0.30));
+  vec2 qj = vec2(dot(d, normalize(cross(vec3(0, 1, 0), nj))),
+                 dot(d, normalize(cross(nj, normalize(cross(vec3(0, 1, 0), nj))))));
+  float janela = (1.0-smoothstep(0.46 - b, 0.46 + b, abs(qj.x))) *
+                 (1.0-smoothstep(0.62 - b, 0.62 + b, abs(qj.y))) *
+                 smoothstep(0.55, 0.95, dot(d, nj));
+  float caixilho = (1.0-smoothstep(0.018, 0.018 + b * 0.6, abs(qj.x))) +
+                   (1.0-smoothstep(0.014, 0.014 + b * 0.6, abs(qj.y - 0.10)));
+  janela *= 1.0 - clamp(caixilho, 0.0, 1.0) * 0.92;
+  cor += janela * vec3(1.00, 0.72, 0.42) * 7.5;
+  /* faixa de softbox no teto: é ela que risca a aresta de cima da barra */
+  float faixa = (1.0-smoothstep(0.16 - b, 0.16 + b, abs(d.z + 0.18))) *
+                smoothstep(0.55, 0.92, d.y);
+  cor += faixa * vec3(1.00, 0.86, 0.66) * 4.2;
+  /* card frio pequeno à direita, só para separar a silhueta do fundo */
+  float frio = (1.0-smoothstep(0.30 - b, 0.30 + b, length(d.xy - vec2(0.82, 0.18)))) *
+               smoothstep(0.2, 0.8, dot(d, normalize(vec3(0.85, 0.20, -0.25))));
+  cor += frio * vec3(0.42, 0.56, 0.82) * 1.5;
+  /* rebote quente do veludo e da mesa, vindo de baixo */
+  cor += (1.0-smoothstep(-0.85, 0.05, d.y)) * vec3(0.16, 0.045, 0.030) * 0.85;
+  return cor;
+}
+
+/* ---------- PBR: GGX + Schlick + Smith ---------- */
+float distribuicaoGGX(float nDotH, float alfa) {
+  float a2 = alfa * alfa;
+  float den = nDotH * nDotH * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * den * den);
+}
+float geometriaSmith(float nDotV, float nDotL, float alfa) {
+  float k = alfa * 0.5;
+  float gv = nDotV / (nDotV * (1.0 - k) + k);
+  float gl2 = nDotL / (nDotL * (1.0 - k) + k);
+  return gv * gl2;
+}
+vec3 fresnelSchlick(float cosTeta, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTeta, 0.0, 1.0), 5.0);
+}
+vec3 brdfDireta(vec3 n, vec3 v, vec3 l, vec3 corLuz, vec3 albedo,
+                vec3 f0, float aspereza, float metalico) {
+  vec3 h = normalize(v + l);
+  float nDotL = max(dot(n, l), 0.0);
+  float nDotV = max(dot(n, v), 0.001);
+  float nDotH = max(dot(n, h), 0.0);
+  float vDotH = max(dot(v, h), 0.0);
+  float alfa = max(aspereza * aspereza, 0.0025);
+  float d = distribuicaoGGX(nDotH, alfa);
+  float g = geometriaSmith(nDotV, nDotL, alfa);
+  vec3 f = fresnelSchlick(vDotH, f0);
+  vec3 especular = d * g * f / max(4.0 * nDotV * nDotL, 0.001);
+  vec3 difuso = (1.0 - f) * (1.0 - metalico) * albedo / 3.14159265;
+  return (difuso + especular) * corLuz * nDotL;
+}
+
+/* ---------- geometria (SDF) ---------- */
+float sdCaixaArredondada(vec3 p, vec3 metade, float raio) {
+  vec3 q = abs(p) - metade + raio;
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - raio;
+}
+float sdCilindro(vec3 p, float raio, float meiaAltura) {
+  vec2 d = vec2(length(p.xz) - raio, abs(p.y) - meiaAltura);
+  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+}
+
+/* Veludo com dobras: a altura cai longe do centro e ondula nas bordas,
+   como pano pesado pousado numa mesa, não um plano de borracha. */
+float alturaVeludo(vec2 xz) {
+  float r = length(xz * vec2(0.62, 0.85));
+  float dobra = 0.055 * sin(xz.x * 1.55 + xz.y * 0.85 + 1.2)
+              + 0.038 * sin(xz.y * 2.35 - xz.x * 0.65)
+              + 0.020 * sin((xz.x + xz.y) * 4.1);
+  float afunda = -0.16 * smoothstep(1.9, 4.6, r);
+  float bacia = -0.045 * exp(-dot(xz, xz) * 0.55); /* peso da barra afunda o pano */
+  return -0.42 + dobra * smoothstep(0.7, 2.4, r) + afunda + bacia;
+}
+
+/* Barra trapezoidal: topo menor que a base, arestas chanfradas.
+   O cisalhamento em xz conforme y cria o tronco de pirâmide baixo
+   das barras fundidas de verdade. */
+vec3 barraLocal(vec3 p) {
+  vec3 q = p - vec3(-0.18, -0.02, 0.02);
+  q.xz = rot2(0.34) * q.xz;
+  float estreita = 1.0 - clamp(q.y + 0.34, 0.0, 0.68) * 0.20;
+  q.x /= estreita;
+  q.z /= estreita;
+  return q;
+}
+float sdBarra(vec3 p) {
+  vec3 q = barraLocal(p);
+  float d = sdCaixaArredondada(q, vec3(1.28, 0.335, 0.58), 0.075);
+  /* leve irregularidade de fundição nas faces laterais */
+  d += 0.0045 * (fbm(q.xz * 3.1 + q.yy * 2.0) - 0.5);
+  return d;
+}
+
+/* Moedas: posição, raio e inclinação de cada uma.
+   Pilhas encostadas na barra, duas apoiadas nela, resto espalhado. */
+const int N_MOEDAS = 16;
+vec4 moedaDados(int i) {
+  if (i == 0)  return vec4( 1.55, -0.30,  0.72, 0.36);
+  if (i == 1)  return vec4( 1.58, -0.205, 0.70, 0.35);
+  if (i == 2)  return vec4( 1.52, -0.11,  0.76, 0.36);
+  if (i == 3)  return vec4( 1.60, -0.015, 0.68, 0.34);
+  if (i == 4)  return vec4( 2.18, -0.33,  0.18, 0.33);
+  if (i == 5)  return vec4( 2.02, -0.35,  1.28, 0.38);
+  if (i == 6)  return vec4(-1.78, -0.34,  0.95, 0.35);
+  if (i == 7)  return vec4(-1.74, -0.245, 0.92, 0.34);
+  if (i == 8)  return vec4(-2.25, -0.36,  0.30, 0.37);
+  if (i == 9)  return vec4( 0.92, -0.36,  1.42, 0.34);
+  if (i == 10) return vec4(-0.72, -0.37,  1.55, 0.36);
+  if (i == 11) return vec4( 0.10, -0.38,  1.78, 0.33);
+  if (i == 12) return vec4( 2.42, -0.36,  0.95, 0.35);
+  if (i == 13) return vec4(-2.05, -0.37,  1.55, 0.34);
+  if (i == 14) return vec4( 1.18, -0.16, -0.62, 0.35); /* apoiada na barra */
+  return              vec4(-1.30, -0.18, -0.70, 0.34); /* apoiada, outro lado */
+}
+float sdMoedas(vec3 p, out int qual) {
+  float melhor = 1e5;
+  qual = -1;
+  for (int i = 0; i < N_MOEDAS; i++) {
+    vec4 m = moedaDados(i);
+    vec3 q = p - m.xyz;
+    if (i == 14) { q.yz = rot2(1.12) * q.yz; q.xz = rot2(0.30) * q.xz; }
+    if (i == 15) { q.yz = rot2(-1.05) * q.yz; q.xz = rot2(-0.42) * q.xz; }
+    q.xz = rot2(float(i) * 1.37) * q.xz;
+    /* borda serrilhada: raio modulado por 72 dentes */
+    float ang = atan(q.z, q.x);
+    float serrilha = 0.0042 * sin(ang * 72.0) *
+                     smoothstep(0.30, 0.36, length(q.xz));
+    float d = sdCilindro(q, m.w + serrilha, 0.046);
+    /* orla elevada nas duas faces, como moeda cunhada */
+    float orla = length(vec2(length(q.xz) - (m.w - 0.045), abs(q.y) - 0.046)) - 0.016;
+    d = min(d, orla);
+    if (d < melhor) { melhor = d; qual = i; }
+  }
+  return melhor;
+}
+
+/* material: 0 veludo, 1 barra, 2 moeda */
+float mapa(vec3 p, out int material, out int moeda) {
+  float dVeludo = (p.y - alturaVeludo(p.xz)) * 0.82;
+  float dBarra = sdBarra(p);
+  int mq;
+  float dMoeda = sdMoedas(p, mq);
+  material = 0; moeda = -1;
+  float d = dVeludo;
+  if (dBarra < d) { d = dBarra; material = 1; }
+  if (dMoeda < d) { d = dMoeda; material = 2; moeda = mq; }
+  return d;
+}
+float mapaSimples(vec3 p) { int m, q; return mapa(p, m, q); }
+
+vec3 normalDe(vec3 p) {
+  float e = 0.0016;
+  vec2 k = vec2(1.0, -1.0);
+  return normalize(k.xyy * mapaSimples(p + k.xyy * e) +
+                   k.yyx * mapaSimples(p + k.yyx * e) +
+                   k.yxy * mapaSimples(p + k.yxy * e) +
+                   k.xxx * mapaSimples(p + k.xxx * e));
+}
+
+/* Sombra dura de contato: marchar até a luz com penumbra curta.
+   Penumbra larga demais é o que deixa tudo flutuando com cara de IA. */
+float sombra(vec3 origem, vec3 direcao) {
+  float t = 0.02, resultado = 1.0;
+  for (int i = 0; i < 48; i++) {
+    float d = mapaSimples(origem + direcao * t);
+    if (d < 0.0015) return 0.0;
+    resultado = min(resultado, 14.0 * d / t);
+    t += clamp(d, 0.012, 0.22);
+    if (t > 7.0) break;
+  }
+  return clamp(resultado, 0.0, 1.0);
+}
+float oclusao(vec3 p, vec3 n) {
+  float occ = 0.0, escala = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float h = 0.02 + 0.055 * float(i);
+    float d = mapaSimples(p + n * h);
+    occ += (h - d) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 2.6 * occ, 0.0, 1.0);
+}
+
+/* ---------- carimbo da barra ----------
+   Sulcos de verdade: a máscara perturba a normal e sobe a aspereza
+   dentro do sulco, então o carimbo só aparece quando a luz raspa. */
+float sdSegmento(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+float digito(vec2 p, int d) {
+  /* sete segmentos desenhados como sulco de punção */
+  float s = 1e5;
+  bool a = (d != 1 && d != 4);
+  bool b = (d != 5 && d != 6);
+  bool c = (d != 2);
+  bool dd = (d != 1 && d != 4 && d != 7);
+  bool e = (d == 0 || d == 2 || d == 6 || d == 8);
+  bool f = (d != 1 && d != 2 && d != 3 && d != 7);
+  bool g = (d != 0 && d != 1 && d != 7);
+  if (a)  s = min(s, sdSegmento(p, vec2(-0.30,  0.50), vec2(0.30,  0.50)));
+  if (b)  s = min(s, sdSegmento(p, vec2( 0.34,  0.46), vec2(0.34,  0.04)));
+  if (c)  s = min(s, sdSegmento(p, vec2( 0.34, -0.04), vec2(0.34, -0.46)));
+  if (dd) s = min(s, sdSegmento(p, vec2(-0.30, -0.50), vec2(0.30, -0.50)));
+  if (e)  s = min(s, sdSegmento(p, vec2(-0.34, -0.04), vec2(-0.34, -0.46)));
+  if (f)  s = min(s, sdSegmento(p, vec2(-0.34,  0.46), vec2(-0.34,  0.04)));
+  if (g)  s = min(s, sdSegmento(p, vec2(-0.30,  0.00), vec2(0.30,  0.00)));
+  return s;
+}
+float mascaraCarimbo(vec2 uv) {
+  /* uv no topo da barra, x em [-1.28,1.28], z em [-0.58,0.58] */
+  float m = 0.0;
+  /* moldura retangular do punção */
+  vec2 q = abs(uv) - vec2(1.02, 0.40);
+  float moldura = abs(max(q.x, q.y)) ;
+  m = max(m, (1.0-smoothstep(0.012, 0.030, moldura)));
+  /* "999,9" grande no centro */
+  vec2 base = (uv - vec2(-0.62, 0.10)) / vec2(0.30, 0.34);
+  m = max(m, (1.0-smoothstep(0.07, 0.16, digito(base, 9))));
+  m = max(m, (1.0-smoothstep(0.07, 0.16, digito(base - vec2(1.05, 0.0), 9))));
+  m = max(m, (1.0-smoothstep(0.07, 0.16, digito(base - vec2(2.10, 0.0), 9))));
+  m = max(m, (1.0-smoothstep(0.07, 0.16, digito(base - vec2(3.55, 0.0), 9))));
+  float virgula = length(uv - vec2(0.30, -0.045)) ;
+  m = max(m, (1.0-smoothstep(0.020, 0.045, virgula)));
+  /* linhas de texto miúdo embaixo: traços curtos irregulares */
+  for (int i = 0; i < 9; i++) {
+    float x = -0.78 + float(i) * 0.175;
+    float larg = 0.055 + 0.035 * hash21(vec2(float(i), 7.0));
+    float traco = sdSegmento(uv, vec2(x, -0.245), vec2(x + larg, -0.245));
+    m = max(m, (1.0-smoothstep(0.009, 0.022, traco)));
+  }
+  for (int i = 0; i < 6; i++) {
+    float x = -0.52 + float(i) * 0.185;
+    float traco = sdSegmento(uv, vec2(x, -0.335), vec2(x + 0.10, -0.335));
+    m = max(m, (1.0-smoothstep(0.008, 0.020, traco)));
+  }
+  /* estrela do fundidor no canto */
+  vec2 e = uv - vec2(0.86, 0.24);
+  float ang = atan(e.y, e.x);
+  float estrela = length(e) - (0.085 + 0.035 * cos(ang * 5.0));
+  m = max(m, (1.0-smoothstep(0.006, 0.020, abs(estrela))));
+  return clamp(m, 0.0, 1.0);
+}
+
+/* micro-riscos de manuseio: linhas finas aleatórias que sobem a
+   aspereza e desviam a normal só um fio — é o que separa ouro
+   tocado de ouro de render limpo demais. */
+float riscos(vec2 uv, float escala) {
+  float r = 0.0;
+  for (int i = 0; i < 7; i++) {
+    float fi = float(i);
+    vec2 origem = vec2(hash21(vec2(fi, 1.7)), hash21(vec2(fi, 4.2))) * 2.4 - 1.2;
+    float ang = hash21(vec2(fi, 8.9)) * 3.14159;
+    vec2 dir = vec2(cos(ang), sin(ang));
+    float comp = 0.25 + hash21(vec2(fi, 3.3)) * 0.85;
+    float d = sdSegmento(uv, origem, origem + dir * comp);
+    r = max(r, (1.0-smoothstep(0.0015 * escala, 0.006 * escala, d)) *
+               (0.35 + 0.65 * hash21(vec2(fi, 6.1))));
+  }
+  return r;
+}
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - uResolucao) / uResolucao.y;
+
+  /* câmera orbitando devagar, alvo no centro da barra */
+  float az = uAzimute, el = uElevacao;
+  vec3 alvo = vec3(0.0, -0.02, 0.15);
+  vec3 olho = alvo + uDistancia * vec3(cos(el) * sin(az), sin(el), cos(el) * cos(az));
+  vec3 frente = normalize(alvo - olho);
+  vec3 direita = normalize(cross(frente, vec3(0, 1, 0)));
+  vec3 cima = cross(direita, frente);
+  vec3 raio = normalize(frente * 1.55 + uv.x * direita + uv.y * cima);
+
+  /* fundo: quarto escuro e quente, janela fora de foco à esquerda */
+  vec3 cor = ambiente(raio, 0.55) * 0.16;
+  cor += vec3(0.030, 0.016, 0.010) * (1.0-smoothstep(-0.4, 1.4, uv.y));
+
+  /* marcha do raio */
+  float t = 0.0;
+  int material = -1, moeda = -1;
+  bool acertou = false;
+  for (int i = 0; i < 110; i++) {
+    vec3 p = olho + raio * t;
+    int m, q;
+    float d = mapa(p, m, q);
+    if (d < 0.0009 * max(t, 1.0)) { material = m; moeda = q; acertou = true; break; }
+    t += d * 0.86;
+    if (t > 16.0) break;
+  }
+
+  if (acertou) {
+    vec3 p = olho + raio * t;
+    vec3 n = normalDe(p);
+    vec3 v = -raio;
+    float ao = oclusao(p, n);
+    float som = sombra(p + n * 0.012, LUZ_CHAVE);
+
+    vec3 albedo = vec3(0.0);
+    vec3 f0 = vec3(0.04);
+    float aspereza = 0.5;
+    float metalico = 0.0;
+    vec3 sheen = vec3(0.0);
+
+    if (material == 1) {
+      /* ----- barra de ouro escovada ----- */
+      vec3 q = barraLocal(p);
+      float escova = ruido(vec2(q.x * 6.0, q.z * 260.0 + q.y * 190.0));
+      float escovaFina = ruido(vec2(q.x * 22.0, q.z * 720.0));
+      float manchas = fbm(q.xz * 2.6 + 4.0);
+      aspereza = (0.21 + 0.13 * escova + 0.07 * escovaFina +
+                  0.10 * smoothstep(0.55, 0.85, manchas)) * uAspereza;
+      /* arestas mais polidas pelo manuseio que as faces */
+      float aresta = smoothstep(0.55, 0.95, 1.0 - abs(n.y)) *
+                     smoothstep(0.24, 0.335, abs(q.y));
+      aspereza *= 1.0 - 0.38 * aresta;
+      /* normal perturbada pelas linhas do escovado */
+      vec3 tangente = normalize(vec3(cos(0.34), 0.0, -sin(0.34)));
+      n = normalize(n + tangente * (escova - 0.5) * 0.055 +
+                    vec3(0, 1, 0) * (escovaFina - 0.5) * 0.020);
+      /* carimbo no topo */
+      if (n.y > 0.55 && q.y > 0.24) {
+        float masc = mascaraCarimbo(q.xz * vec2(1.0, 1.0));
+        float e = 0.012;
+        float gx = mascaraCarimbo(q.xz + vec2(e, 0)) - mascaraCarimbo(q.xz - vec2(e, 0));
+        float gz = mascaraCarimbo(q.xz + vec2(0, e)) - mascaraCarimbo(q.xz - vec2(0, e));
+        vec3 gradMundo = vec3(gx, 0.0, gz);
+        gradMundo.xz = rot2(-0.34) * gradMundo.xz;
+        n = normalize(n - gradMundo * 0.55);
+        aspereza += masc * 0.16;
+        f0 = mix(F0_OURO, F0_OURO * 0.82, masc);
+      } else {
+        f0 = F0_OURO;
+      }
+      float risco = riscos(q.xz + q.yy * 0.7, 1.0);
+      aspereza += risco * 0.30;
+      n = normalize(n + vec3(risco * 0.05, 0.0, -risco * 0.04));
+      /* digital fosca perto de uma ponta */
+      float digital = exp(-dot(q.xz - vec2(0.95, 0.28), q.xz - vec2(0.95, 0.28)) * 14.0) *
+                      (0.5 + 0.5 * sin(length(q.xz - vec2(0.95, 0.28)) * 160.0));
+      aspereza += digital * 0.10;
+      metalico = 1.0;
+      albedo = F0_OURO;
+    } else if (material == 2) {
+      /* ----- moeda cunhada, ouro um pouco mais velho ----- */
+      vec4 md = moedaDados(moeda);
+      vec3 q = p - md.xyz;
+      float desgaste = fbm(p.xz * 7.0 + float(moeda) * 3.7);
+      aspereza = (0.26 + 0.16 * desgaste) * uAspereza;
+      /* relevo da face: anel e estrela perturbam a normal */
+      float rFace = length(q.xz);
+      if (abs(n.y) > 0.6) {
+        float anel = (1.0-smoothstep(0.008, 0.030, abs(rFace - md.w * 0.72)));
+        float ang = atan(q.z, q.x);
+        float estrela = (1.0-smoothstep(0.010, 0.035,
+          abs(rFace - md.w * (0.34 + 0.10 * cos(ang * 5.0 + float(moeda))))));
+        float relevo = max(anel, estrela);
+        aspereza -= relevo * 0.07; /* pontos altos polidos pelo toque */
+        n = normalize(n + vec3(q.x, 0.0, q.z) * relevo * 0.16 * sign(n.y));
+      }
+      float risco = riscos(p.xz * 1.6 + float(moeda), 0.7);
+      aspereza += risco * 0.26;
+      f0 = mix(F0_OURO_VELHO, F0_OURO, 0.35 + 0.4 * desgaste);
+      metalico = 1.0;
+      albedo = f0;
+    } else {
+      /* ----- veludo vinho ----- */
+      float fibra = fbm(p.xz * 46.0);
+      float fibraFina = ruido(p.xz * 230.0);
+      float dobraLuz = fbm(p.xz * 1.8 + 9.0);
+      albedo = VELUDO * (0.72 + 0.55 * fibra) * (0.80 + 0.40 * dobraLuz);
+      aspereza = 0.94;
+      metalico = 0.0;
+      f0 = vec3(0.028);
+      n = normalize(n + vec3(fibraFina - 0.5, 0.0, fibra - 0.5) * 0.16);
+      /* sheen: o brilho felpudo que aparece no ângulo rasante,
+         tingido de vinho claro, nunca branco de plástico */
+      float rasante = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+      float luzRasante = pow(max(dot(n, LUZ_CHAVE), 0.0), 1.5);
+      sheen = vec3(0.42, 0.075, 0.10) * rasante * (0.35 + 0.65 * luzRasante) *
+              (0.55 + 0.7 * fibra) * som;
+      /* poeira clara presa nas dobras */
+      float poeira = smoothstep(0.78, 0.95, fbm(p.xz * 13.0 + 21.0));
+      albedo = mix(albedo, vec3(0.16, 0.12, 0.09), poeira * 0.35);
+    }
+
+    aspereza = clamp(aspereza, 0.045, 1.0);
+
+    /* luz direta quente + preenchimento frio fraco */
+    vec3 iluminacao = brdfDireta(n, v, LUZ_CHAVE, COR_CHAVE, albedo, f0,
+                                 aspereza, metalico) * som;
+    iluminacao += brdfDireta(n, v, LUZ_FRIA, COR_FRIA, albedo, f0,
+                             aspereza, metalico) * 0.8;
+
+    /* ambiente: especular refletido com borrão pela aspereza,
+       difuso só para quem não é metal */
+    vec3 reflexo = reflect(-v, n);
+    vec3 fAmb = fresnelSchlick(max(dot(n, v), 0.0), f0);
+    vec3 especAmb = ambiente(reflexo, aspereza * aspereza) * fAmb *
+                    (1.0 - aspereza * 0.35);
+    vec3 difAmb = ambiente(n, 0.9) * albedo * (1.0 - metalico) * 0.55;
+    iluminacao += (especAmb + difAmb) * mix(0.35, 1.0, ao);
+    iluminacao += sheen * ao;
+
+    /* brilho pontual extra onde o reflexo da janela estoura:
+       glint pequeno e quente, sem bloom lavando a cena */
+    float glint = pow(max(dot(reflexo, normalize(vec3(-0.78, 0.42, 0.30))), 0.0), 90.0);
+    iluminacao += glint * vec3(1.0, 0.74, 0.44) * (material == 0 ? 0.0 : 0.85) * som;
+
+    cor = iluminacao;
+
+    /* névoa quente bem leve só para afastar o fundo */
+    float nevoa = 1.0 - exp(-max(t - 6.5, 0.0) * 0.05);
+    cor = mix(cor, vec3(0.020, 0.012, 0.009), nevoa);
+  } else {
+    /* poeira suspensa no feixe da janela, quase invisível */
+    float poeiraAr = pow(ruido(uv * 90.0 + vec2(uTempo * 0.05, -uTempo * 0.03)), 18.0);
+    cor += poeiraAr * vec3(0.30, 0.20, 0.10) * (1.0-smoothstep(-0.8, 0.6, uv.x));
+  }
+
+  /* exposição, ACES e gama */
+  cor *= uExposicao;
+  cor = clamp((cor * (2.51 * cor + 0.03)) / (cor * (2.43 * cor + 0.59) + 0.14),
+              0.0, 1.0);
+  cor = pow(cor, vec3(1.0 / 2.2));
+
+  /* vinheta e grão fino de foto, sem lavar o contraste */
+  float vinheta = (1.0-smoothstep(0.45, 1.55, length(uv * vec2(0.82, 1.0))));
+  cor *= mix(0.62, 1.0, vinheta);
+  cor += (hash21(gl_FragCoord.xy + fract(uTempo) * 61.7) - 0.5) * 0.012;
+
+  corFinal = vec4(cor, 1.0);
+}`;
+
+function compilar(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const uni = {};
+for (const nome of ["uResolucao", "uTempo", "uAzimute", "uElevacao",
+                    "uDistancia", "uExposicao", "uAspereza"]) {
+  uni[nome] = gl.getUniformLocation(programa, nome);
+}
+
+/* estado da câmera e dos controles */
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)");
+const estado = {
+  azimute: -0.55,
+  elevacao: 0.46,
+  distancia: 5.6,
+  girando: !reduzMovimento.matches,
+  exposicao: 1.08,
+  aspereza: 1.0,
+  arrastando: false,
+  ultimoX: 0,
+  ultimoY: 0,
+  ultimoToque: 0
+};
+
+const botaoGirar = document.getElementById("girar");
+function atualizarBotao() {
+  botaoGirar.textContent = estado.girando ? "Pausar a órbita" : "Retomar a órbita";
+}
+botaoGirar.addEventListener("click", () => {
+  estado.girando = !estado.girando;
+  atualizarBotao();
+});
+atualizarBotao();
+reduzMovimento.addEventListener("change", (evento) => {
+  if (evento.matches) { estado.girando = false; atualizarBotao(); }
+});
+
+document.getElementById("exposicao").addEventListener("input", (evento) => {
+  estado.exposicao = Number(evento.target.value) / 100;
+});
+document.getElementById("aspereza").addEventListener("input", (evento) => {
+  estado.aspereza = Number(evento.target.value) / 100;
+});
+
+canvas.addEventListener("pointerdown", (evento) => {
+  estado.arrastando = true;
+  estado.ultimoX = evento.clientX;
+  estado.ultimoY = evento.clientY;
+  canvas.setPointerCapture(evento.pointerId);
+});
+canvas.addEventListener("pointermove", (evento) => {
+  if (!estado.arrastando) return;
+  const dx = evento.clientX - estado.ultimoX;
+  const dy = evento.clientY - estado.ultimoY;
+  estado.ultimoX = evento.clientX;
+  estado.ultimoY = evento.clientY;
+  estado.azimute -= dx * 0.0052;
+  estado.elevacao = Math.min(1.15, Math.max(0.14, estado.elevacao + dy * 0.0042));
+  estado.ultimoToque = performance.now();
+});
+function soltarArrasto() {
+  estado.arrastando = false;
+  estado.ultimoToque = performance.now();
+}
+canvas.addEventListener("pointerup", soltarArrasto);
+canvas.addEventListener("pointercancel", soltarArrasto);
+canvas.addEventListener("wheel", (evento) => {
+  evento.preventDefault();
+  estado.distancia = Math.min(8.5, Math.max(3.4,
+    estado.distancia * (evento.deltaY > 0 ? 1.07 : 0.93)));
+  estado.ultimoToque = performance.now();
+}, { passive: false });
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const largura = Math.floor(window.innerWidth * dpr);
+  const altura = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura;
+    canvas.height = altura;
+    gl.viewport(0, 0, largura, altura);
+  }
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+let anterior = performance.now();
+let visivel = !document.hidden;
+document.addEventListener("visibilitychange", () => {
+  visivel = !document.hidden;
+  anterior = performance.now();
+});
+
+function desenhar(agora) {
+  requestAnimationFrame(desenhar);
+  if (!visivel) return;
+  const dt = Math.min((agora - anterior) / 1000, 0.05);
+  anterior = agora;
+
+  /* órbita lenta que espera a mão sair antes de voltar */
+  if (estado.girando && !estado.arrastando &&
+      agora - estado.ultimoToque > 2600) {
+    estado.azimute += dt * 0.07;
+  }
+  /* respiro mínimo de elevação, desligado com movimento reduzido */
+  const elevacaoViva = reduzMovimento.matches
+    ? estado.elevacao
+    : estado.elevacao + Math.sin(agora * 0.00016) * 0.018;
+
+  gl.uniform2f(uni.uResolucao, canvas.width, canvas.height);
+  gl.uniform1f(uni.uTempo, agora / 1000);
+  gl.uniform1f(uni.uAzimute, estado.azimute);
+  gl.uniform1f(uni.uElevacao, elevacaoViva);
+  gl.uniform1f(uni.uDistancia, estado.distancia);
+  gl.uniform1f(uni.uExposicao, estado.exposicao);
+  gl.uniform1f(uni.uAspereza, estado.aspereza);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+requestAnimationFrame(desenhar);
+</script>
+</body>
+</html>

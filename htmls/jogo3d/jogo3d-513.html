@@ -1,0 +1,1125 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Lancha no Rio Turquesa</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#79b8c9;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;top:0;left:0;right:0;display:flex;flex-wrap:wrap;gap:6px;align-items:stretch;padding:8px;background:#0c3b42;color:#f4fbf7;z-index:5}
+.stat{background:#11505a;border:1px solid #2b7d86;border-radius:6px;padding:5px 10px;min-width:86px}
+.stat b{display:block;font-size:17px;line-height:1.15;font-variant-numeric:tabular-nums}
+.stat span{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:#a9d8d2}
+#hudObjective{flex:1 1 220px;display:flex;align-items:center;font-size:14px;font-weight:600;padding:5px 10px;background:#0f4750;border:1px solid #2b7d86;border-radius:6px}
+#hullBar{height:7px;background:#062a30;border-radius:3px;margin-top:3px;overflow:hidden}
+#hullFill{height:100%;width:100%;background:#ffb340}
+#msg{position:fixed;top:132px;left:50%;transform:translateX(-50%);z-index:6;background:#0c3b42;color:#f4fbf7;border:2px solid #ffb340;border-radius:10px;padding:18px 22px;text-align:center;max-width:min(92vw,430px);display:none}
+#msg h1{font-size:26px;margin-bottom:6px}
+#msg p{font-size:15px;line-height:1.45;color:#d7efec}
+#restartBtn{margin-top:14px;background:#ff8c2e;color:#231203;border:0;border-radius:8px;padding:11px 22px;font-size:16px;font-weight:700;cursor:pointer}
+#restartBtn:hover{background:#ffa04d}
+.touch{position:fixed;bottom:14px;z-index:5;display:flex;gap:10px}
+.touch.left{left:14px}.touch.right{right:14px}
+.touch button{width:64px;height:64px;border-radius:10px;border:2px solid #2b7d86;background:#0c3b42;color:#f4fbf7;font-size:24px;font-weight:700;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none}
+.touch button:active{background:#ff8c2e;color:#231203}
+#hint{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:4;background:#0c3b42;color:#d7efec;border-radius:6px;padding:6px 12px;font-size:13px;white-space:nowrap}
+@media (max-width:980px){#hint{display:none}}
+@media (max-width:640px){
+  .stat{min-width:64px;padding:4px 7px}.stat b{font-size:14px}
+  #hudObjective{display:none}
+  #msg{top:158px}.touch button{width:58px;height:58px}
+}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="hud">
+  <div class="stat"><span>Velocidade</span><b id="hudSpeed">0 km/h</b></div>
+  <div class="stat"><span>Tempo</span><b id="hudTime">80 s</b></div>
+  <div class="stat"><span>Arcos</span><b id="hudGates">0/8</b></div>
+  <div class="stat"><span>Pontos</span><b id="hudScore">0</b></div>
+  <div class="stat"><span>Casco</span><b id="hudHull">100%</b><div id="hullBar"><div id="hullFill"></div></div></div>
+  <div id="hudObjective">Passe pelos arcos laranja e chegue à meta sem rachar o casco nas falésias.</div>
+</div>
+<div id="msg"><h1 id="msgTitle"></h1><p id="msgText"></p><button id="restartBtn" type="button">Navegar de novo (R)</button></div>
+<div id="hint">A/D ou ←/→ leme &nbsp;·&nbsp; W acelera &nbsp;·&nbsp; S freia &nbsp;·&nbsp; R reinicia</div>
+<div class="touch left"><button id="btnLeft" type="button" aria-label="Virar à esquerda">◀</button><button id="btnRight" type="button" aria-label="Virar à direita">▶</button></div>
+<div class="touch right"><button id="btnBrake" type="button" aria-label="Frear">▼</button><button id="btnGas" type="button" aria-label="Acelerar">▲</button></div>
+<script>
+"use strict";
+/* Lancha num rio turquesa entre falésias — WebGL puro, offline, sem biblioteca.
+   Convenção de eixos: a lancha avança para -Z, a câmera fica atrás em +Z
+   olhando para -Z; nesse referencial +X é a direita da tela, logo D soma em
+   velX (direita) e A subtrai (esquerda). */
+
+// == FISICA INICIO ==
+const FINISH_Z = -540;
+const TIME_LIMIT = 80;
+const MAX_SPEED = 27;
+const MIN_SPEED = 4;
+const CRUISE_SPEED = 12;
+const GATE_OFFSETS = [-5, 4, -3, 6, -6, 3, -4, 0];
+const ROCK_DEFS = [
+  { z: -105, off: 9.5, r: 2.1 }, { z: -175, off: -10, r: 2.4 },
+  { z: -245, off: 10, r: 2.0 }, { z: -320, off: -9.5, r: 2.3 },
+  { z: -395, off: 9.5, r: 2.2 }, { z: -470, off: -10, r: 2.4 }
+];
+let boatX = 0, boatZ = 8, velX = 0, speed = 0;
+let yaw = 0, roll = 0, pitch = 0, bobPhase = 0;
+let hull = 100, score = 0, timeLeft = TIME_LIMIT, gateIndex = 0, gatesHit = 0;
+let gameState = "jogando", hitCooldown = 0, endReason = "";
+let gates = [], rocks = [];
+const keys = { left: false, right: false, up: false, down: false };
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smoothstep(a, b, v) { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function riverCenter(z) { return Math.sin(z * 0.011) * 10 + Math.sin(z * 0.023 + 1.7) * 4; }
+function riverHalf(z) { return 13 + Math.sin(z * 0.017 + 0.6) * 2.2; }
+
+function resetGame() {
+  boatZ = 8; boatX = riverCenter(boatZ); velX = 0; speed = 9;
+  yaw = 0; roll = 0; pitch = 0; bobPhase = 0;
+  hull = 100; score = 0; timeLeft = TIME_LIMIT; gateIndex = 0; gatesHit = 0;
+  gameState = "jogando"; hitCooldown = 0; endReason = "";
+  gates = GATE_OFFSETS.map(function (off, i) {
+    const z = -70 - i * 62;
+    return { z: z, x: riverCenter(z) + off, taken: false, missed: false };
+  });
+  rocks = ROCK_DEFS.map(function (d) {
+    return { z: d.z, x: riverCenter(d.z) + d.off, r: d.r };
+  });
+}
+function damageHull(amount, reason) {
+  hull -= amount;
+  if (hull <= 0) { hull = 0; gameState = "derrota"; endReason = reason; }
+}
+function stepGame(dt) {
+  if (gameState !== "jogando") return;
+  timeLeft -= dt;
+  if (keys.up) speed += 11 * dt;
+  else if (keys.down) speed -= 15 * dt;
+  else speed += (CRUISE_SPEED - speed) * Math.min(1, dt * 0.55);
+  speed = clamp(speed, MIN_SPEED, MAX_SPEED);
+  const steer = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  velX += steer * 30 * dt;
+  velX *= Math.exp(-2.1 * dt);
+  velX = clamp(velX, -11.5, 11.5);
+  boatX += velX * dt;
+  boatZ -= speed * dt;
+  bobPhase += dt * (2 + speed * 0.22);
+  yaw = -velX * 0.032;
+  roll = -velX * 0.02;
+  pitch = clamp((speed - CRUISE_SPEED) * 0.004, -0.03, 0.07);
+  hitCooldown = Math.max(0, hitCooldown - dt);
+  const center = riverCenter(boatZ), limit = riverHalf(boatZ) - 1.7;
+  const rel = boatX - center;
+  if (Math.abs(rel) > limit) {
+    boatX = center + Math.sign(rel) * limit;
+    if (hitCooldown <= 0) {
+      damageHull(6 + speed * 0.55, "falesia");
+      hitCooldown = 0.9;
+    }
+    velX = -velX * 0.35;
+    speed = Math.max(MIN_SPEED, speed * 0.72);
+  }
+  for (let i = 0; i < rocks.length; i++) {
+    const rk = rocks[i], dx = boatX - rk.x, dz = boatZ - rk.z;
+    const rr = rk.r + 1.25, d2 = dx * dx + dz * dz;
+    if (d2 < rr * rr && d2 > 0.0001) {
+      const d = Math.sqrt(d2);
+      boatX = rk.x + dx / d * rr;
+      boatZ = rk.z + dz / d * rr;
+      if (hitCooldown <= 0) { damageHull(10 + speed * 0.4, "rocha"); hitCooldown = 0.9; }
+      velX = (rk.x >= center ? -6.5 : 6.5);
+      speed = Math.max(MIN_SPEED, speed * 0.55);
+    }
+  }
+  if (gateIndex < gates.length && boatZ <= gates[gateIndex].z) {
+    const g = gates[gateIndex];
+    if (Math.abs(boatX - g.x) <= 3.4) {
+      g.taken = true; gatesHit++; score += 250; timeLeft += 3;
+    } else g.missed = true;
+    gateIndex++;
+  }
+  if (boatZ <= FINISH_Z && gameState === "jogando") {
+    gameState = "vitoria";
+    score += Math.round(hull * 10 + Math.max(0, timeLeft) * 20);
+  } else if (timeLeft <= 0 && gameState === "jogando") {
+    timeLeft = 0; gameState = "derrota"; endReason = "tempo";
+  }
+}
+// == FISICA FIM ==
+
+/* ---------- ruído e terreno ---------- */
+function hash2(ix, iz) {
+  let n = (ix * 374761393 + iz * 668265263) | 0;
+  n = (n ^ (n >> 13)) | 0; n = Math.imul(n, 1274126177);
+  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+}
+function noise2(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+  return lerp(lerp(hash2(ix, iz), hash2(ix + 1, iz), sx),
+              lerp(hash2(ix, iz + 1), hash2(ix + 1, iz + 1), sx), sz);
+}
+function fbm(x, z) {
+  let v = 0, amp = 0.5, f = 1;
+  for (let o = 0; o < 5; o++) { v += amp * noise2(x * f, z * f); f *= 2.03; amp *= 0.5; }
+  return v;
+}
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function terrainH(x, z) {
+  const d = Math.abs(x - riverCenter(z)), half = riverHalf(z);
+  if (d < half + 1.5) {
+    const t = smoothstep(half - 4, half + 1.5, d);
+    return lerp(-2.4, 0.55, t) + fbm(x * 0.14, z * 0.14) * 0.25 * t;
+  }
+  const t = d - half;
+  const rise = Math.pow(Math.min(t / 27, 1), 1.3);
+  let h = 0.55 + rise * (19 + fbm(x * 0.02 + 7, z * 0.02) * 17);
+  h += (fbm(x * 0.055, z * 0.055) - 0.5) * 5.2 * Math.min(t / 9, 1);
+  h += Math.sin(z * 0.11 + fbm(x * 0.03, z * 0.03) * 6) * 0.55 * Math.min(t / 7, 1);
+  if (t > 30) h += Math.min((t - 30) * 0.1, 5) + fbm(x * 0.03 + 3, z * 0.03) * 2.4;
+  return h;
+}
+function mix3(a, b, t) { return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]; }
+function terrainColor(x, z, h, slope) {
+  const n = fbm(x * 0.09 + 11, z * 0.09);
+  let c;
+  if (h < 0.25) c = mix3([0.36, 0.42, 0.30], [0.62, 0.55, 0.38], smoothstep(-2.4, 0.25, h));
+  else if (h < 1.6) c = mix3([0.66, 0.56, 0.39], [0.55, 0.42, 0.30], n);
+  else {
+    const band = 0.5 + 0.5 * Math.sin(h * 0.85 + n * 5.5);
+    c = mix3([0.72, 0.45, 0.27], [0.85, 0.64, 0.42], band);
+    c = mix3(c, [0.58, 0.32, 0.22], smoothstep(0.65, 0.95, band) * 0.55);
+    c = mix3(c, [0.42, 0.50, 0.26], smoothstep(15, 24, h) * (1 - smoothstep(0.45, 0.9, slope)));
+    c = mix3(c, [0.30, 0.46, 0.22], smoothstep(23, 34, h) * (1 - smoothstep(0.35, 0.8, slope)));
+  }
+  const shade = 0.9 + n * 0.2;
+  return [c[0] * shade, c[1] * shade, c[2] * shade];
+}
+
+/* ---------- matrizes ---------- */
+function matPerspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+  return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
+}
+function matLookAt(eye, target, up) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+  let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return [xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+    -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+    -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1];
+}
+function matMul(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  }
+  return o;
+}
+function matModel(x, y, z, ry, rx, rz, s) {
+  const cy = Math.cos(ry), sy = Math.sin(ry), cx = Math.cos(rx), sx = Math.sin(rx), cz = Math.cos(rz), sz = Math.sin(rz);
+  const rotY = [cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1];
+  const rotX = [1, 0, 0, 0, 0, cx, sx, 0, 0, -sx, cx, 0, 0, 0, 0, 1];
+  const rotZ = [cz, sz, 0, 0, -sz, cz, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  let m = matMul(rotY, matMul(rotX, rotZ));
+  m[0] *= s; m[1] *= s; m[2] *= s; m[4] *= s; m[5] *= s; m[6] *= s; m[8] *= s; m[9] *= s; m[10] *= s;
+  m[12] = x; m[13] = y; m[14] = z;
+  return m;
+}
+const IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+
+/* ---------- WebGL ---------- */
+const canvas = document.getElementById("glcanvas");
+const gl = canvas.getContext("webgl", { antialias: true }) || canvas.getContext("experimental-webgl");
+if (!gl) { const m = document.getElementById("msg"); if (m) m.style.display = "block";
+  const t = document.getElementById("msgTitle"); if (t) t.textContent = "WebGL indisponível";
+  const x = document.getElementById("msgText"); if (x) x.textContent = "Este jogo precisa de WebGL no navegador.";
+  throw new Error("sem webgl"); }
+const instExt = gl.getExtension("ANGLE_instanced_arrays");
+const VERT = [
+  "attribute vec3 aPos; attribute vec3 aNorm; attribute vec3 aCol; attribute float aAux;",
+  "attribute vec4 aInst;",
+  "uniform mat4 uProj; uniform mat4 uView; uniform mat4 uModel;",
+  "uniform float uMode; uniform float uTime; uniform float uInstanced;",
+  "uniform vec3 uCamRight; uniform vec3 uCamUp; uniform vec3 uCamFwd;",
+  "uniform float uTan; uniform float uAspect; uniform float uPixelRatio;",
+  "varying vec3 vWorld; varying vec3 vNorm; varying vec3 vCol; varying float vAux; varying vec3 vDir;",
+  "void main(){",
+  " vCol=aCol; vAux=aAux; vDir=vec3(0.0);",
+  " if(uInstanced>0.5) vCol*=0.90+0.20*fract(sin(dot(aInst.xz,vec2(12.9898,78.233)))*43758.5453);",
+  " if(uMode>1.5 && uMode<2.5){",
+  "   vDir=uCamFwd+uCamRight*(aPos.x*uTan*uAspect)+uCamUp*(aPos.y*uTan);",
+  "   vWorld=vDir; vNorm=vec3(0.0,1.0,0.0);",
+  "   gl_Position=vec4(aPos.xy,0.999,1.0); return;",
+  " }",
+  " vec3 p=aPos; vec3 n=aNorm;",
+  " if(uInstanced>0.5){",
+  "   float a=aInst.x*0.37+aInst.z*0.53; float ca=cos(a); float sa=sin(a);",
+  "   p=vec3(p.x*ca+p.z*sa,p.y,-p.x*sa+p.z*ca)*aInst.w;",
+  "   n=vec3(n.x*ca+n.z*sa,n.y,-n.x*sa+n.z*ca);",
+  "   p.x+=sin(uTime*1.4+aInst.x*0.4+aInst.z*0.3)*aAux*0.14;",
+  "   p+=aInst.xyz;",
+  "   vec4 wp=vec4(p,1.0); vWorld=p; vNorm=n;",
+  "   gl_Position=uProj*uView*wp;",
+  " } else {",
+  "   vec4 wp=uModel*vec4(p,1.0); vWorld=wp.xyz;",
+  "   vNorm=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*n);",
+  "   gl_Position=uProj*uView*wp;",
+  " }",
+  " if(uMode>2.5){",
+  "   vec4 mv=uView*vec4(vWorld,1.0);",
+  "   gl_PointSize=min(4.0*uPixelRatio,max(1.0*uPixelRatio,aAux*90.0*uPixelRatio/max(1.0,-mv.z)));",
+  " }",
+  "}"
+].join("\n");
+const FRAG = [
+  "precision highp float;",
+  "varying vec3 vWorld; varying vec3 vNorm; varying vec3 vCol; varying float vAux; varying vec3 vDir;",
+  "uniform float uMode; uniform float uTime; uniform float uAlpha; uniform float uShine; uniform float uFogScale;",
+  "uniform vec3 uCam; uniform vec3 uSun; uniform vec3 uTint;",
+  "vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }",
+  "void main(){",
+  " vec3 fogCol=vec3(0.86,0.87,0.84);",
+  " vec3 col; float alpha=uAlpha;",
+  " if(uMode>1.5 && uMode<2.5){",
+  "   vec3 d=normalize(vDir);",
+  "   float h=clamp(d.y,-0.08,1.0);",
+  "   col=mix(vec3(0.96,0.85,0.68),vec3(0.55,0.76,0.90),smoothstep(0.0,0.22,h));",
+  "   col=mix(col,vec3(0.20,0.45,0.78),smoothstep(0.18,0.75,h));",
+  "   float s=max(dot(d,uSun),0.0);",
+  "   col+=vec3(1.0,0.82,0.55)*pow(s,220.0)*1.6+vec3(1.0,0.75,0.45)*pow(s,7.0)*0.22;",
+  "   col=pow(aces(col*1.05),vec3(0.4545));",
+  "   gl_FragColor=vec4(col,1.0); return;",
+  " }",
+  " vec3 base=pow(vCol*uTint,vec3(2.2));",
+  " vec3 V=normalize(uCam-vWorld);",
+  " float dist=length(uCam-vWorld);",
+  " if(uMode>0.5 && uMode<1.5){",
+  "   vec3 n=normalize(vec3(",
+  "     sin(vWorld.x*1.6+uTime*2.1)*0.07+sin(vWorld.z*0.9-uTime*1.4)*0.05,1.0,",
+  "     cos(vWorld.z*1.9-uTime*1.8)*0.07+cos(vWorld.x*1.1+uTime)*0.04));",
+  "   float fres=pow(1.0-max(dot(V,n),0.0),3.0);",
+  "   vec3 deep=vec3(0.012,0.30,0.34); vec3 shal=vec3(0.10,0.72,0.66);",
+  "   col=mix(deep,shal,0.35+0.45*fres);",
+  "   col=mix(col,vec3(0.62,0.82,0.92),fres*0.45);",
+  "   vec3 hv=normalize(V+uSun);",
+  "   col+=vec3(1.0,0.88,0.66)*pow(max(dot(n,hv),0.0),90.0)*0.85;",
+  "   float stripe=sin(vWorld.z*2.4-uTime*3.2+sin(vWorld.x*2.6)*1.6);",
+  "   float foam=smoothstep(0.80,0.985,vAux)*smoothstep(0.05,0.75,stripe);",
+  "   foam+=smoothstep(0.965,1.0,vAux)*0.7;",
+  "   col=mix(col,vec3(0.95,0.99,0.98),clamp(foam,0.0,0.9));",
+  " } else {",
+  "   vec3 n=normalize(vNorm);",
+  "   if(!gl_FrontFacing) n=-n;",
+  "   float diff=max(dot(n,uSun),0.0);",
+  "   float wrap=max((dot(n,uSun)+0.45)/1.45,0.0);",
+  "   vec3 amb=mix(vec3(0.34,0.30,0.24),vec3(0.46,0.58,0.70),n.y*0.5+0.5);",
+  "   col=base*(amb+vec3(1.55,1.30,1.00)*(diff*0.85+wrap*0.30));",
+  "   vec3 hv=normalize(V+uSun);",
+  "   col+=vec3(1.0,0.9,0.72)*pow(max(dot(n,hv),0.0),48.0)*uShine;",
+  " }",
+  " float fogF=1.0-exp(-dist*dist*0.0000145*uFogScale*uFogScale);",
+  " col=mix(col,pow(fogCol,vec3(2.2)),clamp(fogF,0.0,1.0));",
+  " col=pow(aces(col*1.12),vec3(0.4545));",
+  " gl_FragColor=vec4(col,alpha);",
+  "}"
+].join("\n");
+function makeProgram(vs, fs) {
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const loc = { prog: p };
+  ["aPos","aNorm","aCol","aAux","aInst"].forEach(function (n) { loc[n] = gl.getAttribLocation(p, n); });
+  ["uProj","uView","uModel","uMode","uTime","uInstanced","uCamRight","uCamUp","uCamFwd",
+   "uTan","uAspect","uPixelRatio","uAlpha","uShine","uFogScale","uCam","uSun","uTint"]
+    .forEach(function (n) { loc[n] = gl.getUniformLocation(p, n); });
+  return loc;
+}
+const P = makeProgram(VERT, FRAG);
+const SUN = (function () { const v = [-0.48, 0.25, -0.72], l = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / l, v[1] / l, v[2] / l]; })();
+
+/* ---------- construtor de malha ---------- */
+function Mesh() { this.pos = []; this.norm = []; this.col = []; this.aux = []; this.idx = []; }
+Mesh.prototype.vert = function (p, n, c, aux) {
+  this.pos.push(p[0], p[1], p[2]); this.norm.push(n[0], n[1], n[2]);
+  this.col.push(c[0], c[1], c[2]); this.aux.push(aux || 0);
+  return this.pos.length / 3 - 1;
+};
+Mesh.prototype.tri = function (a, b, c, col, aux) {
+  const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+  const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+  let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+  const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+  const i0 = this.vert(a, [nx,ny,nz], col, aux);
+  const i1 = this.vert(b, [nx,ny,nz], col, aux);
+  const i2 = this.vert(c, [nx,ny,nz], col, aux);
+  this.idx.push(i0, i1, i2);
+};
+Mesh.prototype.quad = function (a, b, c, d, col, aux) {
+  this.tri(a, b, c, col, aux); this.tri(a, c, d, col, aux);
+};
+Mesh.prototype.bevelBox = function (x, y, z, w, h, d, inset, col, colTop) {
+  const hw = w/2, hd = d/2, tw = Math.max(hw - inset, 0.01), td = Math.max(hd - inset, 0.01);
+  const b = [[x-hw,y,z-hd],[x+hw,y,z-hd],[x+hw,y,z+hd],[x-hw,y,z+hd]];
+  const t = [[x-tw,y+h,z-td],[x+tw,y+h,z-td],[x+tw,y+h,z+td],[x-tw,y+h,z+td]];
+  for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; this.quad(b[j], b[i], t[i], t[j], col); }
+  this.quad(t[0], t[3], t[2], t[1], colTop || col);
+  this.quad(b[0], b[1], b[2], b[3], col);
+};
+Mesh.prototype.tube = function (a, b, r, col, seg, aux) {
+  seg = seg || 7;
+  let ax = b[0]-a[0], ay = b[1]-a[1], az = b[2]-a[2];
+  const l = Math.hypot(ax, ay, az) || 1; ax /= l; ay /= l; az /= l;
+  const ref = Math.abs(ay) > 0.9 ? [1,0,0] : [0,1,0];
+  let ux = ay*ref[2]-az*ref[1], uy = az*ref[0]-ax*ref[2], uz = ax*ref[1]-ay*ref[0];
+  const ul = Math.hypot(ux, uy, uz) || 1; ux /= ul; uy /= ul; uz /= ul;
+  const vx = ay*uz-az*uy, vy = az*ux-ax*uz, vz = ax*uy-ay*ux;
+  const ring = function (c, rr) {
+    const pts = [];
+    for (let i = 0; i < seg; i++) {
+      const t = i / seg * Math.PI * 2, co = Math.cos(t), si = Math.sin(t);
+      pts.push([c[0] + (ux*co+vx*si)*rr, c[1] + (uy*co+vy*si)*rr, c[2] + (uz*co+vz*si)*rr]);
+    }
+    return pts;
+  };
+  const ra = ring(a, r), rb = ring(b, r);
+  for (let i = 0; i < seg; i++) { const j = (i + 1) % seg; this.quad(ra[i], ra[j], rb[j], rb[i], col, aux || 0); }
+};
+Mesh.prototype.ellipsoid = function (cx, cy, cz, rx, ry, rz, col, seg, rings, jitter, seed, auxScale) {
+  seg = seg || 11; rings = rings || 8;
+  const rnd = mulberry32(seed || 7);
+  const pts = [], nrms = [];
+  for (let r = 0; r <= rings; r++) {
+    const phi = r / rings * Math.PI, sp = Math.sin(phi), cp = Math.cos(phi);
+    pts.push([]); nrms.push([]);
+    for (let s = 0; s <= seg; s++) {
+      const th = s / seg * Math.PI * 2;
+      const j = jitter ? 1 + (rnd() - 0.5) * jitter : 1;
+      const px = cx + Math.cos(th) * sp * rx * j;
+      const py = cy + cp * ry * j;
+      const pz = cz + Math.sin(th) * sp * rz * j;
+      pts[r].push([px, py, pz]);
+      let nx = (px-cx)/(rx*rx), ny = (py-cy)/(ry*ry), nz = (pz-cz)/(rz*rz);
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nrms[r].push([nx/nl, ny/nl, nz/nl]);
+    }
+  }
+  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
+    const quadPts = [pts[r][s], pts[r][s+1], pts[r+1][s+1], pts[r+1][s]];
+    const quadN = [nrms[r][s], nrms[r][s+1], nrms[r+1][s+1], nrms[r+1][s]];
+    const ids = quadPts.map((p, k) => this.vert(p, quadN[k], col, auxScale ? Math.max(0, p[1]) * auxScale : 0));
+    this.idx.push(ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]);
+  }
+};
+Mesh.prototype.torus = function (cx, cy, cz, R, r, colA, colB, seg, ringSeg, tiltX) {
+  seg = seg || 26; ringSeg = ringSeg || 9; tiltX = tiltX || 0;
+  const ct = Math.cos(tiltX), st = Math.sin(tiltX);
+  const pt = function (i, j) {
+    const a = i / seg * Math.PI * 2, b = j / ringSeg * Math.PI * 2;
+    const ringR = R + Math.cos(b) * r;
+    const x = Math.cos(a) * ringR, y0 = Math.sin(a) * ringR, z0 = Math.sin(b) * r;
+    return [cx + x, cy + y0 * ct - z0 * st, cz + y0 * st + z0 * ct];
+  };
+  for (let i = 0; i < seg; i++) for (let j = 0; j < ringSeg; j++) {
+    const col = (Math.floor(i / 3) % 2 === 0) ? colA : colB;
+    this.quad(pt(i,j), pt(i+1,j), pt(i+1,j+1), pt(i,j+1), col);
+  }
+};
+function uploadMesh(mesh) {
+  function buf(data, Type, target) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(target, b);
+    gl.bufferData(target, new Type(data), gl.STATIC_DRAW);
+    return b;
+  }
+  const count = mesh.pos.length / 3;
+  const idxType = count > 65535 ? Uint32Array : Uint16Array;
+  if (count > 65535 && !gl.getExtension("OES_element_index_uint"))
+    throw new Error("malha grande demais para este aparelho");
+  return {
+    pos: buf(mesh.pos, Float32Array, gl.ARRAY_BUFFER),
+    norm: buf(mesh.norm, Float32Array, gl.ARRAY_BUFFER),
+    col: buf(mesh.col, Float32Array, gl.ARRAY_BUFFER),
+    aux: buf(mesh.aux, Float32Array, gl.ARRAY_BUFFER),
+    idx: buf(mesh.idx, idxType, gl.ELEMENT_ARRAY_BUFFER),
+    idxCount: mesh.idx.length,
+    idxGL: count > 65535 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT
+  };
+}
+
+/* ---------- cenário ---------- */
+function buildTerrain() {
+  const mesh = new Mesh();
+  const x0 = -98, x1 = 98, z0 = 52, z1 = -612, dx = 1.6, dz = 2.5;
+  const nx = Math.round((x1 - x0) / dx) + 1, nz = Math.round((z0 - z1) / dz) + 1;
+  const ids = [];
+  for (let j = 0; j < nz; j++) {
+    ids.push([]);
+    const z = z0 - j * dz;
+    for (let i = 0; i < nx; i++) {
+      const x = x0 + i * dx, h = terrainH(x, z), e = 1.6;
+      const gx = (terrainH(x + e, z) - terrainH(x - e, z)) / (2 * e);
+      const gz = (terrainH(x, z + e) - terrainH(x, z - e)) / (2 * e);
+      let nxv = -gx, nyv = 1, nzv = -gz;
+      const nl = Math.hypot(nxv, nyv, nzv); nxv /= nl; nyv /= nl; nzv /= nl;
+      const slope = Math.hypot(gx, gz);
+      ids[j].push(mesh.vert([x, h, z], [nxv, nyv, nzv], terrainColor(x, z, h, slope), 0));
+    }
+  }
+  for (let j = 0; j < nz - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const a = ids[j][i], b = ids[j][i+1], c = ids[j+1][i+1], d = ids[j+1][i];
+    mesh.idx.push(a, b, c, a, c, d);
+  }
+  return uploadMesh(mesh);
+}
+function buildWater() {
+  const mesh = new Mesh();
+  const cols = 23, z0 = 52, z1 = -612, dz = 2.5, nz = Math.round((z0 - z1) / dz) + 1;
+  const ids = [];
+  for (let j = 0; j < nz; j++) {
+    ids.push([]);
+    const z = z0 - j * dz, c = riverCenter(z), half = riverHalf(z) + 2.4;
+    for (let i = 0; i < cols; i++) {
+      const t = i / (cols - 1) * 2 - 1;
+      ids[j].push(mesh.vert([c + t * half, 0.02, z], [0, 1, 0], [0.1, 0.7, 0.66], Math.abs(t)));
+    }
+  }
+  for (let j = 0; j < nz - 1; j++) for (let i = 0; i < cols - 1; i++) {
+    const a = ids[j][i], b = ids[j][i+1], c = ids[j+1][i+1], d = ids[j+1][i];
+    mesh.idx.push(a, b, c, a, c, d);
+  }
+  return uploadMesh(mesh);
+}
+function buildSky() {
+  const mesh = new Mesh();
+  mesh.vert([-1, -1, 0], [0,1,0], [1,1,1], 0);
+  mesh.vert([3, -1, 0], [0,1,0], [1,1,1], 0);
+  mesh.vert([-1, 3, 0], [0,1,0], [1,1,1], 0);
+  mesh.idx.push(0, 1, 2);
+  return uploadMesh(mesh);
+}
+function buildTree() {
+  const mesh = new Mesh();
+  const bark = [0.36, 0.25, 0.16], bark2 = [0.45, 0.32, 0.20];
+  mesh.tube([0, -0.2, 0], [0.14, 1.5, 0.05], 0.30, bark, 8);
+  mesh.tube([0.14, 1.5, 0.05], [0.34, 2.9, -0.06], 0.20, bark2, 8);
+  mesh.tube([0.30, 2.5, 0], [1.15, 3.6, 0.35], 0.10, bark, 6);
+  mesh.tube([0.30, 2.6, 0], [-0.85, 3.7, -0.3], 0.10, bark, 6);
+  mesh.tube([0.34, 2.9, -0.06], [0.25, 4.1, 0.1], 0.09, bark2, 6);
+  const greens = [[0.16,0.42,0.18],[0.22,0.52,0.20],[0.30,0.58,0.24],[0.13,0.36,0.20]];
+  mesh.ellipsoid(0.3, 4.6, 0, 1.75, 1.35, 1.65, greens[0], 10, 7, 0.34, 31, 0.16);
+  mesh.ellipsoid(1.25, 3.95, 0.4, 1.15, 0.95, 1.05, greens[1], 10, 7, 0.36, 47, 0.16);
+  mesh.ellipsoid(-0.95, 4.05, -0.35, 1.05, 0.9, 0.95, greens[2], 10, 7, 0.36, 59, 0.16);
+  mesh.ellipsoid(0.15, 5.55, -0.2, 1.15, 0.9, 1.05, greens[3], 10, 7, 0.34, 71, 0.16);
+  return uploadMesh(mesh);
+}
+function buildRock() {
+  const mesh = new Mesh();
+  mesh.ellipsoid(0, 0.25, 0, 1, 0.72, 0.85, [0.48, 0.42, 0.36], 10, 7, 0.5, 97, 0);
+  mesh.ellipsoid(0.55, 0.05, 0.3, 0.55, 0.4, 0.5, [0.55, 0.47, 0.39], 8, 6, 0.5, 113, 0);
+  return uploadMesh(mesh);
+}
+function buildBush() {
+  const mesh = new Mesh();
+  mesh.ellipsoid(0, 0.55, 0, 0.95, 0.65, 0.85, [0.20, 0.46, 0.20], 9, 7, 0.42, 131, 0.1);
+  mesh.ellipsoid(0.6, 0.4, 0.25, 0.6, 0.45, 0.55, [0.30, 0.56, 0.24], 8, 6, 0.42, 139, 0.1);
+  return uploadMesh(mesh);
+}
+function buildShadowDisc() {
+  const mesh = new Mesh(), seg = 20;
+  const center = mesh.vert([0, 0, 0], [0,1,0], [0.02, 0.05, 0.05], 0);
+  const ring = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = i / seg * Math.PI * 2;
+    ring.push(mesh.vert([Math.cos(a), 0, Math.sin(a)], [0,1,0], [0.02, 0.05, 0.05], 0));
+  }
+  for (let i = 0; i < seg; i++) mesh.idx.push(center, ring[i+1], ring[i]);
+  return uploadMesh(mesh);
+}
+function buildClouds() {
+  const mesh = new Mesh(), rnd = mulberry32(2026);
+  const white = [0.97, 0.98, 1.0], shade = [0.82, 0.87, 0.94];
+  for (let i = 0; i < 16; i++) {
+    const cx = (rnd() - 0.5) * 260, cy = 58 + rnd() * 26, cz = 30 - rnd() * 640;
+    const s = 7 + rnd() * 9;
+    mesh.ellipsoid(cx, cy, cz, s, s * 0.30, s * 0.55, white, 10, 7, 0.16, 200 + i, 0);
+    mesh.ellipsoid(cx + s * 0.55, cy - s * 0.08, cz + 1, s * 0.65, s * 0.24, s * 0.45, shade, 9, 6, 0.16, 300 + i, 0);
+    mesh.ellipsoid(cx - s * 0.5, cy + s * 0.10, cz - 1, s * 0.55, s * 0.26, s * 0.42, white, 9, 6, 0.16, 400 + i, 0);
+  }
+  return uploadMesh(mesh);
+}
+function buildGate() {
+  const mesh = new Mesh();
+  mesh.torus(0, 2.6, 0, 4.6, 0.30, [1.0, 0.45, 0.10], [0.97, 0.96, 0.92], 30, 9, 0);
+  const buoy = [1.0, 0.55, 0.12];
+  mesh.ellipsoid(-4.6, 0.15, 0, 0.55, 0.5, 0.55, buoy, 9, 7, 0.06, 501, 0);
+  mesh.ellipsoid(4.6, 0.15, 0, 0.55, 0.5, 0.55, buoy, 9, 7, 0.06, 503, 0);
+  mesh.tube([-4.6, 0.5, 0], [-4.6, 1.15, 0], 0.07, [0.25, 0.25, 0.28], 6);
+  mesh.tube([4.6, 0.5, 0], [4.6, 1.15, 0], 0.07, [0.25, 0.25, 0.28], 6);
+  return uploadMesh(mesh);
+}
+function buildArch() {
+  const mesh = new Mesh();
+  const c = riverCenter(FINISH_Z), half = riverHalf(FINISH_Z);
+  const stone = [0.55, 0.48, 0.40], stone2 = [0.64, 0.56, 0.46];
+  [-1, 1].forEach(function (side) {
+    const x = c + side * (half + 1.2);
+    mesh.bevelBox(x, -0.5, FINISH_Z, 2.2, 9.4, 2.2, 0.35, stone, stone2);
+    mesh.bevelBox(x, 8.9, FINISH_Z, 2.9, 0.7, 2.9, 0.2, [0.85, 0.38, 0.16], [0.92, 0.46, 0.20]);
+  });
+  const x0 = c - half - 1.2, x1 = c + half + 1.2;
+  mesh.bevelBox(c, 7.6, FINISH_Z, x1 - x0, 1.5, 0.55, 0.12, [0.05, 0.42, 0.46], [0.08, 0.52, 0.55]);
+  const n = 18;
+  for (let i = 0; i < n; i++) {
+    const x = lerp(x0 + 0.6, x1 - 0.6, i / (n - 1));
+    const col = i % 2 ? [0.08, 0.08, 0.10] : [0.97, 0.97, 0.95];
+    mesh.bevelBox(x, 8.05, FINISH_Z - 0.34, (x1 - x0) / n * 0.92, 0.62, 0.12, 0.02, col, col);
+  }
+  return uploadMesh(mesh);
+}
+function buildDock() {
+  const mesh = new Mesh();
+  const c = riverCenter(14), x = c + riverHalf(14) + 1.6;
+  const wood = [0.52, 0.38, 0.24], wood2 = [0.62, 0.46, 0.30];
+  for (let i = 0; i < 7; i++) mesh.bevelBox(x, 0.55, 20 - i * 1.9, 3.4, 0.22, 1.7, 0.06, i % 2 ? wood : wood2, wood2);
+  [[-1.4, 20], [1.4, 20], [-1.4, 9], [1.4, 9]].forEach(function (p) {
+    mesh.tube([x + p[0], -1.2, p[1]], [x + p[0], 0.7, p[1]], 0.16, [0.38, 0.28, 0.18], 7);
+  });
+  mesh.bevelBox(x + 0.8, 0.77, 12, 0.9, 0.8, 0.9, 0.1, [0.85, 0.42, 0.16], [0.92, 0.52, 0.22]);
+  mesh.torus(x - 1.5, 1.35, 17, 0.42, 0.13, [1.0, 0.45, 0.10], [0.97, 0.96, 0.92], 16, 7, 0);
+  return uploadMesh(mesh);
+}
+function buildRidges() {
+  const mesh = new Mesh();
+  const low = [0.30, 0.42, 0.38], high = [0.47, 0.56, 0.59];
+  [-1, 1].forEach(function (side) {
+    let prev = null;
+    for (let i = 0; i <= 34; i++) {
+      const z = 64 - i * 20;
+      const x = side * (116 + fbm(i * 0.35 + side * 9, side * 3) * 26);
+      const top = 32 + fbm(i * 0.30 + side * 5, 8) * 30;
+      const cur = { b: [x, -4, z], t: [x, top, z] };
+      if (prev) {
+        if (side > 0) mesh.quad(prev.b, prev.t, cur.t, cur.b, high);
+        else mesh.quad(prev.b, cur.b, cur.t, prev.t, high);
+      }
+      prev = cur;
+    }
+  });
+  let prevE = null;
+  for (let i = 0; i <= 32; i++) {
+    const x = -170 + i * (340 / 32);
+    const top = 36 + fbm(i * 0.32 + 21, 4) * 30;
+    const cur = { b: [x, -4, -652], t: [x, top, -652] };
+    if (prevE) mesh.quad(prevE.b, cur.b, cur.t, prevE.t, low);
+    prevE = cur;
+  }
+  return uploadMesh(mesh);
+}
+function buildReeds() {
+  const mesh = new Mesh();
+  const greens = [[0.18,0.48,0.24],[0.26,0.58,0.28],[0.14,0.42,0.26]];
+  const rnd = mulberry32(5150);
+  for (let i = 0; i < 7; i++) {
+    const a = i / 7 * Math.PI * 2, bx = Math.cos(a) * 0.34, bz = Math.sin(a) * 0.34;
+    const lean = 0.16 + rnd() * 0.30, h = 1.25 + rnd() * 0.75;
+    mesh.tube([bx, -0.15, bz], [bx + Math.cos(a) * lean, h, bz + Math.sin(a) * lean],
+      0.035, greens[i % 3], 5, 0.55);
+    if (i % 3 === 0)
+      mesh.ellipsoid(bx + Math.cos(a) * lean, h + 0.16, bz + Math.sin(a) * lean,
+        0.075, 0.22, 0.075, [0.42, 0.28, 0.16], 7, 5, 0.05, 900 + i, 0.4);
+  }
+  return uploadMesh(mesh);
+}
+function placeInstances(kind) {
+  const rnd = mulberry32(kind === "tree" ? 4242 : (kind === "bush" ? 777 : 999));
+  const out = [];
+  const target = kind === "tree" ? 230 : (kind === "bush" ? 170 : 150);
+  for (let i = 0; i < target; i++) {
+    const z = 42 - (i + 0.15 + rnd() * 0.7) * (652 / target);
+    const side = rnd() < 0.5 ? -1 : 1;
+    const c = riverCenter(z), half = riverHalf(z);
+    let start, step, maxDist;
+    if (kind === "tree") { start = half + 6 + rnd() * 10; step = 3; maxDist = half + 46; }
+    else if (kind === "bush") { start = half + 2.2 + rnd() * 6; step = 2; maxDist = half + 30; }
+    else { start = half + 0.7 + rnd() * 5; step = 1.6; maxDist = half + 26; }
+    let chosen = null, fallback = null;
+    for (let dist = start; dist <= maxDist; dist += step) {
+      const x = c + side * dist;
+      if (Math.abs(x) > 94) break;
+      const h = terrainH(x, z), e = 1.6;
+      const slope = Math.hypot(terrainH(x + e, z) - terrainH(x - e, z),
+                               terrainH(x, z + e) - terrainH(x, z - e)) / (2 * e);
+      if (!fallback || h > fallback.h) fallback = { x: x, h: h };
+      const ok = kind === "tree" ? (h >= 3.2 && slope <= 0.95)
+        : kind === "bush" ? (h >= 0.7 && slope <= 1.1) : (h >= -0.2);
+      if (ok) { chosen = { x: x, h: h }; break; }
+    }
+    const p = chosen || fallback;
+    const sink = kind === "tree" ? 0.32 : (kind === "bush" ? 0.18 : 0.22);
+    const sc = kind === "tree" ? 0.9 + rnd() * 0.9
+      : (kind === "bush" ? 0.8 + rnd() * 1.3 : 0.6 + rnd() * 2.1);
+    out.push(p.x, p.h - sink, z, sc);
+  }
+  return new Float32Array(out);
+}
+function placeReeds() {
+  const rnd = mulberry32(2468);
+  const out = [], target = 240;
+  for (let i = 0; i < target; i++) {
+    const z = 40 - (i + rnd() * 0.8) * (640 / target);
+    const side = i % 2 === 0 ? -1 : 1;
+    const x = riverCenter(z) + side * (riverHalf(z) + 0.25 + rnd() * 1.6);
+    out.push(x, terrainH(x, z) - 0.28, z, 0.8 + rnd() * 0.7);
+  }
+  return new Float32Array(out);
+}
+
+/* ---------- lancha ---------- */
+function buildBoat() {
+  const mesh = new Mesh();
+  const white = [0.96, 0.97, 0.96], teal = [0.04, 0.52, 0.56], darkTeal = [0.03, 0.32, 0.38];
+  const orange = [1.0, 0.48, 0.12], cream = [0.93, 0.88, 0.76], navy = [0.08, 0.16, 0.30];
+  const sections = [
+    [-3.55, 0.06, 1.08, 0.58], [-2.7, 0.88, 1.02, 0.02], [-1.3, 1.26, 0.96, -0.30],
+    [0.6, 1.36, 0.96, -0.34], [2.2, 1.31, 0.99, -0.27], [3.15, 1.23, 1.02, -0.04]
+  ];
+  function sectionPts(s) {
+    const z = s[0], w = s[1], deck = s[2], keel = s[3];
+    return [
+      [-w, deck, z], [-w, 0.64, z], [-w * 0.92, 0.20, z], [0, keel, z],
+      [w * 0.92, 0.20, z], [w, 0.64, z], [w, deck, z]
+    ];
+  }
+  const bandCols = [teal, white, darkTeal, darkTeal, white, teal];
+  for (let i = 0; i < sections.length - 1; i++) {
+    const a = sectionPts(sections[i]), b = sectionPts(sections[i + 1]);
+    for (let j = 0; j < 6; j++) mesh.quad(a[j], a[j + 1], b[j + 1], b[j], bandCols[j]);
+    const da = sections[i], db = sections[i + 1];
+    mesh.quad([-da[1] + 0.16, da[2] - 0.10, da[0]], [-db[1] + 0.16, db[2] - 0.10, db[0]],
+              [db[1] - 0.16, db[2] - 0.10, db[0]], [da[1] - 0.16, da[2] - 0.10, da[0]], cream);
+    mesh.tube([-da[1], da[2] + 0.03, da[0]], [-db[1], db[2] + 0.03, db[0]], 0.075, orange, 6);
+    mesh.tube([da[1], da[2] + 0.03, da[0]], [db[1], db[2] + 0.03, db[0]], 0.075, orange, 6);
+  }
+  const stern = sectionPts(sections[sections.length - 1]);
+  for (let j = 1; j < 6; j++) mesh.tri(stern[0], stern[j], stern[j + 1], white);
+  /* proa: almofada, trilho e cunho */
+  mesh.bevelBox(0, 0.92, -2.15, 1.25, 0.20, 1.15, 0.16, teal, [0.10, 0.62, 0.64]);
+  mesh.tube([-0.72, 1.12, -2.5], [-0.28, 1.38, -3.25], 0.045, [0.75, 0.78, 0.80], 6);
+  mesh.tube([0.72, 1.12, -2.5], [0.28, 1.38, -3.25], 0.045, [0.75, 0.78, 0.80], 6);
+  mesh.tube([-0.28, 1.38, -3.25], [0.28, 1.38, -3.25], 0.045, [0.75, 0.78, 0.80], 6);
+  /* console, para-brisa, volante */
+  mesh.bevelBox(0.42, 0.86, -0.55, 0.95, 0.78, 0.62, 0.14, white, cream);
+  mesh.bevelBox(0.42, 1.58, -0.62, 0.82, 0.14, 0.5, 0.06, navy, navy);
+  const glass = [0.35, 0.62, 0.72];
+  mesh.quad([-0.92, 1.42, -0.92], [0.92, 1.42, -0.92], [0.86, 2.08, -0.52], [-0.86, 2.08, -0.52], glass);
+  mesh.quad([0.92, 1.42, -0.92], [-0.92, 1.42, -0.92], [-0.86, 2.08, -0.52], [0.86, 2.08, -0.52], glass);
+  mesh.tube([-0.92, 1.42, -0.92], [-0.86, 2.08, -0.52], 0.05, navy, 6);
+  mesh.tube([0.92, 1.42, -0.92], [0.86, 2.08, -0.52], 0.05, navy, 6);
+  mesh.tube([-0.86, 2.08, -0.52], [0.86, 2.08, -0.52], 0.05, navy, 6);
+  mesh.torus(0.42, 1.52, -0.12, 0.27, 0.045, navy, navy, 18, 7, -0.5);
+  mesh.tube([0.42, 1.52, -0.12], [0.42, 1.30, -0.30], 0.04, [0.3, 0.3, 0.33], 6);
+  /* bancos */
+  mesh.bevelBox(-0.45, 0.86, 0.55, 0.85, 0.42, 0.75, 0.13, orange, [1.0, 0.58, 0.22]);
+  mesh.bevelBox(0.48, 0.86, 0.55, 0.85, 0.42, 0.75, 0.13, orange, [1.0, 0.58, 0.22]);
+  mesh.bevelBox(-0.45, 1.24, 0.95, 0.85, 0.62, 0.18, 0.08, orange, [1.0, 0.58, 0.22]);
+  mesh.bevelBox(0.48, 1.24, 0.95, 0.85, 0.62, 0.18, 0.08, orange, [1.0, 0.58, 0.22]);
+  mesh.bevelBox(0, 0.86, 2.25, 2.05, 0.42, 0.8, 0.15, teal, [0.10, 0.62, 0.64]);
+  mesh.bevelBox(0, 1.24, 2.66, 2.05, 0.6, 0.18, 0.08, teal, [0.10, 0.62, 0.64]);
+  /* piloto sentado */
+  mesh.ellipsoid(0.48, 1.72, 0.62, 0.34, 0.46, 0.30, [0.92, 0.30, 0.22], 10, 8, 0.05, 601, 0);
+  mesh.ellipsoid(0.48, 2.38, 0.58, 0.24, 0.27, 0.24, [0.78, 0.55, 0.40], 10, 8, 0.03, 607, 0);
+  mesh.ellipsoid(0.48, 2.56, 0.56, 0.27, 0.14, 0.27, navy, 10, 6, 0.03, 613, 0);
+  mesh.bevelBox(0.48, 2.50, 0.28, 0.44, 0.07, 0.30, 0.03, navy, navy);
+  mesh.tube([0.22, 1.95, 0.55], [0.34, 1.58, 0.02], 0.11, [0.78, 0.55, 0.40], 7);
+  mesh.tube([0.74, 1.95, 0.55], [0.58, 1.58, 0.02], 0.11, [0.78, 0.55, 0.40], 7);
+  mesh.tube([0.34, 1.30, 0.45], [0.36, 0.95, -0.05], 0.14, navy, 7);
+  mesh.tube([0.62, 1.30, 0.45], [0.64, 0.95, -0.05], 0.14, navy, 7);
+  /* salva-vidas, bandeira, motor de popa */
+  mesh.torus(-1.02, 1.55, 1.7, 0.36, 0.12, orange, white, 18, 8, 0);
+  mesh.tube([0, 1.0, 3.05], [0, 2.55, 3.18], 0.04, [0.75, 0.78, 0.80], 6);
+  mesh.tri([0, 2.55, 3.18], [0, 2.18, 3.15], [0.85, 2.38, 3.42], orange);
+  mesh.tri([0, 2.18, 3.15], [0, 2.55, 3.18], [0.85, 2.38, 3.42], orange);
+  mesh.bevelBox(0, 0.78, 3.52, 0.62, 0.95, 0.55, 0.16, [0.10, 0.12, 0.15], [0.18, 0.20, 0.24]);
+  mesh.bevelBox(0, 1.42, 3.50, 0.5, 0.16, 0.46, 0.06, orange, orange);
+  mesh.bevelBox(0, -0.15, 3.62, 0.16, 0.95, 0.30, 0.05, [0.14, 0.16, 0.19], [0.14, 0.16, 0.19]);
+  return uploadMesh(mesh);
+}
+function buildProp() {
+  const mesh = new Mesh();
+  const col = [0.72, 0.74, 0.76];
+  for (let i = 0; i < 3; i++) {
+    const a = i / 3 * Math.PI * 2;
+    mesh.ellipsoid(Math.cos(a) * 0.30, Math.sin(a) * 0.30, 0, 0.30, 0.13, 0.045, col, 8, 6, 0.04, 700 + i, 0);
+  }
+  mesh.ellipsoid(0, 0, 0.05, 0.13, 0.13, 0.16, [0.3, 0.3, 0.33], 8, 6, 0.03, 719, 0);
+  return uploadMesh(mesh);
+}
+function buildWake() {
+  const mesh = new Mesh();
+  const foam = [0.96, 0.99, 0.98];
+  mesh.tri([-0.9, 0, 3.2], [-3.4, 0, 17], [-0.4, 0, 17], foam);
+  mesh.tri([0.9, 0, 3.2], [0.4, 0, 17], [3.4, 0, 17], foam);
+  mesh.tri([-0.75, 0, 3.4], [0, 0, 11], [0.75, 0, 3.4], foam);
+  return uploadMesh(mesh);
+}
+
+/* ---------- partículas (spray e pólen, no máximo 4px) ---------- */
+const MAX_PARTICLES = 420;
+const particles = [];
+const particleData = new Float32Array(MAX_PARTICLES * 7);
+const particleBuffer = gl.createBuffer();
+let sprayAcc = 0;
+function spawnSpray(dt) {
+  sprayAcc += dt * (10 + speed * 3.2);
+  const rnd = Math.random;
+  while (sprayAcc >= 1 && particles.length < MAX_PARTICLES) {
+    sprayAcc -= 1;
+    const side = rnd() < 0.5 ? -1 : 1;
+    particles.push({
+      x: boatX + side * 1.05, y: 0.25, z: boatZ + 2.6 + rnd() * 1.4,
+      vx: side * (1.2 + rnd() * 2.2) + velX * 0.35, vy: 1.1 + rnd() * 2.0,
+      vz: speed * 0.32 + rnd() * 2, life: 0, maxLife: 0.55 + rnd() * 0.5,
+      size: 1.6 + rnd() * 2.2, col: [0.96, 0.99, 0.98]
+    });
+  }
+  if (particles.length < MAX_PARTICLES && rnd() < dt * 6) {
+    particles.push({
+      x: boatX + (rnd() - 0.5) * 44, y: 1 + rnd() * 7, z: boatZ - rnd() * 70,
+      vx: 0.5, vy: 0.12, vz: 0.4, life: 0, maxLife: 4,
+      size: 1.1, col: [1.0, 0.92, 0.62]
+    });
+  }
+}
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt;
+    if (p.life >= p.maxLife) { particles.splice(i, 1); continue; }
+    p.vy -= 5.5 * dt;
+    p.x += p.vx * dt; p.y = Math.max(0.06, p.y + p.vy * dt); p.z += p.vz * dt;
+  }
+}
+
+/* ---------- desenho ---------- */
+const terrainMesh = buildTerrain();
+const waterMesh = buildWater();
+const skyMesh = buildSky();
+const treeMesh = buildTree();
+const rockMesh = buildRock();
+const bushMesh = buildBush();
+const shadowMesh = buildShadowDisc();
+const cloudMesh = buildClouds();
+const ridgeMesh = buildRidges();
+const reedMesh = buildReeds();
+const gateMesh = buildGate();
+const archMesh = buildArch();
+const dockMesh = buildDock();
+const boatMesh = buildBoat();
+const propMesh = buildProp();
+const wakeMesh = buildWake();
+const treeInstances = placeInstances("tree");
+const bushInstances = placeInstances("bush");
+const rockInstances = placeInstances("rock");
+const reedInstances = placeReeds();
+const treeShadowInstances = (function () {
+  const out = new Float32Array(treeInstances.length);
+  for (let i = 0; i < treeInstances.length; i += 4) {
+    out[i] = treeInstances[i] + 0.9; out[i + 1] = treeInstances[i + 1] + 0.22;
+    out[i + 2] = treeInstances[i + 2] + 1.35; out[i + 3] = treeInstances[i + 3] * 2.1;
+  }
+  return out;
+})();
+const instanceBuffer = gl.createBuffer();
+
+let viewMat = IDENTITY, projMat = IDENTITY, camPos = [0, 9, 26];
+let camRight = [1, 0, 0], camUp = [0, 1, 0], camFwd = [0, 0, -1];
+let aspect = 1, tanHalfFov = 0.62, elapsed = 0, pixelRatio = 1;
+
+function bindMesh(mesh) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.pos);
+  gl.enableVertexAttribArray(P.aPos); gl.vertexAttribPointer(P.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.norm);
+  gl.enableVertexAttribArray(P.aNorm); gl.vertexAttribPointer(P.aNorm, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.col);
+  gl.enableVertexAttribArray(P.aCol); gl.vertexAttribPointer(P.aCol, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.aux);
+  gl.enableVertexAttribArray(P.aAux); gl.vertexAttribPointer(P.aAux, 1, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idx);
+}
+function setCommon(mode, alpha, shine, fogScale, tint) {
+  gl.uniform1f(P.uMode, mode);
+  gl.uniform1f(P.uAlpha, alpha);
+  gl.uniform1f(P.uShine, shine);
+  gl.uniform1f(P.uFogScale, fogScale);
+  gl.uniform3fv(P.uTint, tint || [1, 1, 1]);
+}
+function drawMesh(mesh, model, mode, alpha, shine, fogScale, tint) {
+  gl.uniform1f(P.uInstanced, 0);
+  if (P.aInst >= 0) { gl.disableVertexAttribArray(P.aInst); gl.vertexAttrib4f(P.aInst, 0, 0, 0, 1); }
+  gl.uniformMatrix4fv(P.uModel, false, model);
+  setCommon(mode, alpha, shine, fogScale, tint);
+  bindMesh(mesh);
+  gl.drawElements(gl.TRIANGLES, mesh.idxCount, mesh.idxGL, 0);
+}
+function drawInstanced(mesh, instances, alpha, shine) {
+  const count = instances.length / 4;
+  bindMesh(mesh);
+  setCommon(0, alpha, shine, 1, null);
+  if (instExt && P.aInst >= 0) {
+    gl.uniform1f(P.uInstanced, 1);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, instances, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(P.aInst);
+    gl.vertexAttribPointer(P.aInst, 4, gl.FLOAT, false, 0, 0);
+    instExt.vertexAttribDivisorANGLE(P.aInst, 1);
+    instExt.drawElementsInstancedANGLE(gl.TRIANGLES, mesh.idxCount, mesh.idxGL, 0, count);
+    instExt.vertexAttribDivisorANGLE(P.aInst, 0);
+    gl.disableVertexAttribArray(P.aInst);
+  } else {
+    gl.uniform1f(P.uInstanced, 0);
+    if (P.aInst >= 0) gl.vertexAttrib4f(P.aInst, 0, 0, 0, 1);
+    for (let i = 0; i < count; i++) {
+      const x = instances[i*4], y = instances[i*4+1], z = instances[i*4+2], s = instances[i*4+3];
+      gl.uniformMatrix4fv(P.uModel, false, matModel(x, y, z, x * 0.37 + z * 0.53, 0, 0, s));
+      gl.drawElements(gl.TRIANGLES, mesh.idxCount, mesh.idxGL, 0);
+    }
+  }
+}
+function drawParticles() {
+  if (!particles.length) return;
+  const n = Math.min(particles.length, MAX_PARTICLES);
+  for (let i = 0; i < n; i++) {
+    const p = particles[i], o = i * 7;
+    particleData[o] = p.x; particleData[o+1] = p.y; particleData[o+2] = p.z;
+    particleData[o+3] = p.col[0]; particleData[o+4] = p.col[1]; particleData[o+5] = p.col[2];
+    particleData[o+6] = p.size * (1 - p.life / p.maxLife * 0.4);
+  }
+  gl.uniform1f(P.uInstanced, 0);
+  if (P.aInst >= 0) { gl.disableVertexAttribArray(P.aInst); gl.vertexAttrib4f(P.aInst, 0, 0, 0, 1); }
+  gl.uniformMatrix4fv(P.uModel, false, IDENTITY);
+  setCommon(3, 0.9, 0, 1, null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, particleBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, particleData.subarray(0, n * 7), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(P.aPos); gl.vertexAttribPointer(P.aPos, 3, gl.FLOAT, false, 28, 0);
+  gl.disableVertexAttribArray(P.aNorm); gl.vertexAttrib3f(P.aNorm, 0, 1, 0);
+  gl.enableVertexAttribArray(P.aCol); gl.vertexAttribPointer(P.aCol, 3, gl.FLOAT, false, 28, 12);
+  gl.enableVertexAttribArray(P.aAux); gl.vertexAttribPointer(P.aAux, 1, gl.FLOAT, false, 28, 24);
+  gl.drawArrays(gl.POINTS, 0, n);
+  gl.disableVertexAttribArray(P.aPos); gl.disableVertexAttribArray(P.aCol); gl.disableVertexAttribArray(P.aAux);
+}
+
+/* ---------- HUD e entrada ---------- */
+const el = {};
+["hudSpeed","hudTime","hudGates","hudScore","hudHull","hullFill","msg","msgTitle","msgText"]
+  .forEach(function (id) { el[id] = document.getElementById(id); });
+let lastHud = "";
+function updateHud() {
+  const key = [Math.round(speed * 3.6), Math.ceil(timeLeft), gatesHit, score, Math.round(hull), gameState].join("|");
+  if (key === lastHud) return;
+  lastHud = key;
+  el.hudSpeed.textContent = Math.round(speed * 3.6) + " km/h";
+  el.hudTime.textContent = Math.ceil(timeLeft) + " s";
+  el.hudGates.textContent = gatesHit + "/" + gates.length;
+  el.hudScore.textContent = String(score);
+  el.hudHull.textContent = Math.round(hull) + "%";
+  el.hullFill.style.width = hull + "%";
+  el.hullFill.style.background = hull > 45 ? "#ffb340" : "#ff5340";
+  if (gameState === "vitoria") {
+    el.msgTitle.textContent = "Você chegou! 🏁";
+    el.msgText.textContent = "Meta cruzada com " + gatesHit + " de " + gates.length +
+      " arcos, casco em " + Math.round(hull) + "% e " + score + " pontos.";
+    el.msg.style.display = "block";
+  } else if (gameState === "derrota") {
+    el.msgTitle.textContent = endReason === "tempo" ? "O tempo acabou" : "O casco rachou";
+    el.msgText.textContent = (endReason === "tempo"
+      ? "A correnteza venceu desta vez. Acelere nos trechos retos e pegue os arcos, que dão +3 s."
+      : "Bater nas falésias e nas rochas cobra caro. freie antes das curvas e mire o meio do rio.") +
+      " Pontos: " + score + ".";
+    el.msg.style.display = "block";
+  } else el.msg.style.display = "none";
+}
+function bindInput() {
+  const keyMap = {
+    ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right",
+    ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down"
+  };
+  window.addEventListener("keydown", function (e) {
+    if (e.repeat) { if (keyMap[e.code]) e.preventDefault(); return; }
+    if (keyMap[e.code]) { keys[keyMap[e.code]] = true; e.preventDefault(); }
+    if (e.code === "KeyR" || (e.code === "Enter" && gameState !== "jogando")) resetGame();
+  });
+  window.addEventListener("keyup", function (e) {
+    if (keyMap[e.code]) { keys[keyMap[e.code]] = false; e.preventDefault(); }
+  });
+  const clearKeys = function () { for (const k in keys) keys[k] = false; };
+  window.addEventListener("blur", clearKeys);
+  document.addEventListener("visibilitychange", function () { if (document.hidden) clearKeys(); });
+  function hold(id, prop) {
+    const b = document.getElementById(id);
+    const on = function (e) { keys[prop] = true; e.preventDefault(); };
+    const off = function (e) { keys[prop] = false; e.preventDefault(); };
+    b.addEventListener("pointerdown", on);
+    b.addEventListener("pointerup", off);
+    b.addEventListener("pointerleave", off);
+    b.addEventListener("pointercancel", off);
+    b.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  }
+  hold("btnLeft", "left"); hold("btnRight", "right");
+  hold("btnGas", "up"); hold("btnBrake", "down");
+  document.getElementById("restartBtn").addEventListener("click", function () { resetGame(); });
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  pixelRatio = dpr;
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  aspect = canvas.width / Math.max(1, canvas.height);
+  const fov = aspect < 0.8 ? 1.25 : 1.08;
+  tanHalfFov = Math.tan(fov / 2);
+  projMat = matPerspective(fov, aspect, 0.5, 900);
+}
+window.addEventListener("resize", resize);
+
+/* ---------- laço principal ---------- */
+let camX = riverCenter(8), lastT = 0, propSpin = 0;
+function frame(tms) {
+  requestAnimationFrame(frame);
+  const t = tms / 1000;
+  let dt = Math.min(0.05, Math.max(0, t - (lastT || t)));
+  lastT = t;
+  if (document.hidden) return;
+  elapsed += dt;
+  const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
+  for (let i = 0; i < steps; i++) stepGame(dt / steps);
+  if (gameState === "jogando") spawnSpray(dt);
+  updateParticles(dt);
+  propSpin += dt * (4 + speed * 1.6);
+
+  const targetCamX = riverCenter(boatZ + 6) * 0.45 + boatX * 0.55;
+  camX += (targetCamX - camX) * Math.min(1, dt * 3.2);
+  camPos = [camX, 8.6 + speed * 0.045, boatZ + 17.5];
+  const look = [boatX * 0.82 + riverCenter(boatZ - 24) * 0.18, 1.6, boatZ - 20];
+  viewMat = matLookAt(camPos, look, [0, 1, 0]);
+  let fx = look[0] - camPos[0], fy = look[1] - camPos[1], fz = look[2] - camPos[2];
+  const fl = Math.hypot(fx, fy, fz); fx /= fl; fy /= fl; fz /= fl;
+  camFwd = [fx, fy, fz];
+  let rx = -fz, rz = fx; const rl = Math.hypot(rx, rz) || 1; rx /= rl; rz /= rl;
+  camRight = [rx, 0, rz];
+  camUp = [camRight[1] * fz - camRight[2] * fy, camRight[2] * fx - camRight[0] * fz, camRight[0] * fy - camRight[1] * fx];
+
+  gl.clearColor(0.62, 0.80, 0.88, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+  gl.frontFace(gl.CCW);
+  gl.disable(gl.BLEND);
+  gl.useProgram(P.prog);
+  gl.uniformMatrix4fv(P.uProj, false, projMat);
+  gl.uniformMatrix4fv(P.uView, false, viewMat);
+  gl.uniform1f(P.uTime, elapsed);
+  gl.uniform3fv(P.uCam, camPos);
+  gl.uniform3fv(P.uSun, SUN);
+  gl.uniform3fv(P.uCamRight, camRight);
+  gl.uniform3fv(P.uCamUp, camUp);
+  gl.uniform3fv(P.uCamFwd, camFwd);
+  gl.uniform1f(P.uTan, tanHalfFov);
+  gl.uniform1f(P.uAspect, aspect);
+  gl.uniform1f(P.uPixelRatio, pixelRatio);
+
+  gl.depthMask(false);
+  drawMesh(skyMesh, IDENTITY, 2, 1, 0, 1, null);
+  gl.depthMask(true);
+
+  drawMesh(terrainMesh, IDENTITY, 0, 1, 0.03, 1, null);
+  drawMesh(waterMesh, IDENTITY, 1, 1, 0, 1, null);
+  drawMesh(ridgeMesh, IDENTITY, 0, 1, 0, 0.55, null);
+  drawMesh(cloudMesh, matModel(Math.sin(elapsed * 0.008) * 14, 0, 0, 0, 0, 0, 1), 0, 1, 0, 0.30, null);
+  drawMesh(archMesh, IDENTITY, 0, 1, 0.10, 1, null);
+  drawMesh(dockMesh, IDENTITY, 0, 1, 0.06, 1, null);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  drawInstanced(shadowMesh, treeShadowInstances, 0.22, 0);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  drawInstanced(rockMesh, rockInstances, 1, 0.05);
+  drawInstanced(bushMesh, bushInstances, 1, 0.02);
+  drawInstanced(reedMesh, reedInstances, 1, 0.02);
+  drawInstanced(treeMesh, treeInstances, 1, 0.02);
+  for (let i = 0; i < rocks.length; i++) {
+    const rk = rocks[i];
+    drawMesh(rockMesh, matModel(rk.x, -0.55, rk.z, i * 1.7, 0, 0, rk.r), 0, 1, 0.12, 1, null);
+  }
+  for (let i = 0; i < gates.length; i++) {
+    const g = gates[i];
+    if (g.taken || g.missed) continue;
+    const isNext = i === gateIndex;
+    const bob = Math.sin(elapsed * 2 + i * 1.3) * 0.14;
+    const s = isNext ? 1 + Math.sin(elapsed * 4) * 0.035 : 1;
+    drawMesh(gateMesh, matModel(g.x, bob, g.z, 0, 0, Math.sin(elapsed * 1.4 + i) * 0.03, s),
+      0, 1, 0.25, 1, isNext ? [1.12, 1.05, 0.95] : [0.82, 0.82, 0.82]);
+  }
+
+  const bobY = 0.22 + Math.sin(bobPhase) * 0.07 + speed * 0.006;
+  const boatMat = matModel(boatX, bobY, boatZ, yaw, pitch, roll, 1);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  const shadowMat = matModel(boatX + 0.55, 0.07, boatZ + 0.85, yaw, 0, 0, 1);
+  shadowMat[0] *= 1.9; shadowMat[1] *= 1.9; shadowMat[2] *= 1.9;
+  shadowMat[8] *= 4.1; shadowMat[9] *= 4.1; shadowMat[10] *= 4.1;
+  drawMesh(shadowMesh, shadowMat, 0, 0.34, 0, 1, null);
+  const wakeScale = 0.55 + speed / MAX_SPEED * 0.75;
+  drawMesh(wakeMesh, matModel(boatX, 0.09, boatZ, yaw, 0, 0, wakeScale), 0, 0.30, 0, 1, null);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+  drawMesh(boatMesh, boatMat, 0, 1, 0.42, 1, null);
+  const propMat = matMul(boatMat, matModel(0, -0.38, 3.82, 0, 0, propSpin, 1));
+  drawMesh(propMesh, propMat, 0, 1, 0.5, 1, null);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  drawParticles();
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+
+  updateHud();
+}
+resetGame();
+bindInput();
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

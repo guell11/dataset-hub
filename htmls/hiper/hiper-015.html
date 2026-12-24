@@ -1,0 +1,803 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incenso aceso — cena PBR 3D em WebGL puro</title>
+<style>
+  /* Página mínima: o canvas ocupa tudo, o HUD é um bloco sólido opaco no
+     canto (sem pílula, sem transparência, sem virar painel de controle). */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #070708; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+          touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 16px; left: 16px; z-index: 2; pointer-events: none;
+    max-width: min(300px, calc(100vw - 32px));
+    background: #101014; color: #ece5d8;
+    border: 1px solid #2e2e36; border-radius: 10px;
+    padding: 12px 14px 11px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 19px; font-weight: 600; letter-spacing: 0.01em; }
+  #hud p { margin: 0; font-size: 12.5px; line-height: 1.45; color: #b9b2a4; }
+  #hud .dica { margin-top: 7px; font-size: 11.5px; color: #8d8778; }
+  @media (max-width: 560px) {
+    #hud { top: 10px; left: 10px; padding: 9px 11px 8px; max-width: min(230px, calc(100vw - 20px)); }
+    #hud h1 { font-size: 16px; }
+    #hud p { font-size: 11.5px; }
+    #hud .dica { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Cena 3D hiper-realista: vareta de incenso acesa num prato de cerâmica escura sobre mesa de madeira, fumaça volumétrica subindo e atravessando um feixe de luz de janela, em quarto escuro. Arraste para orbitar."></canvas>
+<div id="hud">
+  <h1>Incenso aceso</h1>
+  <p>cerâmica escura · latão · cinza · fumaça volumétrica</p>
+  <p class="dica">arraste para orbitar · role para aproximar</p>
+</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Incenso aceso — cena PBR 3D de verdade, WebGL puro e offline.
+   Geometria por raymarching de SDF (prato de cerâmica, suporte de
+   latão, vareta inclinada, trecho de cinza, brasa, mesa de madeira,
+   parede e moldura), materiais com roughness variando na superfície,
+   BRDF GGX + Smith + Fresnel de Schlick com F0 por material, ambiente
+   procedural com janela de borda definida (a reflexão tem aresta, não
+   é borrão branco), sombra de contato dura marchada em direção à luz,
+   ACES sem bloom estourado e fumaça volumétrica marchada em camadas
+   ao longo do raio, com o feixe da janela atravessando a coluna.
+   Sem biblioteca, sem imagem externa, sem fonte externa.
+   ===================================================================== */
+
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+if (!gl) {
+  document.getElementById("hud").querySelector("p").textContent =
+    "Este navegador não liberou WebGL, então a cena não pôde ser desenhada.";
+  throw new Error("WebGL indisponível");
+}
+
+const VERT = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}`;
+
+/* ------------------------- fragment shader ------------------------- */
+const FRAG = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2  uResolucao;
+uniform float uTempo;
+uniform float uAzimute;
+uniform float uElevacao;
+uniform float uDistancia;
+
+/* ---- constantes de cena: os mesmos nomes citados no planejamento ---- */
+const vec3  PONTA     = vec3(0.40, 1.70, 0.00);
+const vec3  BASE_VARETA = vec3(-0.30, 0.30, 0.12);
+const vec3  DIR_LUZ   = normalize(vec3(-0.72, 0.60, 0.34));
+const vec3  COR_LUZ   = vec3(2.70, 2.18, 1.52);
+const vec3  COR_PREENCHIMENTO = vec3(0.10, 0.13, 0.19);
+const float EXPOSICAO = 1.10;
+const float RUG_CERAMICA_BASE = 0.30;
+const float RUG_LATAO_BASE    = 0.30;
+const vec3  F0_LATAO = vec3(0.83, 0.62, 0.30);
+const float RUG_CINZA = 0.95;
+const float SIGMA_FUMACA = 2.2;
+
+/* ================= ruído procedural (sem textura externa) ================= */
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+float ruido3(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float n000 = hash13(i);
+  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+  return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+             mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+}
+float fbm3(vec3 p) {
+  float v = 0.0;
+  float a = 0.55;
+  for (int i = 0; i < 3; i++) {
+    v += a * ruido3(p);
+    p = p * 2.13 + vec3(7.7, 3.1, 5.3);
+    a *= 0.5;
+  }
+  return v;
+}
+float fbm2(vec2 p) { return fbm3(vec3(p, 4.7)); }
+
+/* ================= primitivas SDF ================= */
+float sdEsfera(vec3 p, float r) { return length(p) - r; }
+float sdCapsula(vec3 p, vec3 a, vec3 b, float r) {
+  vec3 pa = p - a;
+  vec3 ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h) - r;
+}
+float sdCilindroY(vec3 p, float r, float meiaAltura) {
+  vec2 d = vec2(length(p.xz) - r, abs(p.y) - meiaAltura);
+  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+}
+float sdToro(vec3 p, float raioMaior, float raioMenor) {
+  vec2 q = vec2(length(p.xz) - raioMaior, p.y);
+  return length(q) - raioMenor;
+}
+float sdCaixa(vec3 p, vec3 b) {
+  vec3 q = abs(p) - b;
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+float sdCaixaRedonda(vec3 p, vec3 b, float r) {
+  vec3 q = abs(p) - b;
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+vec2 unir(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+
+/* ================= cena: geometria + id de material =================
+   ids: 0 mesa de madeira · 1 prato de cerâmica · 2 suporte de latão
+        3 vareta (bambu + massa) · 4 cinza da vareta · 5 brasa
+        6 parede · 7 moldura/rodapé · 8 cinza caída no prato
+        9 caixa de fósforos · 10 palito de fósforo                     */
+vec2 mapa(vec3 p) {
+  vec2 res = vec2(p.y, 0.0);
+  res = unir(res, vec2(p.z + 2.45, 6.0));
+
+  /* prato de cerâmica: base, fundo interno e borda em toro achatado */
+  res = unir(res, vec2(sdCilindroY(p - vec3(0.0, 0.07, 0.0), 0.80, 0.07), 1.0));
+  res = unir(res, vec2(sdCilindroY(p - vec3(0.0, 0.145, 0.0), 1.00, 0.05), 1.0));
+  vec3 qb = p - vec3(0.0, 0.19, 0.0);
+  qb.y *= 1.5;
+  res = unir(res, vec2(sdToro(qb, 1.0, 0.115) / 1.5, 1.0));
+
+  /* suporte de latão: cilindro + cúpula achatada, deslocado do centro */
+  res = unir(res, vec2(sdCilindroY(p - vec3(-0.30, 0.245, 0.12), 0.175, 0.075), 2.0));
+  vec3 qc = p - vec3(-0.30, 0.30, 0.12);
+  qc.y *= 1.9;
+  res = unir(res, vec2(sdEsfera(qc, 0.165) / 1.9, 2.0));
+
+  /* vareta inclinada: bambu fino embaixo, massa mais grossa em cima,
+     trecho de cinza e a brasa na ponta — cápsulas encadeadas */
+  vec3 dirVareta = normalize(PONTA - BASE_VARETA);
+  vec3 p35 = mix(BASE_VARETA, PONTA, 0.35);
+  vec3 p84 = mix(BASE_VARETA, PONTA, 0.80);
+  vec3 p965 = mix(BASE_VARETA, PONTA, 0.972);
+  res = unir(res, vec2(sdCapsula(p, BASE_VARETA, PONTA, 0.026), 3.0));
+  res = unir(res, vec2(sdCapsula(p, p35, PONTA, 0.038), 3.0));
+  res = unir(res, vec2(sdCapsula(p, p84, p965, 0.043), 4.0));
+  res = unir(res, vec2(sdCapsula(p, p965, PONTA + dirVareta * 0.03, 0.041), 5.0));
+
+  /* cinza caída: montinhos achatados e um fio de cinza quebrado no prato */
+  vec3 qa = p - vec3(0.46, 0.175, 0.36); qa.y *= 3.2;
+  float dqa = sdEsfera(qa, 0.17) / 3.2;
+  if (dqa < 0.16) dqa -= (ruido3(p * 24.0) - 0.5) * 0.035;
+  res = unir(res, vec2(dqa, 8.0));
+  vec3 qd = p - vec3(-0.04, 0.175, -0.46); qd.y *= 3.4;
+  float dqd = sdEsfera(qd, 0.13) / 3.4;
+  if (dqd < 0.16) dqd -= (ruido3(p * 24.0 + 9.0) - 0.5) * 0.03;
+  res = unir(res, vec2(dqd, 8.0));
+  res = unir(res, vec2(sdCapsula(p, vec3(0.12, 0.20, 0.52), vec3(0.44, 0.205, 0.40), 0.028), 8.0));
+  res = unir(res, vec2(sdCapsula(p, vec3(0.44, 0.205, 0.40), vec3(0.62, 0.20, 0.52), 0.024), 8.0));
+
+  /* segunda vareta apagada, deitada na mesa à direita do prato */
+  res = unir(res, vec2(sdCapsula(p, vec3(1.28, 0.035, 0.72), vec3(2.05, 0.035, 0.18), 0.032), 3.0));
+  res = unir(res, vec2(sdCapsula(p, vec3(1.62, 0.04, 0.47), vec3(2.05, 0.04, 0.18), 0.044), 3.0));
+
+  /* caixa de fósforos à esquerda, levemente girada (rotação em XZ) */
+  float ca = cos(0.42), sa = sin(0.42);
+  vec3 pr = p - vec3(-1.52, 0.085, 0.55);
+  pr = vec3(ca * pr.x - sa * pr.z, pr.y, sa * pr.x + ca * pr.z);
+  res = unir(res, vec2(sdCaixaRedonda(pr, vec3(0.34, 0.085, 0.23), 0.02), 9.0));
+  res = unir(res, vec2(sdCapsula(p, vec3(-1.15, 0.025, 1.02), vec3(-0.72, 0.025, 0.88), 0.02), 10.0));
+  res = unir(res, vec2(sdCapsula(p, vec3(-1.08, 0.025, 1.14), vec3(-0.68, 0.025, 1.06), 0.02), 10.0));
+
+  /* moldura na parede (quadro escuro à direita) + rodapé: profundidade */
+  vec3 qm = p - vec3(2.05, 2.55, -2.42);
+  float moldura = sdCaixa(qm, vec3(0.58, 0.78, 0.035));
+  moldura = max(moldura, -sdCaixa(qm - vec3(0.0, 0.0, 0.02), vec3(0.46, 0.64, 0.05)));
+  res = unir(res, vec2(moldura, 7.0));
+  res = unir(res, vec2(sdCaixa(p - vec3(2.05, 2.55, -2.44), vec3(0.46, 0.64, 0.015)), 6.0));
+  res = unir(res, vec2(sdCaixa(p - vec3(0.0, 0.09, -2.42), vec3(4.5, 0.09, 0.035)), 7.0));
+  return res;
+}
+
+vec3 normalDe(vec3 p) {
+  vec2 e = vec2(0.0016, 0.0);
+  float d = mapa(p).x;
+  return normalize(vec3(
+    mapa(p + e.xyy).x - d,
+    mapa(p + e.yxy).x - d,
+    mapa(p + e.yyx).x - d));
+}
+
+/* sombra marchada rumo à janela: penumbra curta = contato duro na base */
+float sombraDura(vec3 p, vec3 dirLuz) {
+  float res = 1.0;
+  float t = 0.03;
+  for (int i = 0; i < 28; i++) {
+    float h = mapa(p + dirLuz * t).x;
+    if (h < 0.0015) return 0.0;
+    res = min(res, 22.0 * h / t);
+    t += clamp(h, 0.02, 0.22);
+    if (t > 4.5) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+
+/* oclusão ambiente por amostras ao longo da normal (escurece frestas) */
+float oclusao(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float escala = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float h = 0.02 + 0.055 * float(i);
+    float d = mapa(p + n * h).x;
+    occ += (h - d) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 2.4 * occ, 0.0, 1.0);
+}
+
+/* ================= materiais: albedo/roughness/metal/emissão =================
+   Roughness NUNCA é constante chapada: varia com craquelê, pátina,
+   grão, risco, poeira e veio — é isso que separa material de plástico. */
+void material(vec3 p, float id,
+              out vec3 albedo, out float rugosidade, out float metal,
+              out vec3 emissao, out float verniz) {
+  albedo = vec3(0.5); rugosidade = 0.6; metal = 0.0;
+  emissao = vec3(0.0); verniz = 0.0;
+
+  if (id < 0.5) {
+    /* mesa de madeira escura: tábuas, veio anisotrópico, risco e poeira */
+    float tabua = floor((p.z + 4.0) / 0.92);
+    float tomTabua = 0.82 + 0.36 * hash13(vec3(tabua, 3.0, 9.0));
+    float veio = fbm2(vec2(p.x * 2.2, p.z * 26.0 + fbm2(p.xz * 1.4) * 3.0));
+    float veioFino = ruido3(vec3(p.x * 6.0, 0.0, p.z * 90.0));
+    albedo = mix(vec3(0.068, 0.041, 0.025), vec3(0.140, 0.088, 0.052),
+                 clamp(veio * 0.85 + veioFino * 0.30, 0.0, 1.0)) * tomTabua;
+    float junta = (1.0 - smoothstep(0.0, 0.012, abs(fract((p.z + 4.0) / 0.92) - 0.5) * 0.92 - 0.44));
+    albedo *= 1.0 - junta * 0.55;
+    float risco = smoothstep(0.92, 1.0, ruido3(vec3(p.x * 3.0, p.z * 140.0, 8.0)));
+    float poeira = fbm2(p.xz * 3.5 + 11.0);
+    rugosidade = clamp(0.48 + veio * 0.24 + risco * 0.22 + poeira * 0.14, 0.34, 0.78);
+  } else if (id < 1.5) {
+    /* cerâmica escura esmaltada: craquelê fino, manchas de queima,
+       poeira de cinza no fundo interno, verniz por cima do esmalte */
+    float craquele = smoothstep(0.46, 0.5, abs(fbm3(p * 14.0) - 0.5));
+    float mancha = fbm3(p * 2.6 + 5.0);
+    albedo = mix(vec3(0.027, 0.037, 0.037), vec3(0.050, 0.064, 0.061), mancha);
+    albedo *= 0.82 + craquele * 0.30;
+    float poeiraCinza = smoothstep(0.42, 0.80, fbm2(p.xz * 11.0 + 21.0))
+                      * (1.0 - smoothstep(0.18, 0.30, p.y));
+    albedo = mix(albedo, vec3(0.30, 0.29, 0.27), poeiraCinza * 0.16);
+    rugosidade = clamp(RUG_CERAMICA_BASE + craquele * 0.16 + mancha * 0.14
+                       + poeiraCinza * 0.38, 0.14, 0.62);
+    verniz = 0.40;
+  } else if (id < 2.5) {
+    /* latão: F0 colorido, escovado circular, pátina esverdeada nas frestas */
+    float angulo = atan(p.z - 0.12, p.x + 0.30);
+    float escovado = ruido3(vec3(angulo * 22.0, p.y * 160.0, 2.0));
+    float patina = smoothstep(0.58, 0.85, fbm3(p * 9.0 + 13.0));
+    albedo = mix(F0_LATAO, vec3(0.22, 0.38, 0.30), patina * 0.55);
+    albedo *= 0.88 + escovado * 0.20;
+    metal = 1.0 - patina * 0.65;
+    rugosidade = clamp(RUG_LATAO_BASE + escovado * 0.16 + patina * 0.48, 0.22, 0.88);
+  } else if (id < 3.5) {
+    /* vareta: bambu claro embaixo, massa de incenso granulada em cima;
+       a fronteira vem da projeção do ponto no eixo da vareta */
+    vec3 eixo = PONTA - BASE_VARETA;
+    float aoLongo = clamp(dot(p - BASE_VARETA, eixo) / dot(eixo, eixo), 0.0, 1.0);
+    float grao = ruido3(p * 90.0);
+    float fibra = ruido3(vec3(p.x * 30.0, p.y * 6.0, p.z * 30.0));
+    vec3 bambu = mix(vec3(0.42, 0.31, 0.17), vec3(0.55, 0.42, 0.24), fibra);
+    vec3 massa = mix(vec3(0.085, 0.055, 0.038), vec3(0.16, 0.105, 0.07), grao);
+    float ehMassa = smoothstep(0.33, 0.40, aoLongo);
+    ehMassa = max(ehMassa, smoothstep(0.55, 0.75, fbm3(p * 3.0 + 31.0))
+                           * step(1.1, p.x) * step(p.y, 0.12));
+    albedo = mix(bambu, massa, ehMassa);
+    rugosidade = clamp(mix(0.62, 0.88, ehMassa) + grao * 0.10, 0.5, 0.97);
+  } else if (id < 4.5) {
+    /* cinza da vareta: cinzenta, rachada, avermelhando perto da brasa */
+    float rachadura = smoothstep(0.47, 0.5, abs(fbm3(p * 26.0) - 0.5));
+    float grao = ruido3(p * 120.0);
+    albedo = mix(vec3(0.16, 0.15, 0.14), vec3(0.42, 0.40, 0.38), grao);
+    albedo *= 0.55 + rachadura * 0.55;
+    float calor = (1.0 - smoothstep(0.02, 0.30, distance(p, PONTA)));
+    emissao = vec3(0.85, 0.22, 0.03) * calor * calor * (0.35 + 0.65 * rachadura)
+            * (0.8 + 0.2 * sin(uTempo * 2.1));
+    rugosidade = RUG_CINZA;
+  } else if (id < 5.5) {
+    /* brasa: emissão contida (sem bloom estourado), crosta escura por
+       cima, pulso lento de oxigênio — brilha, não vira bola de luz */
+    float crosta = smoothstep(0.35, 0.75, fbm3(p * 34.0 + 7.0));
+    float pulso = 0.82 + 0.18 * sin(uTempo * 1.7 + sin(uTempo * 0.43) * 2.0);
+    albedo = vec3(0.05, 0.035, 0.03);
+    emissao = mix(vec3(2.0, 0.30, 0.035), vec3(0.80, 0.10, 0.012), crosta) * pulso;
+    rugosidade = 0.92;
+  } else if (id < 6.5) {
+    /* parede: reboco escuro quase preto, mancha e grão — contraste real,
+       nada de parede branca lavada atrás da fumaça */
+    float mancha = fbm2(p.xy * 0.9 + 3.0);
+    float grao = ruido3(p * 60.0);
+    albedo = mix(vec3(0.016, 0.015, 0.015), vec3(0.032, 0.029, 0.026), mancha);
+    albedo *= 0.9 + grao * 0.2;
+    if (p.z < -2.40 && abs(p.x - 2.05) < 0.46 && abs(p.y - 2.55) < 0.64) {
+      float ceu = smoothstep(1.7, 3.2, p.y);
+      albedo = mix(vec3(0.035, 0.04, 0.045), vec3(0.10, 0.13, 0.16), ceu);
+      albedo *= 0.75 + 0.5 * fbm2(p.xy * 2.2 + 9.0);
+    }
+    rugosidade = clamp(0.90 + grao * 0.08, 0.85, 0.99);
+  } else if (id < 7.5) {
+    /* moldura e rodapé: madeira quase preta, veio fino, leve verniz */
+    float veio = ruido3(vec3(p.x * 40.0, p.y * 4.0, p.z * 40.0));
+    albedo = mix(vec3(0.035, 0.026, 0.02), vec3(0.075, 0.055, 0.04), veio);
+    rugosidade = clamp(0.42 + veio * 0.25, 0.36, 0.72);
+    verniz = 0.35;
+  } else if (id < 8.5) {
+    /* cinza caída no prato: pó claro, grão grosso, sem brilho nenhum */
+    float grao = ruido3(p * 110.0);
+    albedo = mix(vec3(0.15, 0.145, 0.14), vec3(0.34, 0.33, 0.31), grao);
+    rugosidade = 0.98;
+  } else if (id < 9.5) {
+    /* caixa de fósforos: papelão fosco, faixa da etiqueta, lixa lateral */
+    float faixa = smoothstep(0.10, 0.12, abs(p.y - 0.13));
+    float papel = ruido3(p * 70.0);
+    albedo = mix(vec3(0.20, 0.085, 0.045), vec3(0.10, 0.065, 0.045), faixa);
+    albedo *= 0.85 + papel * 0.3;
+    rugosidade = clamp(0.78 + papel * 0.18, 0.7, 0.97);
+  } else {
+    /* palito de fósforo: madeira clara e cabeça escura numa das pontas */
+    float cabeca = (1.0 - smoothstep(0.03, 0.10, distance(p, vec3(-0.72, 0.025, 0.88))))
+                 + (1.0 - smoothstep(0.03, 0.10, distance(p, vec3(-0.68, 0.025, 1.06))));
+    albedo = mix(vec3(0.52, 0.40, 0.24), vec3(0.16, 0.05, 0.04), clamp(cabeca, 0.0, 1.0));
+    rugosidade = 0.8;
+  }
+}
+
+/* ================= ambiente procedural com janela de borda =================
+   A janela é um cartão retangular HDR com veneziana: a reflexão no
+   esmalte e no latão mostra a ARESTA do cartão, borrada só conforme
+   o roughness — sem cartão, metal vira plástico cinza.               */
+vec3 ambiente(vec3 dir, float rugosidade) {
+  vec3 cor = mix(vec3(0.020, 0.016, 0.013), vec3(0.045, 0.052, 0.068),
+                 smoothstep(-0.55, 0.85, dir.y));
+  vec3 eixoJ = DIR_LUZ;
+  vec3 tangente = normalize(cross(vec3(0.0, 1.0, 0.0), eixoJ));
+  vec3 bitangente = cross(eixoJ, tangente);
+  float frente = max(dot(dir, eixoJ), 0.001);
+  vec2 uvJ = vec2(dot(dir, tangente), dot(dir, bitangente)) / frente;
+  float borda = mix(0.015, 0.42, rugosidade);
+  vec2 meia = vec2(0.40, 0.60);
+  vec2 dentro = (1.0 - smoothstep(meia - borda, meia, abs(uvJ)));
+  float cartao = dentro.x * dentro.y;
+  float veneziana = 0.55 + 0.45 * smoothstep(-0.25, 0.25,
+                      sin(uvJ.y * 26.0 + 0.6));
+  veneziana = mix(veneziana, 0.85, rugosidade);
+  cor += vec3(3.4, 2.75, 1.95) * cartao * veneziana * (1.0 - rugosidade * 0.55);
+  /* fresta fria do lado oposto: separa o contorno do fundo preto */
+  vec3 dirFria = normalize(vec3(0.82, 0.28, -0.35));
+  float fresta = pow(max(dot(dir, dirFria), 0.0), mix(90.0, 7.0, rugosidade));
+  cor += vec3(0.20, 0.28, 0.42) * fresta * 0.8;
+  cor += vec3(0.10, 0.06, 0.035) * (1.0 - smoothstep(-0.8, 0.0, dir.y));
+  return cor;
+}
+
+/* ================= BRDF: GGX + Smith + Fresnel de Schlick ================= */
+float distribuicaoGGX(vec3 n, vec3 h, float rugosidade) {
+  float a = rugosidade * rugosidade;
+  float a2 = a * a;
+  float nDotH = max(dot(n, h), 0.0);
+  float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * denom * denom);
+}
+float geometriaSmith(vec3 n, vec3 v, vec3 l, float rugosidade) {
+  float k = (rugosidade + 1.0) * (rugosidade + 1.0) / 8.0;
+  float nDotV = max(dot(n, v), 0.0);
+  float nDotL = max(dot(n, l), 0.0);
+  float gV = nDotV / (nDotV * (1.0 - k) + k);
+  float gL = nDotL / (nDotL * (1.0 - k) + k);
+  return gV * gL;
+}
+vec3 fresnelSchlick(float cosTeta, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTeta, 0.0, 1.0), 5.0);
+}
+vec3 luzDireta(vec3 p, vec3 n, vec3 v, vec3 albedo, float rugosidade,
+               float metal, float verniz, vec3 dirLuz, vec3 corLuz, float sombra) {
+  vec3 l = dirLuz;
+  vec3 h = normalize(v + l);
+  float nDotL = max(dot(n, l), 0.0);
+  if (nDotL <= 0.0) return vec3(0.0);
+  vec3 f0 = mix(vec3(0.04), albedo, metal);
+  vec3 F = fresnelSchlick(max(dot(h, v), 0.0), f0);
+  float D = distribuicaoGGX(n, h, rugosidade);
+  float G = geometriaSmith(n, v, l, rugosidade);
+  vec3 especular = D * G * F / max(4.0 * max(dot(n, v), 0.0) * nDotL, 0.001);
+  vec3 kDifuso = (1.0 - F) * (1.0 - metal);
+  vec3 resultado = (kDifuso * albedo / 3.14159265 + especular) * corLuz * nDotL;
+  /* verniz do esmalte: lóbulo GGX estreito por cima, F0 0.04 */
+  if (verniz > 0.001) {
+    float Dv = distribuicaoGGX(n, h, 0.13);
+    float Gv = geometriaSmith(n, v, l, 0.13);
+    vec3 Fv = fresnelSchlick(max(dot(h, v), 0.0), vec3(0.04));
+    resultado += verniz * Dv * Gv * Fv
+               / max(4.0 * max(dot(n, v), 0.0) * nDotL, 0.001) * corLuz * nDotL;
+  }
+  return resultado * sombra;
+}
+
+vec3 sombrear(vec3 p, vec3 n, vec3 v, float id) {
+  vec3 albedo; float rugosidade; float metal; vec3 emissao; float verniz;
+  material(p, id, albedo, rugosidade, metal, emissao, verniz);
+  float ao = oclusao(p, n);
+  float sombra = sombraDura(p + n * 0.012, DIR_LUZ);
+
+  vec3 cor = vec3(0.0);
+  cor += luzDireta(p, n, v, albedo, rugosidade, metal, verniz,
+                   DIR_LUZ, COR_LUZ, sombra);
+  cor += luzDireta(p, n, v, albedo, rugosidade, metal, verniz,
+                   normalize(vec3(0.72, 0.30, 0.62)), COR_PREENCHIMENTO, 1.0);
+  /* brasa como luz pontual pequena: aquece cinza, prato e mesa perto */
+  vec3 paraBrasa = PONTA - p;
+  float distBrasa = length(paraBrasa);
+  float pulso = 0.82 + 0.18 * sin(uTempo * 1.7 + sin(uTempo * 0.43) * 2.0);
+  vec3 corBrasa = vec3(1.0, 0.34, 0.07) * (0.55 * pulso) / (1.0 + 5.5 * distBrasa * distBrasa);
+  if (id < 4.5 || id > 5.5) {
+    cor += luzDireta(p, n, v, albedo, rugosidade, metal, verniz,
+                     paraBrasa / max(distBrasa, 0.001), corBrasa, 1.0);
+  }
+  /* ambiente: difuso aproximado + cartão da janela refletido,
+     atenuado pelo roughness e pelo Fresnel */
+  vec3 f0 = mix(vec3(0.04), albedo, metal);
+  vec3 F = fresnelSchlick(max(dot(n, v), 0.0), f0);
+  vec3 refletido = reflect(-v, n);
+  vec3 especAmb = ambiente(refletido, rugosidade) * F * (1.0 - rugosidade * 0.72);
+  if (verniz > 0.001) {
+    vec3 Fv = fresnelSchlick(max(dot(n, v), 0.0), vec3(0.04));
+    especAmb += verniz * ambiente(refletido, 0.13) * Fv * 0.85;
+  }
+  vec3 difusoAmb = ambiente(n, 1.0) * albedo * (1.0 - metal) * 0.55;
+  cor += (especAmb + difusoAmb) * ao;
+  /* contato duro extra sob o prato: a base não flutua sobre a mesa */
+  if (id < 0.5) {
+    float sobPrato = (1.0 - smoothstep(0.92, 1.32, length(p.xz)));
+    cor *= 1.0 - sobPrato * 0.52;
+  }
+  cor += emissao;
+  return cor;
+}
+
+/* ================= fumaça volumétrica =================
+   Coluna marchada em camadas ao longo do raio: fio laminar fininho
+   logo acima da brasa, alargando e enrolando com o ruído advectado
+   para cima; densidade varia dentro da voluta, bordas rasgadas,
+   miolo com auto-sombra e brilho forte só onde o feixe atravessa.   */
+vec2 linhaCentral(float altura, float tempo, out float raio) {
+  float abertura = 1.0 - exp(-altura * 0.60);
+  raio = mix(0.028, 0.35, abertura);
+  float balanco = smoothstep(0.0, 1.25, altura);
+  vec2 centro = PONTA.xz;
+  centro.x += 0.25 * sin(altura * 1.9 - tempo * 0.55) * balanco
+            + 0.055 * altura * altura;
+  centro.y += 0.18 * cos(altura * 1.55 - tempo * 0.42) * balanco;
+  return centro;
+}
+float densidadeLeve(vec3 p, float tempo) {
+  float altura = p.y - PONTA.y;
+  if (altura < 0.0) return 0.0;
+  float raio;
+  vec2 centro = linhaCentral(altura, tempo, raio);
+  float d = length(p.xz - centro);
+  return exp(-(d * d) / (raio * raio));
+}
+float densidadeFumaca(vec3 p, float tempo) {
+  float altura = p.y - PONTA.y;
+  if (altura < -0.02 || altura > 2.45) return 0.0;
+  float raio;
+  vec2 centro = linhaCentral(max(altura, 0.0), tempo, raio);
+  float d = length(p.xz - centro);
+  float nucleo = exp(-(d * d) / (raio * raio));
+  /* turbulência advectada: o ruído sobe com a fumaça e enrola a voluta;
+     perto da brasa quase não entra — ali o fio é laminar de verdade */
+  vec3 q = p * vec3(1.7, 1.15, 1.7);
+  q.y -= tempo * 0.34;
+  q.x += 0.55 * sin(p.y * 2.4 - tempo * 0.85);
+  q.z += 0.45 * cos(p.y * 2.0 - tempo * 0.66);
+  float n = fbm3(q * 2.6);
+  float nFino = ruido3(q * 6.5 + 17.0);
+  float turbulencia = smoothstep(0.06, 1.05, altura);
+  float rasgo = smoothstep(0.40, 0.84, n * 0.98 + nFino * 0.42 + nucleo * 0.16);
+  float dens = nucleo * mix(1.0, rasgo * rasgo * 1.5, turbulencia);
+  dens *= (1.0 - smoothstep(1.65, 2.45, altura));
+  dens *= 0.75 + 0.45 * (1.0 - smoothstep(0.0, 0.5, altura));
+  return dens * 1.18;
+}
+/* feixe diagonal da janela: lâmina de luz com faixas de veneziana;
+   fora dele a fumaça quase some contra o fundo escuro */
+float feixe(vec3 p) {
+  vec2 eixo = normalize(vec2(0.60, 0.80));
+  float dist = dot(p.xy - vec2(-0.15, 2.35), eixo);
+  float lamina = exp(-(dist * dist) / 0.20);
+  float faixas = 0.32 + 0.68 * smoothstep(-0.35, 0.35,
+                   sin(dot(p.xy, vec2(-0.80, 0.60)) * 11.0 + 1.2));
+  float alturaOk = smoothstep(1.45, 1.95, p.y) * (1.0 - smoothstep(3.45, 4.15, p.y));
+  return lamina * faixas * alturaOk;
+}
+/* poeira suspensa: pontinhos que só cintilam dentro do feixe */
+float poeira(vec3 p, float tempo) {
+  vec3 celula = floor(p * 8.0);
+  float sorteio = hash13(celula);
+  if (sorteio < 0.93) return 0.0;
+  vec3 centro = (celula + vec3(hash13(celula + 1.0), hash13(celula + 2.0),
+                                 hash13(celula + 3.0))) / 8.0;
+  centro.y += sin(tempo * 0.24 + sorteio * 40.0) * 0.012;
+  float d = length(p - centro);
+  return (1.0 - smoothstep(0.0, 0.016, d)) * (0.5 + 0.5 * sin(tempo * 1.3 + sorteio * 90.0));
+}
+
+vec3 marcharFumaca(vec3 origem, vec3 dir, float tMaximo, vec3 corSolida) {
+  vec3 caixaMin = vec3(-0.85, PONTA.y - 0.04, -0.95);
+  vec3 caixaMax = vec3(1.85, PONTA.y + 2.5, 0.95);
+  vec3 invDir = 1.0 / dir;
+  vec3 t0s = (caixaMin - origem) * invDir;
+  vec3 t1s = (caixaMax - origem) * invDir;
+  vec3 tMenor = min(t0s, t1s);
+  vec3 tMaior = max(t0s, t1s);
+  float tEntra = max(max(tMenor.x, tMenor.y), tMenor.z);
+  float tSai = min(min(tMaior.x, tMaior.y), tMaior.z);
+  tEntra = max(tEntra, 0.0);
+  tSai = min(tSai, tMaximo);
+  if (tSai <= tEntra) return corSolida;
+
+  const int PASSOS = 26;
+  float passo = (tSai - tEntra) / float(PASSOS);
+  float tremor = hash13(vec3(gl_FragCoord.xy, fract(uTempo) * 17.0));
+  float t = tEntra + passo * tremor;
+  vec3 acumulado = vec3(0.0);
+  float transmitancia = 1.0;
+  /* espalhamento para frente: olhar "contra" a janela acende a fumaça */
+  float fase = 0.32 + 0.68 * pow(max(dot(dir, -DIR_LUZ) * 0.5 + 0.5, 0.0), 3.0);
+
+  for (int i = 0; i < PASSOS; i++) {
+    vec3 p = origem + dir * t;
+    float dens = densidadeFumaca(p, uTempo);
+    if (dens > 0.003) {
+      float luzFeixe = feixe(p);
+      /* auto-sombra: uma amostra barata rumo à janela escurece o miolo */
+      float autoSombra = exp(-densidadeLeve(p + DIR_LUZ * 0.24, uTempo) * 1.35);
+      vec3 luz = vec3(0.030, 0.036, 0.048)
+               + COR_LUZ * 0.52 * luzFeixe * fase * autoSombra;
+      float altura = max(p.y - PONTA.y, 0.0);
+      luz += vec3(0.85, 0.30, 0.06) * exp(-altura * 3.2) * 0.55;
+      float alfa = 1.0 - exp(-dens * passo * SIGMA_FUMACA);
+      acumulado += transmitancia * alfa * luz;
+      transmitancia *= 1.0 - alfa;
+      if (transmitancia < 0.02) break;
+    }
+    float brilhoPoeira = poeira(p, uTempo) * feixe(p);
+    acumulado += transmitancia * brilhoPoeira * vec3(1.15, 0.95, 0.72) * passo * 1.4;
+    t += passo;
+  }
+  return acumulado + transmitancia * corSolida;
+}
+
+/* ================= ACES + gamma (sem bloom estourado) ================= */
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uResolucao) / uResolucao.y;
+
+  /* câmera orbital: alvo no meio da coluna, órbita lenta limitada
+     (a parede e a janela têm lado certo), arrastar soma ao azimute */
+  vec3 alvo = vec3(0.02, 1.42, 0.0);
+  float az = uAzimute;
+  float el = uElevacao;
+  vec3 origem = alvo + uDistancia * vec3(sin(az) * cos(el), sin(el), cos(az) * cos(el));
+  vec3 frente = normalize(alvo - origem);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 dir = normalize(frente * 2.35 + uv.x * direita + uv.y * cima);
+
+  /* raymarching dos sólidos */
+  float t = 0.08;
+  float tMaximo = 14.0;
+  float idAtingido = -1.0;
+  for (int i = 0; i < 80; i++) {
+    vec3 p = origem + dir * t;
+    vec2 d = mapa(p);
+    if (d.x < 0.0016 * t) { idAtingido = d.y; break; }
+    t += d.x * 0.92;
+    if (t > tMaximo) break;
+  }
+
+  vec3 cor;
+  float tSolido = tMaximo;
+  if (idAtingido >= 0.0) {
+    vec3 p = origem + dir * t;
+    vec3 n = normalDe(p);
+    cor = sombrear(p, n, -dir, idAtingido);
+    float neblina = 1.0 - exp(-max(t - 4.2, 0.0) * 0.10);
+    cor = mix(cor, vec3(0.012, 0.013, 0.016), neblina * 0.75);
+    tSolido = t;
+  } else {
+    cor = ambiente(dir, 0.92) * 0.30;
+  }
+
+  /* fumaça por cima dos sólidos, respeitando a profundidade deles */
+  cor = marcharFumaca(origem, dir, tSolido, cor);
+
+  cor = aces(cor * EXPOSICAO);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  float vinheta = (1.0 - smoothstep(0.45, 1.55, length(uv * vec2(0.82, 1.0))));
+  cor *= mix(0.72, 1.0, vinheta);
+  float grao = hash13(vec3(gl_FragCoord.xy, fract(uTempo * 7.31) * 91.0)) - 0.5;
+  cor += grao * 0.016;
+  gl_FragColor = vec4(clamp(cor, 0.0, 1.0), 1.0);
+}
+`;
+
+/* ------------------------- compilação ------------------------- */
+function compilar(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+/* triângulo de tela cheia: três vértices bastam, sem buffer de índices */
+const buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(programa, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const uResolucao = gl.getUniformLocation(programa, "uResolucao");
+const uTempo = gl.getUniformLocation(programa, "uTempo");
+const uAzimute = gl.getUniformLocation(programa, "uAzimute");
+const uElevacao = gl.getUniformLocation(programa, "uElevacao");
+const uDistancia = gl.getUniformLocation(programa, "uDistancia");
+
+/* ------------------------- estado e interação ------------------------- */
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimuteArrasto = 0.0;
+let elevacaoArrasto = 0.0;
+let arrastando = false;
+let ultimoX = 0, ultimoY = 0;
+let escalaQualidade = 1.0;
+let quadrosLentos = 0;
+let distanciaBase = 5.15;
+let zoomUsuario = 1.0;
+
+function limitar(valor, minimo, maximo) {
+  return Math.min(maximo, Math.max(minimo, valor));
+}
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * escalaQualidade;
+  const largura = Math.max(2, Math.round(window.innerWidth * dpr));
+  const altura = Math.max(2, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura;
+    canvas.height = altura;
+    gl.viewport(0, 0, largura, altura);
+  }
+  /* tela estreita: afasta a câmera para a coluna não cortar nas bordas */
+  const aspecto = window.innerWidth / Math.max(window.innerHeight, 1);
+  distanciaBase = aspecto < 0.85 ? 6.4 : (aspecto < 1.2 ? 5.7 : 5.15);
+}
+window.addEventListener("resize", () => { redimensionar(); desenharSeParado(); });
+
+canvas.addEventListener("pointerdown", (evento) => {
+  arrastando = true;
+  ultimoX = evento.clientX;
+  ultimoY = evento.clientY;
+  canvas.setPointerCapture(evento.pointerId);
+});
+canvas.addEventListener("pointermove", (evento) => {
+  if (!arrastando) return;
+  azimuteArrasto = limitar(azimuteArrasto + (evento.clientX - ultimoX) * 0.005, -0.85, 0.85);
+  elevacaoArrasto = limitar(elevacaoArrasto + (evento.clientY - ultimoY) * 0.0035, -0.22, 0.38);
+  ultimoX = evento.clientX;
+  ultimoY = evento.clientY;
+  desenharSeParado();
+});
+function soltarArrasto() { arrastando = false; }
+canvas.addEventListener("pointerup", soltarArrasto);
+canvas.addEventListener("pointercancel", soltarArrasto);
+canvas.addEventListener("wheel", (evento) => {
+  evento.preventDefault();
+  zoomUsuario = limitar(zoomUsuario * (evento.deltaY > 0 ? 1.07 : 0.93), 0.62, 1.45);
+  desenharSeParado();
+}, { passive: false });
+
+/* ------------------------- desenho ------------------------- */
+const TEMPO_QUADRO_PARADO = 12.3;
+function desenhar(tempoSegundos) {
+  redimensionar();
+  /* órbita lenta que vai e volta (a janela tem lado certo); o arrastar
+     do usuário soma por cima e a elevação fica sempre limitada */
+  const azimuteAuto = reduzMovimento ? 0.30 : 0.30 + Math.sin(tempoSegundos * 0.065) * 0.36;
+  const elevacao = limitar(0.26 + elevacaoArrasto, 0.04, 0.64);
+  gl.uniform2f(uResolucao, canvas.width, canvas.height);
+  gl.uniform1f(uTempo, tempoSegundos);
+  gl.uniform1f(uAzimute, azimuteAuto + azimuteArrasto);
+  gl.uniform1f(uElevacao, elevacao);
+  gl.uniform1f(uDistancia, distanciaBase * zoomUsuario);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function desenharSeParado() {
+  if (reduzMovimento) desenhar(TEMPO_QUADRO_PARADO);
+}
+
+let inicio = performance.now();
+let ultimoQuadro = inicio;
+let rodando = true;
+function quadro(agora) {
+  if (!rodando) return;
+  const tempo = (agora - inicio) / 1000;
+  desenhar(tempo);
+  /* se a GPU não acompanha, reduz a resolução interna aos poucos */
+  const duracao = agora - ultimoQuadro;
+  ultimoQuadro = agora;
+  if (duracao > 42 && escalaQualidade > 0.55) {
+    if (++quadrosLentos > 24) {
+      escalaQualidade = Math.max(0.55, escalaQualidade - 0.15);
+      quadrosLentos = 0;
+    }
+  } else {
+    quadrosLentos = 0;
+  }
+  requestAnimationFrame(quadro);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    rodando = false;
+  } else if (!reduzMovimento && !rodando) {
+    rodando = true;
+    inicio = performance.now() - ultimoQuadro + inicio;
+    ultimoQuadro = performance.now();
+    requestAnimationFrame(quadro);
+  }
+});
+
+redimensionar();
+if (reduzMovimento) {
+  desenhar(TEMPO_QUADRO_PARADO);
+} else {
+  requestAnimationFrame(quadro);
+}
+</script>
+</body>
+</html>

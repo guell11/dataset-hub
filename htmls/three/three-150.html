@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voo no fim de tarde — avião entre nuvens</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#3d2b4f;color:#fff4e6;min-height:100vh;display:flex;flex-direction:column}
+  header{background:#3d2b4f;padding:14px 20px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px}
+  h1{font-size:26px;margin:0}
+  .sub{margin:2px 0 0;font-size:14px;color:#e8d5f2}
+  .placar{margin-left:auto;display:flex;gap:10px}
+  .caixa{background:#553a6e;border:2px solid #7a5aa0;border-radius:12px;padding:6px 16px;text-align:center;min-width:96px}
+  .caixa b{display:block;font-size:22px;line-height:1.1}
+  .caixa span{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#dcc7ee}
+  main{flex:1;display:flex;align-items:stretch;padding:0 16px}
+  canvas{display:block;flex:1;width:100%;min-height:380px;border-radius:18px;touch-action:none;cursor:grab;background:#e97b6a}
+  canvas:active{cursor:grabbing}
+  canvas:focus-visible,button:focus-visible{outline:3px solid #f7b267;outline-offset:3px}
+  footer{padding:12px 20px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px}
+  #status{font-size:16px;font-weight:600;margin:0}
+  .ajuda{font-size:13px;color:#dcc7ee;margin:2px 0 0}
+  .botoes{margin-left:auto;display:flex;gap:10px;flex-wrap:wrap}
+  button{font:inherit;font-weight:700;font-size:15px;border:0;border-radius:12px;padding:10px 18px;cursor:pointer;background:#e4572e;color:#fff}
+  button:hover{background:#c7451f}
+  button.secundario{background:#177e89}
+  button.secundario:hover{background:#11616a}
+  @media (max-width:560px){h1{font-size:21px}.placar{margin-left:0}main{padding:0 10px}canvas{min-height:340px}}
+  @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Voo no fim de tarde</h1>
+    <p class="sub">Um aviãozinho passeando entre as nuvens, com o sol se despedindo.</p>
+  </div>
+  <div class="placar" aria-label="Dados do voo">
+    <div class="caixa"><b id="velocidade">180</b><span>km/h</span></div>
+    <div class="caixa"><b id="altitude">2.400</b><span>metros</span></div>
+  </div>
+</header>
+<main>
+  <canvas id="cena" tabindex="0" role="img"
+    aria-label="Cena tridimensional de um avião coral e creme voando para a direita entre nuvens rosadas, com o sol baixo num céu de pôr do sol roxo e laranja. Arraste para girar a câmera."></canvas>
+</main>
+<footer>
+  <div>
+    <p id="status" aria-live="polite">Voando tranquilo a 180 km/h. Arraste na cena pra olhar em volta.</p>
+    <p class="ajuda">Arrastar gira a câmera · setas também giram · espaço pausa</p>
+  </div>
+  <div class="botoes">
+    <button id="btnCamera" class="secundario" type="button">Endireitar câmera</button>
+    <button id="btnPausar" class="secundario" type="button">Pausar voo</button>
+    <button id="btnVelocidade" type="button">Acelerar</button>
+  </div>
+</footer>
+<script>
+"use strict";
+// WebGL puro, sem biblioteca: shaders, matrizes e geometria tudo à mão.
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const elVelocidade = document.getElementById("velocidade");
+const elAltitude = document.getElementById("altitude");
+const elStatus = document.getElementById("status");
+const btnVelocidade = document.getElementById("btnVelocidade");
+const btnPausar = document.getElementById("btnPausar");
+const btnCamera = document.getElementById("btnCamera");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let giroY = -0.16, giroX = 0.20;      // órbita da câmera, em radianos
+let velocidade = 1;                    // 1 = cruzeiro, 2.2 = acelerado
+let pausado = reduzMovimento;
+let tempoVoo = 0, ultimoT = 0;
+let arrastando = false, ultimoPX = 0, ultimoPY = 0;
+
+if (!gl) {
+  elStatus.textContent = "Uai, este navegador não ligou o WebGL. Tenta em outro que o voo sai.";
+  throw new Error("sem webgl");
+}
+
+// ---------- shaders: luz difusa + ambiente ----------
+const fonteVertice = [
+  "attribute vec3 posicao;",
+  "attribute vec3 normal;",
+  "attribute vec3 cor;",
+  "uniform mat4 uMVP;",
+  "uniform mat4 uModelo;",
+  "varying vec3 vCor;",
+  "varying vec3 vNormal;",
+  "void main(){",
+  "  vCor = cor;",
+  "  vNormal = normalize(mat3(uModelo) * normal);",
+  "  gl_Position = uMVP * vec4(posicao, 1.0);",
+  "}"
+].join("\n");
+const fonteFragmento = [
+  "precision mediump float;",
+  "varying vec3 vCor;",
+  "varying vec3 vNormal;",
+  "uniform float uSemLuz;",
+  "void main(){",
+  "  vec3 luz = normalize(vec3(-0.45, 0.55, 0.75));",
+  "  float difusa = max(dot(normalize(vNormal), luz), 0.0);",
+  "  float intensidade = mix(0.52 + 0.58 * difusa, 1.0, uSemLuz);",
+  "  gl_FragColor = vec4(vCor * intensidade, 1.0);",
+  "}"
+].join("\n");
+
+function compilarShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, fonteVertice));
+gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, fonteFragmento));
+gl.linkProgram(programa);
+gl.useProgram(programa);
+const atrPosicao = gl.getAttribLocation(programa, "posicao");
+const atrNormal = gl.getAttribLocation(programa, "normal");
+const atrCor = gl.getAttribLocation(programa, "cor");
+const uniMVP = gl.getUniformLocation(programa, "uMVP");
+const uniModelo = gl.getUniformLocation(programa, "uModelo");
+const uniSemLuz = gl.getUniformLocation(programa, "uSemLuz");
+gl.enable(gl.DEPTH_TEST);
+
+// ---------- matrizes 4x4 (coluna-maior, como o WebGL espera) ----------
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++) {
+    let soma = 0;
+    for (let k = 0; k < 4; k++) soma += a[k * 4 + l] * b[c * 4 + k];
+    r[c * 4 + l] = soma;
+  }
+  return r;
+}
+function transladar(m, x, y, z) {
+  return multiplicar(m, [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);
+}
+function escalar(m, x, y, z) {
+  return multiplicar(m, [x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]);
+}
+function girarX(m, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return multiplicar(m, [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);
+}
+function girarY(m, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return multiplicar(m, [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+}
+function girarZ(m, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return multiplicar(m, [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]);
+}
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), d = 1 / (perto - longe);
+  return [f/aspecto,0,0,0, 0,f,0,0, 0,0,(longe+perto)*d,-1, 0,0,2*longe*perto*d,0];
+}
+
+// ---------- geometria: triângulos com normal plana calculada ----------
+function hexParaRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+function novaGeometria() { return { posicoes: [], normais: [], cores: [] }; }
+function triangulo(geo, a, b, c, cor) {
+  const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+  const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+  let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+  const comp = Math.hypot(nx, ny, nz) || 1;
+  nx/=comp; ny/=comp; nz/=comp;
+  for (const p of [a, b, c]) {
+    geo.posicoes.push(p[0], p[1], p[2]);
+    geo.normais.push(nx, ny, nz);
+    geo.cores.push(cor[0], cor[1], cor[2]);
+  }
+}
+function quad(geo, a, b, c, d, cor) { // a-b-c-d em volta
+  triangulo(geo, a, b, c, cor);
+  triangulo(geo, a, c, d, cor);
+}
+function caixa(largura, altura, prof, hex) {
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  const x = largura/2, y = altura/2, z = prof/2;
+  quad(geo, [-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z], cor);
+  quad(geo, [x,-y,-z],[-x,-y,-z],[-x,y,-z],[x,y,-z], cor);
+  quad(geo, [x,-y,z],[x,-y,-z],[x,y,-z],[x,y,z], cor);
+  quad(geo, [-x,-y,-z],[-x,-y,z],[-x,y,z],[-x,y,-z], cor);
+  quad(geo, [-x,y,z],[x,y,z],[x,y,-z],[-x,y,-z], cor);
+  quad(geo, [-x,-y,-z],[x,-y,-z],[x,-y,z],[-x,-y,z], cor);
+  return geo;
+}
+function esfera(raio, hex, seg) {
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  seg = seg || 18;
+  const aneis = Math.max(8, Math.floor(seg * 0.7));
+  function ponto(i, j) {
+    const teta = i / seg * Math.PI * 2;
+    const fi = j / aneis * Math.PI;
+    return [raio*Math.sin(fi)*Math.cos(teta), raio*Math.cos(fi), raio*Math.sin(fi)*Math.sin(teta)];
+  }
+  function verticeSuave(p) {
+    const comp = Math.hypot(p[0], p[1], p[2]) || 1;
+    geo.posicoes.push(p[0], p[1], p[2]);
+    geo.normais.push(p[0]/comp, p[1]/comp, p[2]/comp);
+    geo.cores.push(cor[0], cor[1], cor[2]);
+  }
+  for (let i = 0; i < seg; i++) for (let j = 0; j < aneis; j++) {
+    const a = ponto(i,j), b = ponto(i+1,j), c = ponto(i+1,j+1), d = ponto(i,j+1);
+    verticeSuave(a); verticeSuave(b); verticeSuave(c);
+    verticeSuave(a); verticeSuave(c); verticeSuave(d);
+  }
+  return geo;
+}
+function disco(raio, hex, seg) { // círculo no plano XY, olhando para +Z
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  seg = seg || 36;
+  for (let i = 0; i < seg; i++) {
+    const a1 = i/seg*Math.PI*2, a2 = (i+1)/seg*Math.PI*2;
+    triangulo(geo, [0,0,0],
+      [Math.cos(a1)*raio, Math.sin(a1)*raio, 0],
+      [Math.cos(a2)*raio, Math.sin(a2)*raio, 0], cor);
+  }
+  return geo;
+}
+// Corpo do avião: perfil de raios ao longo do eixo X (nariz em +X)
+function fuselagem(hex, perfil, seg) {
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  seg = seg || 22;
+  function ponto(p, i) {
+    const a = i/seg*Math.PI*2;
+    return [p[0], Math.cos(a)*p[1], Math.sin(a)*p[1]];
+  }
+  for (let s = 0; s < perfil.length - 1; s++) {
+    for (let i = 0; i < seg; i++) {
+      quad(geo, ponto(perfil[s],i), ponto(perfil[s],i+1),
+                ponto(perfil[s+1],i+1), ponto(perfil[s+1],i), cor);
+    }
+  }
+  return geo;
+}
+// Asa: prisma fino com ponta afunilada, estendendo em +Z (ou -Z com sinal)
+function asa(comprimento, cordaRaiz, cordaPonta, espessura, hex, sinal) {
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  const e = espessura/2, L = comprimento*sinal;
+  const raizF = [cordaRaiz/2, e, 0], raizT = [-cordaRaiz/2, e, 0];
+  const pontaF = [cordaPonta/2 - 0.25, e, L], pontaT = [-cordaPonta/2 - 0.25, e, L];
+  const raizFb = [cordaRaiz/2, -e, 0], raizTb = [-cordaRaiz/2, -e, 0];
+  const pontaFb = [cordaPonta/2 - 0.25, -e, L], pontaTb = [-cordaPonta/2 - 0.25, -e, L];
+  if (sinal > 0) {
+    quad(geo, raizT, raizF, pontaF, pontaT, cor);
+    quad(geo, raizFb, raizTb, pontaTb, pontaFb, cor);
+    quad(geo, raizF, raizFb, pontaFb, pontaF, cor);
+    quad(geo, raizTb, raizT, pontaT, pontaTb, cor);
+    quad(geo, pontaT, pontaF, pontaFb, pontaTb, cor);
+  } else {
+    quad(geo, raizF, raizT, pontaT, pontaF, cor);
+    quad(geo, raizTb, raizFb, pontaFb, pontaTb, cor);
+    quad(geo, raizFb, raizF, pontaF, pontaFb, cor);
+    quad(geo, raizT, raizTb, pontaTb, pontaT, cor);
+    quad(geo, pontaF, pontaT, pontaTb, pontaFb, cor);
+  }
+  return geo;
+}
+// Leme vertical: prisma fino no plano XY
+function leme(hex) {
+  const geo = novaGeometria(), cor = hexParaRgb(hex);
+  const e = 0.07;
+  const forma = [[0.55,0],[0.15,0.95],[-0.55,0.95],[-0.75,0]];
+  for (let i = 0; i < forma.length; i++) {
+    const a = forma[i], b = forma[(i+1)%forma.length];
+    quad(geo, [a[0],a[1],e],[b[0],b[1],e],[b[0],b[1],-e],[a[0],a[1],-e], cor);
+  }
+  quad(geo, [forma[0][0],forma[0][1],e],[forma[1][0],forma[1][1],e],
+            [forma[2][0],forma[2][1],e],[forma[3][0],forma[3][1],e], cor);
+  quad(geo, [forma[3][0],forma[3][1],-e],[forma[2][0],forma[2][1],-e],
+            [forma[1][0],forma[1][1],-e],[forma[0][0],forma[0][1],-e], cor);
+  return geo;
+}
+function ceuDegrade() {
+  const geo = novaGeometria();
+  const faixas = [
+    [26, "#6b4a8f"], [12, "#a85d8f"], [2, "#e97b6a"], [-8, "#f7a65c"], [-26, "#f7c873"]
+  ];
+  function vertice(x, y, cor) {
+    geo.posicoes.push(x, y, 0);
+    geo.normais.push(0, 0, 1);
+    geo.cores.push(cor[0], cor[1], cor[2]);
+  }
+  for (let i = 0; i < faixas.length - 1; i++) {
+    const y1 = faixas[i][0], y2 = faixas[i+1][0];
+    const corTopo = hexParaRgb(faixas[i][1]);
+    const corBaixo = hexParaRgb(faixas[i+1][1]);
+    vertice(-60, y2, corBaixo); vertice(60, y2, corBaixo); vertice(60, y1, corTopo);
+    vertice(-60, y2, corBaixo); vertice(60, y1, corTopo); vertice(-60, y1, corTopo);
+  }
+  return geo;
+}
+
+function enviarParaGPU(geo) {
+  function buffer(dados) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    return b;
+  }
+  return {
+    pos: buffer(geo.posicoes), nor: buffer(geo.normais), cor: buffer(geo.cores),
+    total: geo.posicoes.length / 3
+  };
+}
+
+// peças prontas (criadas uma vez só)
+const pecaCeu = enviarParaGPU(ceuDegrade());
+const pecaSol = enviarParaGPU(disco(2.1, "#ffe3a3"));
+const pecaHalo = enviarParaGPU(disco(3.1, "#f2a65a"));
+const pecaCorpo = enviarParaGPU(fuselagem("#fff3e0",
+  [[-2.45,0.10],[-2.15,0.34],[-1.4,0.55],[-0.4,0.66],[0.7,0.68],[1.55,0.60],[2.1,0.42],[2.42,0.16],[2.52,0.02]]));
+const pecaFaixa = enviarParaGPU(fuselagem("#177e89",
+  [[-1.78,0.475],[-1.45,0.555],[-1.12,0.605]]));
+const pecaCabine = enviarParaGPU(esfera(0.52, "#23404f"));
+const pecaAsaPerto = enviarParaGPU(asa(2.35, 1.25, 0.72, 0.13, "#e4572e", 1));
+const pecaAsaLonge = enviarParaGPU(asa(2.35, 1.25, 0.72, 0.13, "#c7451f", -1));
+const pecaCaudaPerto = enviarParaGPU(asa(1.05, 0.72, 0.45, 0.09, "#e4572e", 1));
+const pecaCaudaLonge = enviarParaGPU(asa(1.05, 0.72, 0.45, 0.09, "#c7451f", -1));
+const pecaLeme = enviarParaGPU(leme("#e4572e"));
+const pecaJanela = enviarParaGPU(disco(0.13, "#23404f", 18));
+const pecaHelice = enviarParaGPU(caixa(0.07, 1.85, 0.20, "#5a3a26"));
+const pecaCubo = enviarParaGPU(esfera(0.20, "#e4572e", 14));
+const pecaNuvemClara = enviarParaGPU(esfera(1, "#fff1e6", 20));
+const pecaNuvemRosa = enviarParaGPU(esfera(1, "#f6c6b8", 20));
+
+// nuvens: cada uma é um grupinho de bolotas achatadas que anda e volta
+const nuvens = [
+  { x:-7.5, y: 2.6, z:-9,  escala:1.15, ritmo:0.55 },
+  { x: 5.5, y: 3.4, z:-12, escala:1.45, ritmo:0.42 },
+  { x: 9.5, y: 1.2, z:-8,  escala:0.95, ritmo:0.62 },
+  { x:-11,  y:-0.6, z:-11, escala:1.30, ritmo:0.48 },
+  { x: 1.5, y: 4.6, z:-14, escala:1.60, ritmo:0.36 },
+  { x:-4.5, y:-3.6, z:-6,  escala:1.90, ritmo:0.85 },
+  { x: 3.5, y:-4.1, z:-7,  escala:2.20, ritmo:0.78 },
+  { x: 10.5,y:-3.4, z:-5,  escala:1.70, ritmo:0.92 },
+  { x:-12,  y:-4.3, z:-8,  escala:2.30, ritmo:0.70 }
+];
+const bolotas = [[0,0,0,1],[0.95,-0.12,0.1,0.72],[-0.95,-0.14,-0.05,0.66],[0.35,0.34,-0.1,0.62]];
+
+let matrizProjecao = identidade();
+let matrizVista = identidade();
+
+function desenharPeca(peca, modelo, semLuz, vista) {
+  const vistaUsada = vista || matrizVista;
+  gl.uniformMatrix4fv(uniModelo, false, modelo);
+  gl.uniformMatrix4fv(uniMVP, false, multiplicar(matrizProjecao, multiplicar(vistaUsada, modelo)));
+  gl.uniform1f(uniSemLuz, semLuz ? 1 : 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, peca.pos);
+  gl.enableVertexAttribArray(atrPosicao);
+  gl.vertexAttribPointer(atrPosicao, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, peca.nor);
+  gl.enableVertexAttribArray(atrNormal);
+  gl.vertexAttribPointer(atrNormal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, peca.cor);
+  gl.enableVertexAttribArray(atrCor);
+  gl.vertexAttribPointer(atrCor, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, peca.total);
+}
+
+function desenharNuvem(nuvem, deslocamento) {
+  let x = nuvem.x - deslocamento * nuvem.ritmo;
+  x = ((x + 16) % 32 + 32) % 32 - 16; // volta pela direita quando sai
+  for (let i = 0; i < bolotas.length; i++) {
+    const b = bolotas[i];
+    let m = transladar(identidade(),
+      x + b[0] * nuvem.escala, nuvem.y + b[1] * nuvem.escala, nuvem.z + b[2]);
+    m = escalar(m, b[3] * nuvem.escala * 1.35, b[3] * nuvem.escala * 0.55, b[3] * nuvem.escala * 0.8);
+    desenharPeca(i % 2 ? pecaNuvemRosa : pecaNuvemClara, m, false);
+  }
+}
+
+function desenharAviao() {
+  const balanco = reduzMovimento ? 0 : Math.sin(tempoVoo * 1.6) * 0.14;
+  const inclinacao = reduzMovimento ? 0 : Math.sin(tempoVoo * 1.6 + 0.6) * 0.045;
+  let base = transladar(identidade(), 0, balanco, 0);
+  base = girarZ(base, inclinacao);
+  base = girarX(base, reduzMovimento ? 0 : Math.sin(tempoVoo * 1.1) * 0.05);
+
+  desenharPeca(pecaCorpo, base, false);
+  desenharPeca(pecaFaixa, base, false);
+  // cabine de vidro na frente, por cima do corpo
+  let cabine = transladar(base, 1.28, 0.42, 0);
+  cabine = escalar(cabine, 1.25, 0.72, 0.82);
+  desenharPeca(pecaCabine, cabine, false);
+  // janelinhas do lado que olha pra câmera
+  for (let i = 0; i < 5; i++) {
+    const jx = 0.55 - i * 0.52;
+    const m = transladar(base, jx, 0.22, 0.665);
+    desenharPeca(pecaJanela, m, false);
+  }
+  // asas e cauda
+  desenharPeca(pecaAsaPerto, girarX(transladar(base, 0.15, -0.40, 0.30), -0.16), false);
+  desenharPeca(pecaAsaLonge, girarX(transladar(base, 0.15, -0.40, -0.30), 0.16), false);
+  desenharPeca(pecaCaudaPerto, girarX(transladar(base, -2.05, 0.18, 0.08), -0.14), false);
+  desenharPeca(pecaCaudaLonge, girarX(transladar(base, -2.05, 0.18, -0.08), 0.14), false);
+  desenharPeca(pecaLeme, transladar(base, -2.0, 0.28, 0), false);
+  // hélice girando no nariz
+  let helice = transladar(base, 2.58, 0, 0);
+  helice = girarX(helice, tempoVoo * 26 * velocidade);
+  desenharPeca(pecaHelice, helice, false);
+  desenharPeca(pecaCubo, transladar(base, 2.56, 0, 0), false);
+}
+
+function desenhar() {
+  const aspecto = canvas.width / canvas.height;
+  const distancia = aspecto < 0.95 ? 14 : 11;
+  matrizProjecao = perspectiva(0.82, aspecto, 0.1, 120);
+  matrizVista = transladar(identidade(), 0, -0.4, -distancia);
+  matrizVista = girarX(matrizVista, giroX);
+  matrizVista = girarY(matrizVista, giroY);
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.91, 0.48, 0.42, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  const vistaCeu = transladar(identidade(), 0, -0.4, -distancia);
+  desenharPeca(pecaCeu, transladar(identidade(), 0, 0, -34), true, vistaCeu);
+  desenharPeca(pecaHalo, transladar(identidade(), -8.8, 4.2, -26), true, vistaCeu);
+  desenharPeca(pecaSol, transladar(identidade(), -8.8, 4.2, -25.5), true, vistaCeu);
+
+  const deslocamento = tempoVoo * velocidade * 1.5;
+  for (const nuvem of nuvens) {
+    if (nuvem.z < -7) desenharNuvem(nuvem, deslocamento);
+  }
+  desenharAviao();
+  for (const nuvem of nuvens) {
+    if (nuvem.z >= -7) desenharNuvem(nuvem, deslocamento);
+  }
+}
+
+function quadro(t) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { ultimoT = t; return; }
+  const dt = Math.min(0.05, ultimoT ? (t - ultimoT) / 1000 : 0);
+  ultimoT = t;
+  if (!pausado) tempoVoo += dt;
+  desenhar();
+}
+
+// ---------- controles ----------
+function atualizarPainel() {
+  const kmh = Math.round(180 * velocidade);
+  elVelocidade.textContent = String(kmh);
+  elAltitude.textContent = velocidade > 1 ? "2.650" : "2.400";
+  btnVelocidade.textContent = velocidade > 1 ? "Voltar ao cruzeiro" : "Acelerar";
+  btnPausar.textContent = pausado ? "Continuar voo" : "Pausar voo";
+  elStatus.textContent = pausado
+    ? "Voo pausado, só curtindo o pôr do sol. Aperta Continuar quando quiser."
+    : "Voando tranquilo a " + kmh + " km/h. Arraste na cena pra olhar em volta.";
+}
+btnVelocidade.addEventListener("click", function () {
+  velocidade = velocidade > 1 ? 1 : 2.2;
+  if (pausado) pausado = false;
+  atualizarPainel();
+});
+btnPausar.addEventListener("click", function () {
+  pausado = !pausado;
+  atualizarPainel();
+});
+btnCamera.addEventListener("click", function () {
+  giroY = -0.16; giroX = 0.20;
+  elStatus.textContent = "Câmera endireitada, avião bem no meio da cena.";
+});
+
+canvas.addEventListener("pointerdown", function (ev) {
+  arrastando = true; ultimoPX = ev.clientX; ultimoPY = ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", function (ev) {
+  if (!arrastando) return;
+  giroY += (ev.clientX - ultimoPX) * 0.005;
+  giroX += (ev.clientY - ultimoPY) * 0.004;
+  giroY = Math.max(-0.85, Math.min(0.85, giroY));
+  giroX = Math.max(-0.4, Math.min(0.45, giroX));
+  ultimoPX = ev.clientX; ultimoPY = ev.clientY;
+});
+canvas.addEventListener("pointerup", function () { arrastando = false; });
+canvas.addEventListener("pointercancel", function () { arrastando = false; });
+canvas.addEventListener("keydown", function (ev) {
+  if (ev.key === "ArrowLeft") giroY = Math.max(-0.85, giroY - 0.08);
+  else if (ev.key === "ArrowRight") giroY = Math.min(0.85, giroY + 0.08);
+  else if (ev.key === "ArrowUp") giroX = Math.max(-0.4, giroX - 0.06);
+  else if (ev.key === "ArrowDown") giroX = Math.min(0.45, giroX + 0.06);
+  else if (ev.key === " ") { pausado = !pausado; atualizarPainel(); }
+  else return;
+  ev.preventDefault();
+});
+
+function ajustarTamanho() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const largura = canvas.clientWidth, altura = canvas.clientHeight;
+  if (largura && altura) {
+    canvas.width = Math.round(largura * dpr);
+    canvas.height = Math.round(altura * dpr);
+  }
+}
+window.addEventListener("resize", ajustarTamanho);
+document.addEventListener("visibilitychange", function () { ultimoT = 0; });
+
+ajustarTamanho();
+atualizarPainel();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

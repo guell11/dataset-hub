@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concreto molhado — poça com neon</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07090d; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #e8e2d6; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+          cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  /* HUD em bloco sólido opaco: nada de pill translúcida sobre a cena */
+  #hud { position: fixed; left: 18px; top: 18px; max-width: 320px;
+         background: #0b0e13; border: 1px solid #2b3242; border-left: 4px solid #ff2e7e;
+         padding: 14px 16px 12px; }
+  #hud h1 { margin: 0 0 4px; font-size: 20px; font-weight: normal; letter-spacing: .02em; }
+  #hud p { margin: 0 0 10px; font-size: 13px; line-height: 1.45; color: #b9b2a4;
+           font-family: Verdana, Geneva, sans-serif; }
+  #hud .linha { display: flex; gap: 8px; flex-wrap: wrap; }
+  #hud button { background: #161c26; color: #e8e2d6; border: 1px solid #3a4358;
+                padding: 6px 12px; font-size: 12px; cursor: pointer;
+                font-family: Verdana, Geneva, sans-serif; }
+  #hud button:hover, #hud button:focus-visible { background: #222b3c; outline: 2px solid #22d3ee; outline-offset: 1px; }
+  #hud button[aria-pressed="true"] { border-color: #ff2e7e; color: #ffb9d2; }
+  #dica { position: fixed; right: 18px; bottom: 18px; background: #0b0e13;
+          border: 1px solid #2b3242; padding: 8px 12px; font-size: 12px; color: #b9b2a4;
+          font-family: Verdana, Geneva, sans-serif; }
+  #erro { position: fixed; inset: auto 18px 64px 18px; background: #2a0d16; color: #ffd7e4;
+          border: 1px solid #ff2e7e; padding: 12px 14px; font-size: 14px; display: none; }
+  @media (max-width: 560px) {
+    #hud { left: 10px; top: 10px; max-width: calc(100vw - 20px); padding: 10px 12px; }
+    #hud h1 { font-size: 17px; }
+    #hud p { font-size: 12px; margin-bottom: 8px; }
+    #dica { right: 10px; bottom: 10px; font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Cena 3D: concreto molhado à noite, poça refletindo letreiros de neon rosa e ciano, rachadura no chão e uma folha boiando na água"></canvas>
+
+<div id="hud">
+  <h1>Concreto molhado</h1>
+  <p>Poça com reflexo de neon, rachadura e folha na água. Roughness muda do seco áspero ao molhado espelhado; a ondulação da chuva quebra o reflexo.</p>
+  <div class="linha">
+    <button id="btnChuva" type="button" aria-pressed="true">Chuva: ligada</button>
+    <button id="btnPausa" type="button" aria-pressed="false">Pausar câmera</button>
+  </div>
+</div>
+<div id="dica">arraste para olhar · roda do mouse aproxima</div>
+<div id="erro" role="alert"></div>
+
+<script>
+"use strict";
+/* ============================================================
+   Concreto molhado com poça de neon — WebGL puro, offline.
+   Sem biblioteca, sem textura externa: tudo procedural no shader.
+   - PBR próprio: GGX + Fresnel de Schlick, F0 por material
+     (água 0.02, concreto 0.04, metal do ralo 0.9 tingido).
+   - Reflexo planar fingido: o raio refletido na normal da poça
+     (perturbada pelas ondulações) bate no plano da parede e lê
+     os letreiros de neon de verdade — por isso o reflexo alonga
+     e tremula como numa poça real, em vez de ser um decalque.
+   - Roughness variando: seco ~0.92, molhado ~0.34, poça ~0.05.
+   - ACES + gamma, contraste duro, sombra de contato sob a folha.
+   ============================================================ */
+var canvas = document.getElementById("cena");
+var erroBox = document.getElementById("erro");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+         canvas.getContext("experimental-webgl");
+if (!gl) {
+  erroBox.textContent = "Seu navegador não liberou WebGL, então a cena não abre aqui.";
+  erroBox.style.display = "block";
+  throw new Error("sem webgl");
+}
+
+var VERT = [
+  "attribute vec2 aPos;",
+  "varying vec2 vUv;",
+  "void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"varying vec2 vUv;",
+"uniform vec2 uRes;",
+"uniform float uTime;",
+"uniform vec2 uOlhar;",      /* yaw/pitch do arrasto */
+"uniform float uZoom;",      /* dolly da roda do mouse */
+"uniform float uChuva;",     /* 1 ligada, 0 desligada */
+"uniform float uExposicao;", /* exposição antes do ACES */
+
+/* ---------- ruído procedural ---------- */
+"float hash21(vec2 p){ p = fract(p * vec2(234.34, 435.345)); p += dot(p, p + 34.23); return fract(p.x * p.y); }",
+"vec2 hash22(vec2 p){ float n = hash21(p); return vec2(n, hash21(p + n + 17.17)); }",
+"float ruido(vec2 p){",
+"  vec2 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));",
+"  float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));",
+"  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);",
+"}",
+"float fbm(vec2 p){",
+"  float v = 0.0, amp = 0.55;",
+"  for (int i = 0; i < 5; i++){ v += amp * ruido(p); p = p * 2.03 + vec2(11.3, 7.9); amp *= 0.5; }",
+"  return v;",
+"}",
+/* gradiente do fbm por diferença finita: vira normal do concreto */
+"vec2 gradFbm(vec2 p, float e){",
+"  float c = fbm(p);",
+"  return vec2(fbm(p + vec2(e, 0.0)) - c, fbm(p + vec2(0.0, e)) - c) / e;",
+"}",
+/* células de agregado: pedrinhas expostas do concreto */
+"vec3 agregado(vec2 p){",
+"  vec2 ip = floor(p), fp = fract(p);",
+"  float f1 = 8.0, f2 = 8.0; vec2 id = vec2(0.0);",
+"  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++){",
+"    vec2 g = vec2(float(i), float(j));",
+"    vec2 o = hash22(ip + g);",
+"    vec2 r = g + o - fp;",
+"    float d = dot(r, r);",
+"    if (d < f1){ f2 = f1; f1 = d; id = ip + g; } else if (d < f2){ f2 = d; }",
+"  }",
+"  return vec3(sqrt(f1), sqrt(f2) - sqrt(f1), hash21(id));",
+"}",
+"float sdSeg(vec2 p, vec2 a, vec2 b){",
+"  vec2 pa = p - a, ba = b - a;",
+"  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);",
+"  return length(pa - ba * h);",
+"}",
+"float sdCaixa(vec2 p, vec2 b){ vec2 d = abs(p) - b; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0); }",
+"float sdRetArred(vec2 p, vec2 b, float r){ return sdCaixa(p, b - r) - r; }",
+
+/* ---------- rachadura: tronco + galhos, em coordenadas do chão ---------- */
+"float rachadura(vec2 p){",
+"  float d = 1e5;",
+"  d = min(d, sdSeg(p, vec2(-2.6, 1.15), vec2(-1.55, 0.62)));",
+"  d = min(d, sdSeg(p, vec2(-1.55, 0.62), vec2(-0.72, 0.78)));",
+"  d = min(d, sdSeg(p, vec2(-0.72, 0.78), vec2(0.05, 0.30)));",
+"  d = min(d, sdSeg(p, vec2(0.05, 0.30), vec2(0.72, 0.44)));",
+"  d = min(d, sdSeg(p, vec2(0.72, 0.44), vec2(1.55, 0.02)));",
+"  d = min(d, sdSeg(p, vec2(1.55, 0.02), vec2(2.45, -0.28)));",
+"  d = min(d, sdSeg(p, vec2(-0.72, 0.78), vec2(-1.05, 1.45)));",
+"  d = min(d, sdSeg(p, vec2(-1.05, 1.45), vec2(-0.88, 2.15)));",
+"  d = min(d, sdSeg(p, vec2(0.05, 0.30), vec2(0.28, -0.42)));",
+"  d = min(d, sdSeg(p, vec2(0.28, -0.42), vec2(0.16, -1.05)));",
+"  d = min(d, sdSeg(p, vec2(1.55, 0.02), vec2(1.92, 0.72)));",
+"  d = min(d, sdSeg(p, vec2(-1.55, 0.62), vec2(-1.95, -0.05)));",
+"  d = min(d, sdSeg(p, vec2(-1.95, -0.05), vec2(-2.30, -0.62)));",
+"  /* tremida fina ao longo da linha, para não parecer régua */",
+"  d += (fbm(p * 14.0) - 0.5) * 0.022;",
+"  return d;",
+"}",
+
+/* ---------- máscara da poça principal + poça menor ao fundo ---------- */
+"float mascaraPoca(vec2 p){",
+"  vec2 c = vec2(0.15, -1.35);",
+"  vec2 q = (p - c) / vec2(1.85, 1.05);",
+"  float r = length(q) + (fbm(p * 1.7 + 4.2) - 0.5) * 0.42;",
+"  float m = (1.0-smoothstep(0.86, 1.0, r));",
+"  vec2 q2 = (p - vec2(-2.35, -3.15)) / vec2(1.15, 0.55);",
+"  float r2 = length(q2) + (fbm(p * 2.3 + 9.1) - 0.5) * 0.4;",
+"  m = max(m, (1.0-smoothstep(0.82, 1.0, r2)) * 0.92);",
+"  vec2 q3 = (p - vec2(2.55, -2.75)) / vec2(0.95, 0.48);",
+"  float r3 = length(q3) + (fbm(p * 2.6 + 2.7) - 0.5) * 0.4;",
+"  m = max(m, (1.0-smoothstep(0.82, 1.0, r3)) * 0.9);",
+"  return clamp(m, 0.0, 1.0);",
+"}",
+
+/* ---------- letreiros de neon na parede (plano z = -5.4) ---------- */
+/* devolve cor emissiva; usado direto na parede e no reflexo da poça */
+"vec3 neonParede(vec2 w, float t){",
+"  vec3 col = vec3(0.0);",
+"  /* letreiro rosa: moldura arredondada + barra interna, à esquerda */",
+"  vec2 p1 = w - vec2(-1.85, 2.05);",
+"  float moldura = abs(sdRetArred(p1, vec2(1.05, 0.52), 0.20)) - 0.028;",
+"  float barra = sdSeg(p1, vec2(-0.72, 0.10), vec2(0.55, 0.10)) - 0.030;",
+"  float barra2 = sdSeg(p1, vec2(-0.72, -0.18), vec2(0.18, -0.18)) - 0.030;",
+"  float dRosa = min(moldura, min(barra, barra2));",
+"  float pisca = 0.92 + 0.08 * sin(t * 47.0) * step(0.965, fract(t * 0.37));",
+"  vec3 rosa = vec3(1.0, 0.10, 0.42);",
+"  col += rosa * ((1.0-smoothstep(0.0, 0.035, dRosa)) * 7.5 + exp(-max(dRosa, 0.0) * 5.5) * 0.85) * pisca;",
+"  /* letreiro ciano: círculo + tubos verticais, à direita */",
+"  vec2 p2 = w - vec2(1.95, 1.95);",
+"  float circulo = abs(length(p2 - vec2(0.0, 0.28)) - 0.42) - 0.026;",
+"  float tubo1 = sdSeg(p2, vec2(-0.52, -0.85), vec2(-0.52, 0.05)) - 0.026;",
+"  float tubo2 = sdSeg(p2, vec2(0.52, -0.85), vec2(0.52, 0.05)) - 0.026;",
+"  float tubo3 = sdSeg(p2, vec2(-0.52, -0.85), vec2(0.52, -0.85)) - 0.026;",
+"  float dCiano = min(circulo, min(tubo1, min(tubo2, tubo3)));",
+"  vec3 ciano = vec3(0.05, 0.75, 1.0);",
+"  col += ciano * ((1.0-smoothstep(0.0, 0.032, dCiano)) * 6.5 + exp(-max(dCiano, 0.0) * 6.0) * 0.75);",
+"  /* ponto âmbar pequeno, bem ao fundo à esquerda: borda de luz quente */",
+"  float dAmbar = length(w - vec2(-3.55, 1.15)) - 0.09;",
+"  col += vec3(1.0, 0.55, 0.15) * ((1.0-smoothstep(0.0, 0.05, dAmbar)) * 4.0 + exp(-max(dAmbar, 0.0) * 4.0) * 0.5);",
+"  return col;",
+"}",
+
+/* ambiente procedural: gradiente noturno + cards brilhantes com borda */
+"vec3 ambiente(vec3 d){",
+"  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);",
+"  vec3 col = mix(vec3(0.012, 0.014, 0.020), vec3(0.05, 0.075, 0.12), pow(h, 1.6));",
+"  /* card frio alto à esquerda (céu entre prédios) */",
+"  float card1 = smoothstep(0.86, 0.93, dot(normalize(d), normalize(vec3(-0.45, 0.75, -0.35))));",
+"  col += vec3(0.35, 0.48, 0.68) * card1 * 1.4;",
+"  /* card quente baixo à direita (vitrine longe) */",
+"  float card2 = smoothstep(0.90, 0.96, dot(normalize(d), normalize(vec3(0.8, 0.12, -0.45))));",
+"  col += vec3(0.85, 0.45, 0.18) * card2 * 0.9;",
+"  return col;",
+"}",
+
+/* ---------- PBR: GGX + Schlick ---------- */
+"float D_GGX(float ndh, float rough){",
+"  float a = rough * rough;",
+"  float a2 = a * a;",
+"  float den = ndh * ndh * (a2 - 1.0) + 1.0;",
+"  return a2 / (3.14159265 * den * den);",
+"}",
+"float G_Smith(float ndv, float ndl, float rough){",
+"  float k = rough * rough * 0.5;",
+"  float gv = ndv / (ndv * (1.0 - k) + k);",
+"  float gl = ndl / (ndl * (1.0 - k) + k);",
+"  return gv * gl;",
+"}",
+"vec3 F_Schlick(float cosT, vec3 f0){ return f0 + (1.0 - f0) * pow(1.0 - cosT, 5.0); }",
+"vec3 luzPontual(vec3 pos, vec3 n, vec3 v, vec3 albedo, float rough, vec3 f0,",
+"                vec3 luzPos, vec3 luzCor){",
+"  vec3 l = luzPos - pos;",
+"  float dist = length(l); l /= dist;",
+"  float aten = 1.0 / (1.0 + 0.16 * dist * dist);",
+"  vec3 h = normalize(l + v);",
+"  float ndl = max(dot(n, l), 0.0);",
+"  float ndv = max(dot(n, v), 0.001);",
+"  float ndh = max(dot(n, h), 0.0);",
+"  float vdh = max(dot(v, h), 0.0);",
+"  vec3 F = F_Schlick(vdh, f0);",
+"  float D = D_GGX(ndh, rough);",
+"  float G = G_Smith(ndv, ndl, rough);",
+"  vec3 espec = D * G * F / max(4.0 * ndv * ndl, 0.001);",
+"  vec3 difuso = (1.0 - F) * albedo / 3.14159265;",
+"  return (difuso + espec) * luzCor * ndl * aten;",
+"}",
+
+/* ---------- ondulação da chuva na poça ---------- */
+/* anéis expandindo em células: cada gota nasce, abre e morre */
+"vec2 ondulacao(vec2 p, float t){",
+"  vec2 grad = vec2(0.0);",
+"  for (int camada = 0; camada < 2; camada++){",
+"    float escala = camada == 0 ? 3.2 : 5.1;",
+"    vec2 q = p * escala + float(camada) * 13.7;",
+"    vec2 id = floor(q);",
+"    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++){",
+"      vec2 cel = id + vec2(float(i), float(j));",
+"      vec2 centro = cel + 0.2 + 0.6 * hash22(cel);",
+"      float fase = fract(t * (0.55 + 0.5 * hash21(cel + 3.1)) + hash21(cel + 7.7));",
+"      vec2 dv = q - centro;",
+"      float dist = length(dv);",
+"      float raio = fase * 0.85;",
+"      float dd = (dist - raio) * 14.0;",
+"      float anel = exp(-dd * dd) * (1.0 - fase) * (1.0 - fase);",
+"      grad += (dv / max(dist, 0.001)) * anel * 0.55;",
+"    }",
+"  }",
+"  /* micro-ondas do vento, bem mais fracas que os anéis */",
+"  grad += vec2(sin(p.x * 23.0 + t * 2.1), cos(p.y * 19.0 - t * 1.7)) * 0.012;",
+"  return grad;",
+"}",
+
+/* ---------- folha boiando ---------- */
+/* devolve: x = máscara, y = veio central, z = veios laterais, w = borda */
+"vec4 folha(vec2 p, float t){",
+"  vec2 centro = vec2(0.78, -1.02);",
+"  /* deriva lenta e balanço com a ondulação */",
+"  centro += vec2(sin(t * 0.11) * 0.05, cos(t * 0.09) * 0.04);",
+"  float ang = 0.62 + sin(t * 0.13) * 0.05;",
+"  vec2 q = p - centro;",
+"  float ca = cos(ang), sa = sin(ang);",
+"  q = mat2(ca, -sa, sa, ca) * q;",
+"  float comp = 0.46;               /* meia-largura ao longo do eixo */",
+"  float u = q.x / comp;            /* -1 ponta do cabinho, +1 ponta fina */",
+"  float perfil = sin(clamp(u * 0.5 + 0.5, 0.0, 1.0) * 3.14159265);",
+"  perfil = pow(perfil, 0.72) * (1.0 - 0.25 * smoothstep(0.2, 1.0, u));",
+"  float meiaLarg = 0.155 * perfil;",
+"  float d = abs(q.y) - meiaLarg;",
+"  /* serrilha leve na borda, como folha de verdade */",
+"  d += sin(u * 46.0) * 0.004 * smoothstep(0.0, 0.6, perfil);",
+"  float mascara = (1.0-smoothstep(-0.006, 0.006, d)) * step(abs(u), 1.0);",
+"  float veioCentral = (1.0-smoothstep(0.0, 0.012, abs(q.y))) * step(-1.05, u) * step(u, 1.0);",
+"  float veios = smoothstep(0.75, 1.0, sin((abs(q.y) * 34.0 - u * 9.0))) * mascara;",
+"  float borda = (1.0-smoothstep(0.0, 0.035, abs(d))) * step(abs(u), 1.0);",
+"  /* cabinho fino saindo da base */",
+"  float cabinho = (1.0-smoothstep(0.002, 0.010, sdSeg(q, vec2(-comp, 0.0), vec2(-comp - 0.17, 0.045))));",
+"  return vec4(max(mascara, cabinho), veioCentral, veios, borda);",
+"}",
+
+/* ---------- parede do fundo ---------- */
+"vec3 parede(vec2 w, float t){",
+"  /* concreto pintado escuro, painéis e escorrido de chuva */",
+"  float painel = (1.0-smoothstep(0.0, 0.012, abs(fract(w.x / 1.9) - 0.5) * 1.9 - 0.94));",
+"  float juntaH = (1.0-smoothstep(0.0, 0.010, abs(w.y - 1.02)));",
+"  float escorrido = fbm(vec2(w.x * 9.0, w.y * 0.55));",
+"  float mancha = fbm(w * vec2(0.8, 1.4) + 3.3);",
+"  vec3 albedo = mix(vec3(0.028, 0.032, 0.040), vec3(0.055, 0.058, 0.066), mancha);",
+"  albedo *= 1.0 - escorrido * 0.45;",
+"  albedo *= 1.0 - max(painel, juntaH) * 0.55;",
+"  /* rodapé molhado: escurece e ganha brilho perto do chão */",
+"  float rodape = (1.0-smoothstep(0.0, 0.55, w.y));",
+"  albedo *= 1.0 - rodape * 0.5;",
+"  vec3 col = albedo * vec3(0.55, 0.65, 0.9) * 1.6;",
+"  /* banho de luz dos letreiros na parede em volta deles */",
+"  col += vec3(1.0, 0.12, 0.42) * exp(-length(w - vec2(-1.85, 2.05)) * 0.85) * 0.16;",
+"  col += vec3(0.05, 0.7, 1.0) * exp(-length(w - vec2(1.95, 1.95)) * 0.85) * 0.14;",
+"  col += neonParede(w, t);",
+"  return col;",
+"}",
+
+/* ---------- chão: o protagonista ---------- */
+"vec3 chao(vec3 pos, vec3 rd, float t){",
+"  vec2 p = pos.xz;",
+"  vec3 v = -rd;",
+"  float distCam = length(pos - vec3(0.0, 0.42, 2.7));",
+
+"  /* --- albedo do concreto: mancha grande, grão fino, agregado --- */",
+"  float mancha = fbm(p * 0.55 + 1.7);",
+"  float grao = ruido(p * 90.0) * 0.5 + ruido(p * 240.0) * 0.5;",
+"  vec3 agr = agregado(p * 26.0);",
+"  float pedra = (1.0-smoothstep(0.18, 0.55, agr.x));",
+"  vec3 albedo = mix(vec3(0.078, 0.082, 0.092), vec3(0.155, 0.158, 0.168), mancha);",
+"  albedo *= 0.82 + grao * 0.36;",
+"  /* pedrinhas: umas claras, umas escuras, borda marcada pela célula */",
+"  vec3 corPedra = mix(vec3(0.045, 0.043, 0.040), vec3(0.16, 0.155, 0.145), agr.z);",
+"  albedo = mix(albedo, corPedra, pedra * 0.65);",
+"  albedo *= 0.75 + smoothstep(0.0, 0.09, agr.y) * 0.25;",
+"  /* poros: pontinhos escuros onde o ar ficou preso */",
+"  float poro = smoothstep(0.93, 0.99, ruido(p * 150.0 + 31.0));",
+"  albedo *= 1.0 - poro * 0.55;",
+"  /* faixa pintada gasta atravessando ao fundo, descascando */",
+"  float faixa = (1.0-smoothstep(0.13, 0.16, abs(p.y + 3.55))) * step(0.42, fbm(p * 6.0 + 8.8));",
+"  albedo = mix(albedo, vec3(0.20, 0.15, 0.045), faixa * 0.55);",
+
+"  /* --- juntas de dilatação: sulco reto a cada 2,2 m --- */",
+"  vec2 juntaQ = abs(fract(p / 2.2) - 0.5) * 2.2;",
+"  float junta = (1.0-smoothstep(0.008, 0.030, min(juntaQ.x, juntaQ.y)));",
+"  albedo *= 1.0 - junta * 0.6;",
+
+"  /* --- rachadura: miolo preto, lasca clara na borda --- */",
+"  float dRach = rachadura(p);",
+"  float miolo = (1.0-smoothstep(0.004, 0.020, dRach));",
+"  float lasca = (1.0-smoothstep(0.022, 0.075, dRach)) - miolo;",
+"  albedo = mix(albedo, vec3(0.006, 0.006, 0.007), miolo * 0.92);",
+"  albedo *= 1.0 + lasca * 0.35;",
+
+"  /* --- umidade: mapa de molhado irregular, mais perto da poça --- */",
+"  float poca = mascaraPoca(p);",
+"  float umidade = clamp(fbm(p * 0.9 + 6.1) * 1.25 - 0.18 + poca * 0.9, 0.0, 1.0);",
+"  /* halo escuro em volta da poça: concreto encharcado */",
+"  float halo = smoothstep(0.0, 0.55, poca) * (1.0 - poca);",
+"  umidade = clamp(umidade + halo * 0.8, 0.0, 1.0);",
+"  albedo *= mix(1.0, 0.42, umidade);          /* molhado escurece de verdade */",
+"  float rough = mix(0.92, 0.34, umidade);     /* seco áspero -> molhado liso */",
+"  rough += (ruido(p * 60.0) - 0.5) * 0.10;    /* variação fina, anti-plástico */",
+"  rough = mix(rough, 0.055, poca);            /* poça: quase espelho */",
+"  vec3 f0 = mix(vec3(0.04), vec3(0.02), poca);",
+
+"  /* --- normal: grão do concreto + sulcos + ondulação na poça --- */",
+"  vec2 g = gradFbm(p * 7.0, 0.06) * 0.10 + gradFbm(p * 34.0, 0.03) * 0.045;",
+"  g *= 1.0 - poca * 0.92;                     /* dentro da poça o grão some */",
+"  vec3 n = normalize(vec3(-g.x, 1.0, -g.y));",
+"  /* sulco da rachadura e da junta inclinam a normal para dentro */",
+"  float sulco = miolo * 0.6 + junta * 0.35;",
+"  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), sulco * 0.4));",
+"  vec2 onda = ondulacao(p, t) * uChuva;",
+"  vec3 nPoca = normalize(vec3(-onda.x * 0.16, 1.0, -onda.y * 0.16));",
+"  n = normalize(mix(n, nPoca, poca));",
+
+"  /* --- ralo de metal à esquerda, meio dentro da umidade --- */",
+"  vec2 rp = p - vec2(-2.05, -0.55);",
+"  float dentroRalo = step(abs(rp.x), 0.42) * step(abs(rp.y), 0.30);",
+"  float barraRalo = step(0.45, fract(rp.x * 7.0));",
+"  float metal = dentroRalo * barraRalo;",
+"  float buracoRalo = dentroRalo * (1.0 - barraRalo);",
+"  albedo = mix(albedo, vec3(0.10, 0.105, 0.11), metal);",
+"  albedo = mix(albedo, vec3(0.004), buracoRalo);",
+"  rough = mix(rough, 0.38 + ruido(p * 80.0) * 0.2, metal);",
+"  f0 = mix(f0, vec3(0.72, 0.74, 0.76), metal);   /* F0 de metal tingido */",
+"  n = normalize(mix(n, vec3(0.0, 1.0, 0.0), dentroRalo * 0.85));",
+
+"  /* --- iluminação PBR das três fontes da cena --- */",
+"  vec3 col = albedo * vec3(0.12, 0.16, 0.24) * 2.1;   /* céu noturno difuso */",
+"  col += luzPontual(pos, n, v, albedo, rough, f0, vec3(-1.85, 2.05, -5.1), vec3(1.0, 0.14, 0.44) * 5.2);",
+"  col += luzPontual(pos, n, v, albedo, rough, f0, vec3(1.95, 1.95, -5.1), vec3(0.08, 0.72, 1.0) * 4.4);",
+"  col += luzPontual(pos, n, v, albedo, rough, f0, vec3(-3.4, 2.6, 1.8), vec3(1.0, 0.62, 0.30) * 1.5);",
+
+"  /* --- reflexo planar fingido na poça e no molhado --- */",
+"  vec3 refl = reflect(rd, n);",
+"  refl.y = abs(refl.y);",
+"  vec3 corRefl = ambiente(refl);",
+"  if (refl.z < -0.02){",
+"    /* o raio refletido bate no plano da parede: lê o neon de verdade.",
+"       Quatro amostras espalhadas pela ondulação = desfoque do reflexo. */",
+"    float tt = (-5.4 - pos.z) / refl.z;",
+"    vec3 hit = pos + refl * tt;",
+"    float espalha = 0.05 + length(onda) * 0.35 + (1.0 - poca) * 0.30;",
+"    vec3 soma = vec3(0.0);",
+"    soma += neonParede(hit.xy + vec2( espalha,  espalha * 0.4), t);",
+"    soma += neonParede(hit.xy + vec2(-espalha,  espalha * 0.4), t);",
+"    soma += neonParede(hit.xy + vec2( espalha * 0.5, -espalha), t);",
+"    soma += neonParede(hit.xy + vec2(-espalha * 0.5, -espalha), t);",
+"    corRefl += soma * 0.25;",
+"    /* parede refletida, bem mais escura que o neon */",
+"    corRefl += parede(hit.xy, t) * 0.10;",
+"  }",
+"  float fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);",
+"  float pesoRefl = mix(0.04, 1.0, fres);",
+"  /* fora da poça só o molhado reflete, e pouco; dentro, manda o Fresnel */",
+"  float forca = poca * pesoRefl + umidade * (1.0 - poca) * pesoRefl * 0.35 + metal * 0.25;",
+"  col += corRefl * clamp(forca, 0.0, 1.0) * 0.92;",
+"  /* menisco: fio de brilho onde a água encontra o concreto seco */",
+"  float menisco = smoothstep(0.42, 0.5, poca) * (1.0-smoothstep(0.5, 0.62, poca));",
+"  col += corRefl * menisco * 0.35;",
+
+"  /* --- folha boiando, com sombra de contato e menisco próprio --- */",
+"  vec4 fl = folha(p, t);",
+"  /* sombra dura deslocada: contato com a água, nada de flutuar */",
+"  vec4 flSombra = folha(p - vec2(0.045, -0.03), t);",
+"  col *= 1.0 - flSombra.x * (1.0 - fl.x) * 0.55 * poca;",
+"  if (fl.x > 0.001){",
+"    float manchaFolha = fbm(p * 22.0 + 5.5);",
+"    vec3 corFolha = mix(vec3(0.10, 0.045, 0.012), vec3(0.23, 0.10, 0.025), manchaFolha);",
+"    corFolha = mix(corFolha, vec3(0.16, 0.13, 0.03), fl.z * 0.35);   /* veios */",
+"    corFolha = mix(corFolha, vec3(0.05, 0.028, 0.010), fl.y * 0.7);  /* veio central */",
+"    corFolha *= 0.55;  /* folha encharcada é escura */",
+"    /* normal da folha: abaulada no meio, borda enrolando para cima */",
+"    vec3 nFolha = normalize(vec3(onda.x * 0.05, 1.0, onda.y * 0.05 + fl.w * 0.35));",
+"    vec3 colFolha = corFolha * vec3(0.12, 0.16, 0.24) * 2.1;",
+"    colFolha += luzPontual(pos, nFolha, v, corFolha, 0.32, vec3(0.02), vec3(-1.85, 2.05, -5.1), vec3(1.0, 0.14, 0.44) * 5.2);",
+"    colFolha += luzPontual(pos, nFolha, v, corFolha, 0.32, vec3(0.02), vec3(1.95, 1.95, -5.1), vec3(0.08, 0.72, 1.0) * 4.4);",
+"    /* película de água sobre a folha reflete o neon por cima */",
+"    float fresFolha = pow(1.0 - max(dot(nFolha, v), 0.0), 5.0);",
+"    colFolha += corRefl * mix(0.05, 0.85, fresFolha) * 0.55;",
+"    col = mix(col, colFolha, fl.x);",
+"    /* fio de água abraçando a borda da folha */",
+"    col += corRefl * fl.w * (1.0 - fl.x) * 0.45 * poca;",
+"  }",
+
+"  /* detritos miúdos: areia e pedrinhas soltas perto da rachadura */",
+"  float detrito = smoothstep(0.965, 0.995, ruido(p * 190.0 + 77.0)) * (1.0 - poca);",
+"  col += vec3(0.05, 0.048, 0.045) * detrito;",
+
+"  /* névoa de distância curta: fundo some no escuro, sem lavar o contraste */",
+"  float nevoa = 1.0 - exp(-max(distCam - 3.0, 0.0) * 0.16);",
+"  col = mix(col, vec3(0.010, 0.013, 0.020), clamp(nevoa, 0.0, 0.75));",
+"  return col;",
+"}",
+
+"vec3 aces(vec3 x){",
+"  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);",
+"}",
+
+"void main(){",
+"  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;",
+"  float t = uTime;",
+"  /* câmera baixa deslizando de lado, bem devagar, com respiro vertical */",
+"  vec3 ro = vec3(sin(t * 0.07) * 0.62, 0.42 + sin(t * 0.11) * 0.035, 2.7 - uZoom);",
+"  vec3 alvo = vec3(sin(t * 0.05) * 0.25, 0.02, -1.7);",
+"  vec3 fw = normalize(alvo - ro);",
+"  vec3 dir = normalize(vec3(0.0, 1.0, 0.0));",
+"  vec3 rt = normalize(cross(fw, dir));",
+"  vec3 up = cross(rt, fw);",
+"  /* arrasto do usuário gira o olhar sem sair do lugar */",
+"  float yaw = uOlhar.x, pitch = uOlhar.y;",
+"  vec3 fw2 = normalize(fw * cos(yaw) + rt * sin(yaw));",
+"  vec3 rt2 = normalize(cross(fw2, dir));",
+"  vec3 up2 = cross(rt2, fw2);",
+"  vec3 fw3 = normalize(fw2 * cos(pitch) + up2 * sin(pitch));",
+"  vec3 up3 = cross(rt2, fw3);",
+"  vec3 rd = normalize(fw3 * 1.55 + rt2 * uv.x + up3 * uv.y);",
+
+"  vec3 col;",
+"  float tChao = rd.y < -0.0001 ? -ro.y / rd.y : 1e5;",
+"  float tParede = rd.z < -0.0001 ? (-5.4 - ro.z) / rd.z : 1e5;",
+"  if (tChao < tParede && tChao < 60.0){",
+"    col = chao(ro + rd * tChao, rd, t);",
+"  } else if (tParede < 60.0){",
+"    vec3 hit = ro + rd * tParede;",
+"    col = parede(hit.xy, t);",
+"    float nevoa = 1.0 - exp(-max(tParede - 4.0, 0.0) * 0.10);",
+"    col = mix(col, vec3(0.010, 0.013, 0.020), clamp(nevoa, 0.0, 0.6));",
+"  } else {",
+"    col = ambiente(rd) * 0.6;",
+"  }",
+
+"  /* chuva no ar: riscos finos e raros, só para dar profundidade */",
+"  if (uChuva > 0.5){",
+"    vec2 q = vec2(uv.x * 14.0 + uv.y * 3.0, uv.y * 2.2 + t * 1.9);",
+"    float coluna = hash21(vec2(floor(q.x), 3.0));",
+"    float risco = (1.0-smoothstep(0.0, 0.06, abs(fract(q.x) - 0.5) - 0.42))",
+"                * (1.0-smoothstep(0.0, 0.5, abs(fract(q.y + coluna * 7.0) - 0.5) - 0.30))",
+"                * step(0.72, coluna);",
+"    col += vec3(0.35, 0.45, 0.60) * risco * 0.05;",
+"  }",
+
+"  col *= uExposicao;",
+"  col = aces(col);",
+"  col = pow(col, vec3(0.4545));",
+"  /* vinheta discreta e grão fino: foto noturna, não render limpo */",
+"  float vin = 1.0 - dot(uv * vec2(0.42, 0.55), uv * vec2(0.42, 0.55));",
+"  col *= clamp(vin, 0.55, 1.0);",
+"  col += (hash21(gl_FragCoord.xy + fract(t) * 371.0) - 0.5) * 0.012;",
+"  gl_FragColor = vec4(col, 1.0);",
+"}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    var msg = gl.getShaderInfoLog(sh);
+    erroBox.textContent = "O shader não compilou neste aparelho: " + msg;
+    erroBox.style.display = "block";
+    throw new Error(msg);
+  }
+  return sh;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  erroBox.textContent = "Não consegui montar o programa WebGL aqui.";
+  erroBox.style.display = "block";
+  throw new Error(gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+
+/* triângulo de tela cheia: a cena inteira é resolvida no fragmento */
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+var aPos = gl.getAttribLocation(prog, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+var uRes = gl.getUniformLocation(prog, "uRes");
+var uTime = gl.getUniformLocation(prog, "uTime");
+var uOlhar = gl.getUniformLocation(prog, "uOlhar");
+var uZoom = gl.getUniformLocation(prog, "uZoom");
+var uChuva = gl.getUniformLocation(prog, "uChuva");
+var uExposicao = gl.getUniformLocation(prog, "uExposicao");
+
+/* estado da interação */
+var reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var chuvaLigada = !reduzMovimento;
+var pausado = reduzMovimento;
+var yaw = 0, pitch = 0, yawAlvo = 0, pitchAlvo = 0, zoom = 0, zoomAlvo = 0;
+var tempoCena = reduzMovimento ? 14.0 : 0.0; /* quadro bonito já no primeiro paint */
+var ultimo = performance.now();
+
+var btnChuva = document.getElementById("btnChuva");
+var btnPausa = document.getElementById("btnPausa");
+function sincronizarBotoes() {
+  btnChuva.textContent = chuvaLigada ? "Chuva: ligada" : "Chuva: desligada";
+  btnChuva.setAttribute("aria-pressed", chuvaLigada ? "true" : "false");
+  btnPausa.textContent = pausado ? "Retomar câmera" : "Pausar câmera";
+  btnPausa.setAttribute("aria-pressed", pausado ? "true" : "false");
+}
+btnChuva.addEventListener("click", function () { chuvaLigada = !chuvaLigada; sincronizarBotoes(); });
+btnPausa.addEventListener("click", function () { pausado = !pausado; sincronizarBotoes(); });
+sincronizarBotoes();
+
+/* arrastar para olhar; roda aproxima sem atravessar a poça */
+var arrastando = false, ultimoX = 0, ultimoY = 0;
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  yawAlvo -= (e.clientX - ultimoX) * 0.0032;
+  pitchAlvo -= (e.clientY - ultimoY) * 0.0026;
+  yawAlvo = Math.max(-0.85, Math.min(0.85, yawAlvo));
+  pitchAlvo = Math.max(-0.28, Math.min(0.42, pitchAlvo));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+function soltar() { arrastando = false; }
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  zoomAlvo = Math.max(-0.9, Math.min(1.35, zoomAlvo - Math.sign(e.deltaY) * 0.14));
+}, { passive: false });
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  var w = Math.max(1, Math.round(window.innerWidth * dpr));
+  var h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+var visivel = true;
+document.addEventListener("visibilitychange", function () {
+  visivel = !document.hidden;
+  ultimo = performance.now();
+});
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (!visivel) { ultimo = agora; return; }
+  var dt = Math.min((agora - ultimo) / 1000, 0.05);
+  ultimo = agora;
+  if (!pausado) tempoCena += dt;
+  /* suavização do olhar: arrasto firme, sem tremida */
+  yaw += (yawAlvo - yaw) * 0.08;
+  pitch += (pitchAlvo - pitch) * 0.08;
+  zoom += (zoomAlvo - zoom) * 0.08;
+  redimensionar();
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+  gl.uniform1f(uTime, tempoCena);
+  gl.uniform2f(uOlhar, yaw, pitch);
+  gl.uniform1f(uZoom, zoom);
+  gl.uniform1f(uChuva, chuvaLigada ? 1.0 : 0.0);
+  gl.uniform1f(uExposicao, 1.18);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Roda-gigante da noite</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #101736;
+    color: #f2ecd9;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    background: #1a2150;
+    border-bottom: 3px solid #e8a33d;
+    padding: 12px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 18px;
+  }
+  h1 { font-size: 1.45rem; }
+  h1 span { color: #e8a33d; }
+  .instrucao { font-size: .92rem; color: #c9cdea; }
+  main { flex: 1; position: relative; min-height: 320px; }
+  #cena {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    cursor: grab;
+  }
+  #cena:active { cursor: grabbing; }
+  footer {
+    background: #1a2150;
+    border-top: 3px solid #e8a33d;
+    padding: 12px 14px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  button {
+    font: inherit;
+    border: 2px solid #e8a33d;
+    background: #232c66;
+    color: #f2ecd9;
+    border-radius: 10px;
+    padding: 8px 16px;
+    cursor: pointer;
+  }
+  button:hover { background: #2d3880; }
+  button:focus-visible { outline: 3px solid #f2ecd9; outline-offset: 2px; }
+  button[aria-pressed="true"] { background: #e8a33d; color: #1a2150; font-weight: 700; }
+  #estado { font-size: .92rem; color: #c9cdea; min-width: 12em; text-align: center; }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Roda-gigante <span>da noite</span></h1>
+  <p class="instrucao">Arraste na cena para olhar em volta do parque.</p>
+</header>
+
+<main>
+  <canvas id="cena" aria-label="Cena 3D de uma roda-gigante acesa num parque à noite, com cabines coloridas girando devagar, lua e estrelas."></canvas>
+</main>
+
+<footer>
+  <button type="button" id="btnPausar" aria-pressed="false">Pausar a roda</button>
+  <button type="button" id="btnVelocidade" aria-pressed="false">Girar mais rápido</button>
+  <button type="button" id="btnLuzes" aria-pressed="true">Luzes acesas</button>
+  <p id="estado" aria-live="polite">A roda está girando devagarinho.</p>
+</footer>
+
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const elEstado = document.getElementById("estado");
+const btnPausar = document.getElementById("btnPausar");
+const btnVelocidade = document.getElementById("btnVelocidade");
+const btnLuzes = document.getElementById("btnLuzes");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const RAIO_RODA = 7;
+const ALTURA_EIXO = 8.4;
+const TOTAL_CABINES = 12;
+const CORES_CABINES = [
+  [0.85, 0.32, 0.28], [0.95, 0.62, 0.20], [0.93, 0.80, 0.30],
+  [0.35, 0.70, 0.42], [0.25, 0.62, 0.78], [0.45, 0.42, 0.82]
+];
+let anguloRoda = 0.4;
+let velocidade = 0.12;
+let girando = !reduzMovimento;
+let luzesAcesas = true;
+let azimute = 0.35;
+let elevacao = 0.16;
+let arrastando = false;
+let ultimoX = 0;
+let ultimoY = 0;
+let ultimoTick = 0;
+let matrizProjecao = null;
+let matrizVista = null;
+
+const fonteVertice = [
+  "attribute vec3 posicao;",
+  "attribute vec3 normal;",
+  "uniform mat4 projecao;",
+  "uniform mat4 vista;",
+  "uniform mat4 modelo;",
+  "varying vec3 vNormal;",
+  "void main() {",
+  "  vNormal = mat3(modelo) * normal;",
+  "  gl_Position = projecao * vista * modelo * vec4(posicao, 1.0);",
+  "}"
+].join("\n");
+const fonteFragmento = [
+  "precision mediump float;",
+  "uniform vec3 cor;",
+  "uniform float emissivo;",
+  "varying vec3 vNormal;",
+  "void main() {",
+  "  vec3 n = normalize(vNormal);",
+  "  vec3 luz = normalize(vec3(0.45, 0.8, 0.6));",
+  "  float difusa = max(dot(n, luz), 0.0);",
+  "  vec3 acesa = cor * (0.38 + 0.75 * difusa);",
+  "  gl_FragColor = vec4(mix(acesa, cor * 1.25, emissivo), 1.0);",
+  "}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  return shader;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, fonteVertice));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, fonteFragmento));
+gl.linkProgram(programa);
+gl.useProgram(programa);
+const loc = {
+  posicao: gl.getAttribLocation(programa, "posicao"),
+  normal: gl.getAttribLocation(programa, "normal"),
+  projecao: gl.getUniformLocation(programa, "projecao"),
+  vista: gl.getUniformLocation(programa, "vista"),
+  modelo: gl.getUniformLocation(programa, "modelo"),
+  cor: gl.getUniformLocation(programa, "cor"),
+  emissivo: gl.getUniformLocation(programa, "emissivo")
+};
+
+/* ---------- matrizes 4x4 (coluna maior, como o WebGL espera) ---------- */
+function identidade() {
+  return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+}
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++)
+    for (let l = 0; l < 4; l++)
+      for (let k = 0; k < 4; k++)
+        r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+function transladar(x, y, z) {
+  const m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m;
+}
+function escalar(x, y, z) {
+  const m = identidade(); m[0] = x; m[5] = y; m[10] = z; return m;
+}
+function rotacionarX(angulo) {
+  const c = Math.cos(angulo), s = Math.sin(angulo);
+  return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1];
+}
+function rotacionarY(angulo) {
+  const c = Math.cos(angulo), s = Math.sin(angulo);
+  return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1];
+}
+function rotacionarZ(angulo) {
+  const c = Math.cos(angulo), s = Math.sin(angulo);
+  return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1];
+}
+function perspectiva(campoY, aspecto, perto, longe) {
+  const f = 1 / Math.tan(campoY / 2);
+  const m = new Array(16).fill(0);
+  m[0] = f / aspecto; m[5] = f;
+  m[10] = (longe + perto) / (perto - longe); m[11] = -1;
+  m[14] = 2 * longe * perto / (perto - longe);
+  return m;
+}
+function normalizarV(v) {
+  const t = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / t, v[1] / t, v[2] / t];
+}
+function cruzar(a, b) {
+  return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+}
+function olharPara(olho, alvo) {
+  const frente = normalizarV([alvo[0]-olho[0], alvo[1]-olho[1], alvo[2]-olho[2]]);
+  const direita = normalizarV(cruzar(frente, [0, 1, 0]));
+  const cima = cruzar(direita, frente);
+  return [
+    direita[0], cima[0], -frente[0], 0,
+    direita[1], cima[1], -frente[1], 0,
+    direita[2], cima[2], -frente[2], 0,
+    -(direita[0]*olho[0] + direita[1]*olho[1] + direita[2]*olho[2]),
+    -(cima[0]*olho[0] + cima[1]*olho[1] + cima[2]*olho[2]),
+    frente[0]*olho[0] + frente[1]*olho[1] + frente[2]*olho[2], 1
+  ];
+}
+function matrizEntre(p1, p2, raio) {
+  const eixoY = normalizarV([p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]]);
+  const referencia = Math.abs(eixoY[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const eixoX = normalizarV(cruzar(referencia, eixoY));
+  const eixoZ = cruzar(eixoX, eixoY);
+  const comprimento = Math.hypot(p2[0]-p1[0], p2[1]-p1[1], p2[2]-p1[2]);
+  const meio = [(p1[0]+p2[0])/2, (p1[1]+p2[1])/2, (p1[2]+p2[2])/2];
+  return [
+    eixoX[0]*raio, eixoX[1]*raio, eixoX[2]*raio, 0,
+    eixoY[0]*comprimento, eixoY[1]*comprimento, eixoY[2]*comprimento, 0,
+    eixoZ[0]*raio, eixoZ[1]*raio, eixoZ[2]*raio, 0,
+    meio[0], meio[1], meio[2], 1
+  ];
+}
+
+/* ---------- geometrias montadas à mão ---------- */
+function montarGeometria(posicoes, normais, indices) {
+  const bufferPos = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferPos);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posicoes), gl.STATIC_DRAW);
+  const bufferNor = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferNor);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normais), gl.STATIC_DRAW);
+  const bufferIdx = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufferIdx);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+  return { bufferPos, bufferNor, bufferIdx, total: indices.length };
+}
+function criarCaixa() {
+  const faces = [
+    { n: [0,0,1],  v: [[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]] },
+    { n: [0,0,-1], v: [[0.5,-0.5,-0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,0.5,-0.5]] },
+    { n: [1,0,0],  v: [[0.5,-0.5,0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[0.5,0.5,0.5]] },
+    { n: [-1,0,0], v: [[-0.5,-0.5,-0.5],[-0.5,-0.5,0.5],[-0.5,0.5,0.5],[-0.5,0.5,-0.5]] },
+    { n: [0,1,0],  v: [[-0.5,0.5,0.5],[0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5]] },
+    { n: [0,-1,0], v: [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,0.5]] }
+  ];
+  const posicoes = [], normais = [], indices = [];
+  faces.forEach((face, i) => {
+    face.v.forEach((v) => { posicoes.push(v[0], v[1], v[2]); normais.push(face.n[0], face.n[1], face.n[2]); });
+    const b = i * 4;
+    indices.push(b, b+1, b+2, b, b+2, b+3);
+  });
+  return montarGeometria(posicoes, normais, indices);
+}
+function criarCilindro(segmentos) {
+  const posicoes = [], normais = [], indices = [];
+  for (let i = 0; i <= segmentos; i++) {
+    const a = i / segmentos * Math.PI * 2;
+    const x = Math.cos(a), z = Math.sin(a);
+    posicoes.push(x, -0.5, z, x, 0.5, z);
+    normais.push(x, 0, z, x, 0, z);
+  }
+  for (let i = 0; i < segmentos; i++) {
+    const b = i * 2;
+    indices.push(b, b+2, b+1, b+1, b+2, b+3);
+  }
+  return montarGeometria(posicoes, normais, indices);
+}
+function criarEsfera(segmentos, aneis) {
+  const posicoes = [], normais = [], indices = [];
+  for (let a = 0; a <= aneis; a++) {
+    const phi = a / aneis * Math.PI;
+    for (let s = 0; s <= segmentos; s++) {
+      const teta = s / segmentos * Math.PI * 2;
+      const x = Math.sin(phi) * Math.cos(teta);
+      const y = Math.cos(phi);
+      const z = Math.sin(phi) * Math.sin(teta);
+      posicoes.push(x, y, z); normais.push(x, y, z);
+    }
+  }
+  for (let a = 0; a < aneis; a++)
+    for (let s = 0; s < segmentos; s++) {
+      const b = a * (segmentos + 1) + s;
+      indices.push(b, b + segmentos + 1, b + 1, b + 1, b + segmentos + 1, b + segmentos + 2);
+    }
+  return montarGeometria(posicoes, normais, indices);
+}
+function criarCone(segmentos) {
+  const posicoes = [], normais = [], indices = [];
+  for (let i = 0; i <= segmentos; i++) {
+    const a = i / segmentos * Math.PI * 2;
+    const x = Math.cos(a), z = Math.sin(a);
+    posicoes.push(x, -0.5, z, 0, 0.5, 0);
+    const n = normalizarV([x, 0.55, z]);
+    normais.push(n[0], n[1], n[2], n[0], n[1], n[2]);
+  }
+  for (let i = 0; i < segmentos; i++) {
+    const b = i * 2;
+    indices.push(b, b+2, b+1);
+  }
+  return montarGeometria(posicoes, normais, indices);
+}
+function criarToro(raio, tubo, segmentos, lados) {
+  const posicoes = [], normais = [], indices = [];
+  for (let i = 0; i <= segmentos; i++) {
+    const a = i / segmentos * Math.PI * 2;
+    const centro = [Math.cos(a) * raio, Math.sin(a) * raio, 0];
+    for (let j = 0; j <= lados; j++) {
+      const b = j / lados * Math.PI * 2;
+      const n = [Math.cos(a) * Math.cos(b), Math.sin(a) * Math.cos(b), Math.sin(b)];
+      posicoes.push(centro[0] + n[0]*tubo, centro[1] + n[1]*tubo, n[2]*tubo);
+      normais.push(n[0], n[1], n[2]);
+    }
+  }
+  for (let i = 0; i < segmentos; i++)
+    for (let j = 0; j < lados; j++) {
+      const b = i * (lados + 1) + j;
+      indices.push(b, b + lados + 1, b + 1, b + 1, b + lados + 1, b + lados + 2);
+    }
+  return montarGeometria(posicoes, normais, indices);
+}
+
+const geoCaixa = criarCaixa();
+const geoCilindro = criarCilindro(12);
+const geoEsfera = criarEsfera(14, 10);
+const geoCone = criarCone(14);
+const geoAro = criarToro(RAIO_RODA, 0.13, 72, 8);
+const geoAroInterno = criarToro(RAIO_RODA * 0.52, 0.07, 56, 6);
+
+const estrelas = [];
+let semente = 1234567;
+function sorteio() {
+  semente = (semente * 1103515245 + 12345) % 2147483648;
+  return semente / 2147483648;
+}
+for (let i = 0; i < 90; i++) {
+  estrelas.push({
+    x: -34 + sorteio() * 68,
+    y: 9 + sorteio() * 20,
+    z: -38 - sorteio() * 10,
+    raio: 0.09 + sorteio() * 0.12
+  });
+}
+
+function desenharGeometria(geometria, modelo, cor, emissivo) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, geometria.bufferPos);
+  gl.enableVertexAttribArray(loc.posicao);
+  gl.vertexAttribPointer(loc.posicao, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, geometria.bufferNor);
+  gl.enableVertexAttribArray(loc.normal);
+  gl.vertexAttribPointer(loc.normal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geometria.bufferIdx);
+  gl.uniformMatrix4fv(loc.modelo, false, modelo);
+  gl.uniform3fv(loc.cor, cor);
+  gl.uniform1f(loc.emissivo, emissivo || 0);
+  gl.drawElements(gl.TRIANGLES, geometria.total, gl.UNSIGNED_SHORT, 0);
+}
+function desenharCaixa(x, y, z, largura, altura, fundo, cor, emissivo) {
+  desenharGeometria(geoCaixa,
+    multiplicar(transladar(x, y, z), escalar(largura, altura, fundo)), cor, emissivo);
+}
+function desenharEntre(p1, p2, raio, cor, emissivo) {
+  desenharGeometria(geoCilindro, matrizEntre(p1, p2, raio), cor, emissivo);
+}
+function desenharEsfera(x, y, z, raio, cor, emissivo) {
+  desenharGeometria(geoEsfera,
+    multiplicar(transladar(x, y, z), escalar(raio, raio, raio)), cor, emissivo);
+}
+
+function desenharParque() {
+  desenharCaixa(0, -0.3, -4, 90, 0.6, 60, [0.10, 0.24, 0.20], 0);
+  desenharCaixa(0, 0.06, 6.5, 4.2, 0.12, 15, [0.42, 0.36, 0.28], 0);
+  desenharCaixa(0, 0.18, 0, 11.5, 0.36, 4.6, [0.30, 0.26, 0.42], 0);
+  const arvores = [[-10.5, -3], [10.5, -3], [-13, 2], [13, 2]];
+  for (const [x, z] of arvores) {
+    desenharEntre([x, 0, z], [x, 1.7, z], 0.22, [0.30, 0.20, 0.13], 0);
+    desenharGeometria(geoCone,
+      multiplicar(transladar(x, 3.6, z), escalar(1.9, 4.2, 1.9)), [0.10, 0.34, 0.24], 0);
+    desenharGeometria(geoCone,
+      multiplicar(transladar(x, 5.3, z), escalar(1.35, 3.0, 1.35)), [0.13, 0.42, 0.29], 0);
+  }
+  for (const estrela of estrelas) {
+    desenharEsfera(estrela.x, estrela.y, estrela.z, estrela.raio, [0.95, 0.94, 0.85], 0.9);
+  }
+  desenharEsfera(-13.5, 17.5, -34, 1.7, [0.96, 0.92, 0.78], 0.85);
+  desenharEsfera(-12.9, 18.1, -33.2, 0.32, [0.82, 0.78, 0.64], 0.7);
+  desenharEsfera(-14.2, 16.8, -33.2, 0.24, [0.82, 0.78, 0.64], 0.7);
+}
+
+function desenharRoda(agora) {
+  const corEstrutura = [0.82, 0.84, 0.90];
+  const corSuporte = [0.35, 0.55, 0.72];
+  for (const z of [-1.15, 1.15]) {
+    desenharEntre([-4.9, 0.3, z], [0, ALTURA_EIXO, z * 0.4], 0.20, corSuporte, 0);
+    desenharEntre([4.9, 0.3, z], [0, ALTURA_EIXO, z * 0.4], 0.20, corSuporte, 0);
+    desenharEntre([-2.55, 4.35, z * 0.72], [2.55, 4.35, z * 0.72], 0.10, corSuporte, 0);
+  }
+  desenharGeometria(geoCilindro,
+    multiplicar(transladar(0, ALTURA_EIXO, 0),
+      multiplicar(rotacionarX(Math.PI / 2), escalar(0.42, 1.7, 0.42))),
+    [0.92, 0.64, 0.25], luzesAcesas ? 0.35 : 0);
+
+  const giro = multiplicar(transladar(0, ALTURA_EIXO, 0), rotacionarZ(anguloRoda));
+  for (const z of [-0.48, 0.48]) {
+    desenharGeometria(geoAro, multiplicar(giro, transladar(0, 0, z)), corEstrutura, 0);
+  }
+  desenharGeometria(geoAroInterno, giro, corEstrutura, 0);
+  for (let i = 0; i < TOTAL_CABINES; i++) {
+    const a = i / TOTAL_CABINES * Math.PI * 2;
+    const ponta = [Math.cos(a) * RAIO_RODA, Math.sin(a) * RAIO_RODA, 0];
+    const local = multiplicar(giro, transladar(ponta[0], ponta[1], ponta[2]));
+    const mundo = [local[12], local[13], local[14]];
+    desenharEntre([0, ALTURA_EIXO, 0], mundo, 0.07, corEstrutura, 0);
+  }
+
+  const coresLampadas = [[1.0, 0.72, 0.30], [0.95, 0.42, 0.35], [0.45, 0.80, 0.95]];
+  for (let i = 0; i < 36; i++) {
+    const a = anguloRoda + i / 36 * Math.PI * 2;
+    const x = Math.cos(a) * RAIO_RODA;
+    const y = ALTURA_EIXO + Math.sin(a) * RAIO_RODA;
+    const cor = coresLampadas[i % 3];
+    desenharEsfera(x, y, 0.62, 0.17, cor, luzesAcesas ? 0.95 : 0.05);
+    desenharEsfera(x, y, -0.62, 0.17, cor, luzesAcesas ? 0.95 : 0.05);
+  }
+
+  for (let i = 0; i < TOTAL_CABINES; i++) {
+    const a = anguloRoda + i / TOTAL_CABINES * Math.PI * 2;
+    const px = Math.cos(a) * RAIO_RODA;
+    const py = ALTURA_EIXO + Math.sin(a) * RAIO_RODA;
+    const balanco = reduzMovimento ? 0 : Math.sin(agora / 900 + i * 1.7) * 0.05;
+    const topoCabine = py - 0.85;
+    desenharEntre([px, py, 0], [px + balanco, topoCabine, 0], 0.06, corEstrutura, 0);
+    const cor = CORES_CABINES[i % CORES_CABINES.length];
+    const cx = px + balanco;
+    desenharCaixa(cx, topoCabine - 0.55, 0, 1.25, 1.1, 1.0, cor, 0);
+    desenharGeometria(geoCone,
+      multiplicar(transladar(cx, topoCabine + 0.12, 0),
+        multiplicar(rotacionarY(Math.PI / 4), escalar(1.05, 0.55, 1.05))),
+      [0.96, 0.93, 0.85], 0);
+    desenharCaixa(cx, topoCabine - 0.45, 0.52, 0.85, 0.55, 0.06,
+      [1.0, 0.82, 0.45], luzesAcesas ? 0.9 : 0.1);
+  }
+}
+
+function ajustarTamanho() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(canvas.clientWidth * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+function desenhar(agora) {
+  const aspecto = canvas.width / Math.max(canvas.height, 1);
+  const distancia = aspecto >= 1.25 ? 27 : 34;
+  const alvo = [0, 7.2, 0];
+  const olho = [
+    alvo[0] + Math.sin(azimute) * Math.cos(elevacao) * distancia,
+    alvo[1] + Math.sin(elevacao) * distancia,
+    alvo[2] + Math.cos(azimute) * Math.cos(elevacao) * distancia
+  ];
+  matrizProjecao = perspectiva(0.78, aspecto, 0.1, 140);
+  matrizVista = olharPara(olho, alvo);
+  gl.clearColor(0.055, 0.075, 0.20, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.uniformMatrix4fv(loc.projecao, false, matrizProjecao);
+  gl.uniformMatrix4fv(loc.vista, false, matrizVista);
+  desenharParque();
+  desenharRoda(agora);
+}
+
+function atualizarEstado() {
+  btnPausar.textContent = girando ? "Pausar a roda" : "Girar a roda";
+  btnPausar.setAttribute("aria-pressed", String(!girando));
+  btnVelocidade.setAttribute("aria-pressed", String(velocidade > 0.2));
+  btnVelocidade.textContent = velocidade > 0.2 ? "Voltar ao devagar" : "Girar mais rápido";
+  btnLuzes.setAttribute("aria-pressed", String(luzesAcesas));
+  btnLuzes.textContent = luzesAcesas ? "Luzes acesas" : "Luzes apagadas";
+  elEstado.textContent = !girando
+    ? "A roda parou um pouquinho."
+    : (velocidade > 0.2 ? "Agora ela gira mais animada." : "A roda está girando devagarinho.");
+}
+
+function laco(agora) {
+  requestAnimationFrame(laco);
+  if (document.hidden) { ultimoTick = agora; return; }
+  const delta = Math.min((agora - ultimoTick) / 1000, 0.05);
+  ultimoTick = agora;
+  if (girando) anguloRoda += velocidade * delta;
+  desenhar(agora);
+}
+
+canvas.addEventListener("pointerdown", (evento) => {
+  arrastando = true;
+  ultimoX = evento.clientX;
+  ultimoY = evento.clientY;
+  canvas.setPointerCapture(evento.pointerId);
+});
+canvas.addEventListener("pointermove", (evento) => {
+  if (!arrastando) return;
+  azimute -= (evento.clientX - ultimoX) * 0.005;
+  elevacao += (evento.clientY - ultimoY) * 0.004;
+  azimute = Math.max(-1.1, Math.min(1.1, azimute));
+  elevacao = Math.max(-0.05, Math.min(0.65, elevacao));
+  ultimoX = evento.clientX;
+  ultimoY = evento.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("pointercancel", () => { arrastando = false; });
+
+btnPausar.addEventListener("click", () => { girando = !girando; atualizarEstado(); });
+btnVelocidade.addEventListener("click", () => {
+  velocidade = velocidade > 0.2 ? 0.12 : 0.45;
+  girando = true;
+  atualizarEstado();
+});
+btnLuzes.addEventListener("click", () => { luzesAcesas = !luzesAcesas; atualizarEstado(); });
+window.addEventListener("resize", ajustarTamanho);
+
+if (reduzMovimento) elEstado.textContent = "A roda está parada — toque em Girar a roda quando quiser.";
+atualizarEstado();
+ajustarTamanho();
+requestAnimationFrame((agora) => { ultimoTick = agora; laco(agora); });
+</script>
+</body>
+</html>

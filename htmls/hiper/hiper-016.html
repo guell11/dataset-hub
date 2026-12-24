@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frasco de perfume — vidro grosso e âmbar</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e0d; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #ece4d4; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 18px; left: 18px; z-index: 3; max-width: min(320px, calc(100vw - 36px));
+    background: #101312; border: 1px solid #2c2a24; border-left: 4px solid #c98a2d;
+    padding: 14px 16px 12px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 20px; font-weight: 400; letter-spacing: .04em; }
+  #hud p { margin: 0 0 10px; font-family: Arial, Helvetica, sans-serif; font-size: 12px; line-height: 1.55; color: #b9b2a2; }
+  #hud .mat { color: #d9a84e; letter-spacing: .08em; text-transform: uppercase; font-size: 10px; }
+  #girar {
+    font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #101312; background: #d9a84e;
+    border: 0; padding: 7px 12px; cursor: pointer; letter-spacing: .03em;
+  }
+  #girar:hover { background: #eab95f; }
+  #girar:focus-visible { outline: 2px solid #ece4d4; outline-offset: 2px; }
+  #sem-webgl {
+    position: fixed; inset: auto 18px 18px 18px; z-index: 4; display: none;
+    background: #101312; border: 1px solid #c98a2d; padding: 14px 16px;
+    font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    #hud { top: 12px; left: 12px; padding: 10px 12px; }
+    #hud h1 { font-size: 16px; }
+    #hud p { font-size: 11px; margin-bottom: 8px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Frasco de perfume de vidro grosso com líquido âmbar e tampa de metal dourado sobre mesa de pedra escura, com luz âmbar atravessando o vidro"></canvas>
+
+<div id="hud">
+  <p class="mat">Vidro grosso · âmbar · metal escovado</p>
+  <h1>Frasco de perfume</h1>
+  <p>Arraste para orbitar, role para aproximar. A luz entra por trás, atravessa o líquido e cai colorida na mesa.</p>
+  <button id="girar" type="button">Pausar giro</button>
+</div>
+<div id="sem-webgl">Seu navegador não liberou WebGL, então o frasco não aparece aqui. Tente um navegador atual com aceleração gráfica ligada.</div>
+
+<script>
+"use strict";
+/* Frasco de perfume hiper-realista em WebGL puro, sem biblioteca e sem
+   nenhum arquivo externo. A cena inteira é raymarching de SDF no shader:
+   vidro com espessura fingida por corda interna, líquido âmbar com
+   absorção de Beer-Lambert pela distância atravessada, menisco, tampa de
+   metal escovado com F0 de ouro, sombra dura e caustic colorido na mesa. */
+
+var canvas = document.getElementById("cena");
+var botao = document.getElementById("girar");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false, depth: false, stencil: false })
+      || canvas.getContext("experimental-webgl");
+
+if (!gl) {
+  document.getElementById("sem-webgl").style.display = "block";
+  botao.disabled = true;
+} else {
+  iniciar();
+}
+
+function iniciar() {
+  var VERT = [
+    "attribute vec2 aPos;",
+    "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }"
+  ].join("\n");
+
+  var FRAG = [
+    "precision highp float;",
+    "uniform vec2 uRes;",
+    "uniform float uTempo;",
+    "uniform float uAzimute;",
+    "uniform float uPolar;",
+    "uniform float uDistancia;",
+    "",
+    "/* Materiais e luz: os mesmos nomes e valores do planejamento. */",
+    "const float IOR_VIDRO = 1.52;",
+    "const float ROUGH_VIDRO = 0.045;",
+    "const vec3 SIGMA_AMBAR = vec3(0.22, 1.05, 2.45);",
+    "const vec3 SIGMA_VIDRO = vec3(0.34, 0.26, 0.22);",
+    "const vec3 F0_OURO = vec3(1.00, 0.71, 0.29);",
+    "const float ROUGH_TAMPA = 0.32;",
+    "const float ROUGH_MESA = 0.38;",
+    "const vec3 LUZ_CHAVE_POS = vec3(-3.0, 4.2, -2.2);",
+    "const vec3 LUZ_PREENCH_POS = vec3(2.4, 1.9, 4.2);",
+    "const float EXPOSICAO_ACES = 1.14;",
+    "const float NIVEL_MENISCO = 1.18;",
+    "const float BASE_ESPESSA = 0.22;",
+    "const float PI = 3.14159265;",
+    "",
+    "float hash21(vec2 p) {",
+    "  p = fract(p * vec2(123.34, 456.21));",
+    "  p += dot(p, p + 45.32);",
+    "  return fract(p.x * p.y);",
+    "}",
+    "float ruido2(vec2 p) {",
+    "  vec2 i = floor(p);",
+    "  vec2 f = fract(p);",
+    "  vec2 u = f * f * (3.0 - 2.0 * f);",
+    "  float a = hash21(i);",
+    "  float b = hash21(i + vec2(1.0, 0.0));",
+    "  float c = hash21(i + vec2(0.0, 1.0));",
+    "  float d = hash21(i + vec2(1.0, 1.0));",
+    "  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);",
+    "}",
+    "float fbm2(vec2 p) {",
+    "  float v = 0.0;",
+    "  float amp = 0.55;",
+    "  for (int i = 0; i < 4; i++) {",
+    "    v += amp * ruido2(p);",
+    "    p = p * 2.03 + vec2(17.3, 9.1);",
+    "    amp *= 0.5;",
+    "  }",
+    "  return v;",
+    "}",
+    "",
+    "/* ---------- SDFs ---------- */",
+    "float sdCaixaRedonda(vec3 p, vec3 b, float r) {",
+    "  vec3 q = abs(p) - b;",
+    "  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;",
+    "}",
+    "float sdCilindroY(vec3 p, float r, float h) {",
+    "  vec2 d = vec2(length(p.xz) - r, abs(p.y) - h);",
+    "  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));",
+    "}",
+    "float smin(float a, float b, float k) {",
+    "  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);",
+    "  return mix(b, a, h) - k * h * (1.0 - h);",
+    "}",
+    "",
+    "/* Corpo de vidro: 1.05 x 1.55 x 0.62, cantos bem arredondados,",
+    "   gargalo curto e anel de vidro sob o colar metálico. */",
+    "float sdfVidro(vec3 p) {",
+    "  float corpo = sdCaixaRedonda(p - vec3(0.0, 0.775, 0.0), vec3(0.395, 0.645, 0.180), 0.130);",
+    "  float gargalo = sdCilindroY(p - vec3(0.0, 1.660, 0.0), 0.155, 0.210);",
+    "  float anel = sdCilindroY(p - vec3(0.0, 1.545, 0.0), 0.190, 0.045);",
+    "  float d = smin(corpo, gargalo, 0.070);",
+    "  d = smin(d, anel, 0.030);",
+    "  return d;",
+    "}",
+    "",
+    "/* Líquido recuado das paredes: sobra parede de vidro visível dos lados",
+    "   e uma base espessa de 0.22 embaixo, como frasco de perfume de verdade.",
+    "   O topo sobe perto da parede: é a curva do menisco. */",
+    "float sdfLiquido(vec3 p) {",
+    "  float corpo = sdCaixaRedonda(p - vec3(0.0, 0.700, 0.0), vec3(0.355, 0.395, 0.150), 0.085);",
+    "  float borda = max(abs(p.x) / 0.440, abs(p.z) / 0.235);",
+    "  float topo = NIVEL_MENISCO + 0.038 * pow(clamp(borda, 0.0, 1.0), 6.0);",
+    "  float corte = p.y - topo;",
+    "  float fundo = BASE_ESPESSA - p.y;",
+    "  return max(corpo, max(corte, fundo));",
+    "}",
+    "",
+    "float sdfTampa(vec3 p) {",
+    "  return sdCaixaRedonda(p - vec3(0.0, 2.170, 0.0), vec3(0.265, 0.265, 0.165), 0.045);",
+    "}",
+    "float sdfColar(vec3 p) {",
+    "  return sdCilindroY(p - vec3(0.0, 1.800, 0.0), 0.195, 0.090);",
+    "}",
+    "float sdfRotulo(vec3 p) {",
+    "  return sdCaixaRedonda(p - vec3(0.0, 0.640, 0.312), vec3(0.288, 0.188, 0.006), 0.012);",
+    "}",
+    "float sdfMesa(vec3 p) {",
+    "  return sdCilindroY(p - vec3(0.0, -0.070, 0.0), 7.5, 0.070);",
+    "}",
+    "",
+    "/* Materiais: 1 vidro, 2 líquido, 3 tampa, 4 colar, 5 rótulo, 6 mesa.",
+    "   Modos de marcha: 0 opacos+líquido, 1 só vidro, 2 só opacos. */",
+    "vec2 sdfModo(vec3 p, int modo) {",
+    "  vec2 r = vec2(1e5, 0.0);",
+    "  if (modo == 1) {",
+    "    return vec2(sdfVidro(p), 1.0);",
+    "  }",
+    "  float dTampa = sdfTampa(p);",
+    "  if (dTampa < r.x) r = vec2(dTampa, 3.0);",
+    "  float dColar = sdfColar(p);",
+    "  if (dColar < r.x) r = vec2(dColar, 4.0);",
+    "  float dRotulo = sdfRotulo(p);",
+    "  if (dRotulo < r.x) r = vec2(dRotulo, 5.0);",
+    "  float dMesa = sdfMesa(p);",
+    "  if (dMesa < r.x) r = vec2(dMesa, 6.0);",
+    "  if (modo == 0) {",
+    "    float dLiquido = sdfLiquido(p);",
+    "    if (dLiquido < r.x) r = vec2(dLiquido, 2.0);",
+    "  }",
+    "  return r;",
+    "}",
+    "",
+    "vec3 marchar(vec3 ro, vec3 rd, int modo, float tMax) {",
+    "  float t = 0.015;",
+    "  float mat = 0.0;",
+    "  for (int i = 0; i < 110; i++) {",
+    "    vec3 p = ro + rd * t;",
+    "    vec2 h = sdfModo(p, modo);",
+    "    mat = h.y;",
+    "    if (h.x < 0.0006 + 0.00045 * t) return vec3(t, mat, 1.0);",
+    "    t += max(h.x * 0.92, 0.0025);",
+    "    if (t > tMax) break;",
+    "  }",
+    "  return vec3(tMax, 0.0, 0.0);",
+    "}",
+    "",
+    "vec3 normalModo(vec3 p, int modo) {",
+    "  float e = 0.0016;",
+    "  vec2 k = vec2(1.0, -1.0);",
+    "  vec3 n = k.xyy * sdfModo(p + k.xyy * e, modo).x",
+    "         + k.yyx * sdfModo(p + k.yyx * e, modo).x",
+    "         + k.yxy * sdfModo(p + k.yxy * e, modo).x",
+    "         + k.xxx * sdfModo(p + k.xxx * e, modo).x;",
+    "  return normalize(n);",
+    "}",
+    "",
+    "/* Corda interna: quanto o raio anda dentro de um sólido. É isso que",
+    "   dá espessura ao vidro e profundidade ao âmbar, sem fingir com alfa. */",
+    "float cordaInterna(vec3 ro, vec3 rd, int modo, float tMax) {",
+    "  float t = 0.012;",
+    "  for (int i = 0; i < 56; i++) {",
+    "    vec3 p = ro + rd * t;",
+    "    float d = (modo == 1) ? sdfVidro(p) : sdfLiquido(p);",
+    "    if (d > 0.015) return t;",
+    "    t += 0.028;",
+    "    if (t > tMax) return tMax;",
+    "  }",
+    "  return tMax;",
+    "}",
+    "",
+    "/* ---------- Ambiente procedural com cards ---------- */",
+    "float cardRetangulo(vec3 dir, vec3 centro, vec3 direita, vec3 cima, vec2 meia, float aspereza) {",
+    "  float denom = dot(dir, centro);",
+    "  if (denom < 0.05) return 0.0;",
+    "  vec2 q = vec2(dot(dir, direita), dot(dir, cima)) / denom;",
+    "  float suav = 0.012 + aspereza * 1.35;",
+    "  vec2 m = (1.0-smoothstep(meia - suav, meia + suav, abs(q)));",
+    "  return m.x * m.y;",
+    "}",
+    "",
+    "vec3 ambiente(vec3 dir, float aspereza) {",
+    "  float altura = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);",
+    "  vec3 base = mix(vec3(0.020, 0.018, 0.014), vec3(0.055, 0.070, 0.068), pow(altura, 1.6));",
+    "  base = mix(base, vec3(0.008, 0.010, 0.010), smoothstep(0.55, 1.0, altura));",
+    "  /* Softbox principal atrás e à esquerda, alinhado com a luz-chave:",
+    "     é ele que desenha a borda branca no ombro do frasco. */",
+    "  vec3 cChave = normalize(vec3(-0.58, 0.62, -0.42));",
+    "  vec3 dChave = normalize(cross(vec3(0.0, 1.0, 0.0), cChave));",
+    "  vec3 uChave = cross(cChave, dChave);",
+    "  float chave = cardRetangulo(dir, cChave, dChave, uChave, vec2(0.34, 0.55), aspereza);",
+    "  base += vec3(1.00, 0.88, 0.72) * chave * mix(7.5, 1.6, clamp(aspereza * 2.2, 0.0, 1.0));",
+    "  /* Faixa vertical fria à direita: risca o vidro e a tampa. */",
+    "  vec3 cFaixa = normalize(vec3(0.78, 0.22, -0.05));",
+    "  vec3 dFaixa = normalize(cross(vec3(0.0, 1.0, 0.0), cFaixa));",
+    "  vec3 uFaixa = cross(cFaixa, dFaixa);",
+    "  float faixa = cardRetangulo(dir, cFaixa, dFaixa, uFaixa, vec2(0.075, 0.85), aspereza);",
+    "  base += vec3(0.72, 0.82, 0.95) * faixa * mix(4.2, 1.0, clamp(aspereza * 2.2, 0.0, 1.0));",
+    "  /* Card de teto, para o topo da tampa não virar buraco preto. */",
+    "  vec3 cTeto = normalize(vec3(0.10, 1.0, 0.18));",
+    "  vec3 dTeto = normalize(cross(vec3(0.0, 0.0, 1.0), cTeto));",
+    "  vec3 uTeto = cross(cTeto, dTeto);",
+    "  float teto = cardRetangulo(dir, cTeto, dTeto, uTeto, vec2(0.85, 0.30), aspereza);",
+    "  base += vec3(0.90, 0.92, 0.90) * teto * mix(2.6, 0.8, clamp(aspereza * 2.2, 0.0, 1.0));",
+    "  /* Preenchimento frontal fraco, só para o rótulo e a frente da tampa. */",
+    "  vec3 cFrente = normalize(vec3(0.25, 0.12, 1.0));",
+    "  vec3 dFrente = normalize(cross(vec3(0.0, 1.0, 0.0), cFrente));",
+    "  vec3 uFrente = cross(cFrente, dFrente);",
+    "  float frente = cardRetangulo(dir, cFrente, dFrente, uFrente, vec2(0.95, 0.70), aspereza + 0.25);",
+    "  base += vec3(0.85, 0.80, 0.70) * frente * 0.34;",
+    "  /* Rebote quente da mesa, vindo de baixo. */",
+    "  base += vec3(0.30, 0.16, 0.05) * (1.0-smoothstep(-0.65, 0.05, dir.y)) * 0.55;",
+    "  return base;",
+    "}",
+    "",
+    "vec3 fundo(vec3 rd) {",
+    "  float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);",
+    "  vec3 cor = mix(vec3(0.016, 0.020, 0.018), vec3(0.045, 0.062, 0.058), pow(h, 1.35));",
+    "  cor = mix(cor, vec3(0.006, 0.008, 0.008), smoothstep(0.62, 1.0, h));",
+    "  /* Janela desfocada atrás, à esquerda: brilho com borda, sem estourar. */",
+    "  vec3 cJanela = normalize(vec3(-0.62, 0.38, -0.68));",
+    "  vec3 dJanela = normalize(cross(vec3(0.0, 1.0, 0.0), cJanela));",
+    "  vec3 uJanela = cross(cJanela, dJanela);",
+    "  float janela = cardRetangulo(rd, cJanela, dJanela, uJanela, vec2(0.42, 0.66), 0.30);",
+    "  cor += vec3(0.98, 0.82, 0.58) * janela * 0.42;",
+    "  float barra = cardRetangulo(rd, cJanela, dJanela, uJanela, vec2(0.035, 0.66), 0.30);",
+    "  cor -= vec3(0.10, 0.08, 0.05) * barra;",
+    "  return cor;",
+    "}",
+    "",
+    "/* ---------- PBR ---------- */",
+    "float distribuicaoGGX(vec3 n, vec3 h, float aspereza) {",
+    "  float a = aspereza * aspereza;",
+    "  float a2 = a * a;",
+    "  float ndh = max(dot(n, h), 0.0);",
+    "  float denom = ndh * ndh * (a2 - 1.0) + 1.0;",
+    "  return a2 / max(PI * denom * denom, 1e-6);",
+    "}",
+    "float geometriaSmith(vec3 n, vec3 v, vec3 l, float aspereza) {",
+    "  float k = (aspereza + 1.0) * (aspereza + 1.0) / 8.0;",
+    "  float ndv = max(dot(n, v), 0.0);",
+    "  float ndl = max(dot(n, l), 0.0);",
+    "  float gv = ndv / max(ndv * (1.0 - k) + k, 1e-6);",
+    "  float gl = ndl / max(ndl * (1.0 - k) + k, 1e-6);",
+    "  return gv * gl;",
+    "}",
+    "vec3 fresnelSchlick(float cosTeta, vec3 f0) {",
+    "  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTeta, 0.0, 1.0), 5.0);",
+    "}",
+    "vec3 especularGGX(vec3 n, vec3 v, vec3 l, float aspereza, vec3 f0) {",
+    "  vec3 h = normalize(v + l);",
+    "  float d = distribuicaoGGX(n, h, aspereza);",
+    "  float g = geometriaSmith(n, v, l, aspereza);",
+    "  vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);",
+    "  float denom = max(4.0 * max(dot(n, v), 0.0) * max(dot(n, l), 0.0), 1e-5);",
+    "  return d * g * f / denom;",
+    "}",
+    "",
+    "/* Sombra dura: marcha curta até a luz-chave. Vidro e líquido deixam",
+    "   passar parte da luz já tingida; tampa e colar bloqueiam de verdade. */",
+    "vec3 fatorSombra(vec3 p, vec3 n) {",
+    "  vec3 paraLuz = LUZ_CHAVE_POS - p;",
+    "  float distLuz = length(paraLuz);",
+    "  vec3 l = paraLuz / distLuz;",
+    "  vec3 ro = p + n * 0.012 + l * 0.010;",
+    "  float t = 0.020;",
+    "  vec3 fator = vec3(1.0);",
+    "  float penumbra = 1.0;",
+    "  for (int i = 0; i < 48; i++) {",
+    "    vec3 q = ro + l * t;",
+    "    float dVidro = sdfVidro(q);",
+    "    float dLiquido = sdfLiquido(q);",
+    "    float dMetal = min(sdfTampa(q), sdfColar(q));",
+    "    float d = min(dMetal, min(dVidro, dLiquido));",
+    "    if (d < 0.0015) {",
+    "      if (dMetal <= dVidro && dMetal <= dLiquido) return vec3(0.06);",
+    "      if (dLiquido < dVidro) return vec3(0.52, 0.30, 0.13);",
+    "      return vec3(0.62, 0.55, 0.44);",
+    "    }",
+    "    penumbra = min(penumbra, 26.0 * d / t);",
+    "    t += clamp(d * 0.9, 0.008, 0.22);",
+    "    if (t > distLuz) break;",
+    "  }",
+    "  return fator * clamp(penumbra, 0.10, 1.0);",
+    "}",
+    "",
+    "/* Caustic: a luz que atravessa o frasco se concentra na mesa, na frente",
+    "   e à direita. Filamentos finos âmbar dentro da sombra tingida. */",
+    "vec3 causticMesa(vec3 p) {",
+    "  vec2 centro = vec2(0.98, 0.72);",
+    "  vec2 q = p.xz - centro;",
+    "  float ca = cos(-0.62);",
+    "  float sa = sin(-0.62);",
+    "  vec2 r = mat2(ca, -sa, sa, ca) * q;",
+    "  float mascara = exp(-(r.x * r.x / 1.45 + r.y * r.y / 0.42));",
+    "  if (mascara < 0.003) return vec3(0.0);",
+    "  float deriva = uTempo * 0.05;",
+    "  float n1 = fbm2(p.xz * 3.1 + vec2(deriva, -deriva * 0.7));",
+    "  float n2 = fbm2(p.xz * 5.7 - vec2(deriva * 0.6, deriva));",
+    "  float f1 = pow(1.0 - abs(sin(r.x * 8.5 + n1 * 9.0 + r.y * 3.0)), 7.0);",
+    "  float f2 = pow(1.0 - abs(sin(r.y * 11.0 - n2 * 8.0 - r.x * 2.0)), 9.0);",
+    "  float filamento = clamp(f1 * 0.85 + f2 * 0.65 + f1 * f2 * 1.6, 0.0, 1.6);",
+    "  float nucleo = exp(-r.y * r.y / 0.055) * exp(-r.x * r.x / 0.85);",
+    "  vec3 cor = vec3(1.00, 0.42, 0.07) * filamento * 1.55",
+    "           + vec3(1.00, 0.68, 0.22) * nucleo * 0.85;",
+    "  return cor * mascara;",
+    "}",
+    "",
+    "vec3 luzDireta(vec3 p, vec3 n, vec3 v, vec3 albedo, float aspereza, vec3 f0, float metalico) {",
+    "  vec3 cor = vec3(0.0);",
+    "  vec3 lChave = normalize(LUZ_CHAVE_POS - p);",
+    "  float ndlChave = max(dot(n, lChave), 0.0);",
+    "  vec3 sombra = fatorSombra(p, n);",
+    "  vec3 difusa = albedo / PI * (1.0 - metalico);",
+    "  cor += (difusa + especularGGX(n, v, lChave, aspereza, f0))",
+    "       * vec3(1.00, 0.86, 0.66) * 5.2 * ndlChave * sombra;",
+    "  vec3 lPre = normalize(LUZ_PREENCH_POS - p);",
+    "  float ndlPre = max(dot(n, lPre), 0.0);",
+    "  cor += (difusa + especularGGX(n, v, lPre, aspereza, f0))",
+    "       * vec3(0.82, 0.86, 0.92) * 0.85 * ndlPre;",
+    "  return cor;",
+    "}",
+    "",
+    "/* ---------- Materiais opacos ---------- */",
+    "vec3 sombrearMetal(vec3 p, vec3 n, vec3 rd, float ehTampa) {",
+    "  vec3 v = -rd;",
+    "  float angulo = atan(p.z, p.x);",
+    "  /* Escovado vertical: aspereza risca ao redor, nunca lisa de plástico. */",
+    "  float escova = ruido2(vec2(angulo * 26.0, p.y * 3.0));",
+    "  float risco = smoothstep(0.965, 1.0, ruido2(vec2(angulo * 90.0, p.y * 1.5)));",
+    "  float aspereza = (ehTampa > 0.5 ? ROUGH_TAMPA : 0.22)",
+    "                 + escova * 0.13 + risco * 0.18;",
+    "  vec3 nPert = normalize(n + vec3(sin(angulo * 140.0), 0.0, cos(angulo * 140.0)) * 0.012 * (1.0 - abs(n.y)));",
+    "  if (ehTampa < 0.5) {",
+    "    /* Colar recartilhado: sulcos verticais de verdade na normal. */",
+    "    float sulco = sin(angulo * 44.0);",
+    "    nPert = normalize(n + vec3(cos(angulo), 0.0, sin(angulo)) * sulco * 0.10 * (1.0 - abs(n.y)));",
+    "  }",
+    "  vec3 f0 = ehTampa > 0.5 ? F0_OURO : F0_OURO * vec3(0.92, 0.90, 0.88);",
+    "  vec3 reflexo = ambiente(reflect(rd, nPert), aspereza);",
+    "  vec3 fres = fresnelSchlick(max(dot(nPert, v), 0.0), f0);",
+    "  vec3 cor = reflexo * fres * 1.15;",
+    "  cor += luzDireta(p, nPert, v, vec3(0.0), aspereza, f0, 1.0);",
+    "  /* Sulco escuro perto da base da tampa, onde ela encaixa no colar. */",
+    "  float sulcoBase = (1.0-smoothstep(0.0, 0.035, abs(p.y - 1.925))) * ehTampa;",
+    "  cor *= 1.0 - sulcoBase * 0.45;",
+    "  /* Poeira e manuseio no topo: clareia a aspereza, não a cor. */",
+    "  float topo = smoothstep(0.75, 1.0, n.y) * fbm2(p.xz * 14.0);",
+    "  cor += ambiente(reflect(rd, n), 0.55) * topo * 0.10;",
+    "  return cor;",
+    "}",
+    "",
+    "vec3 sombrearRotulo(vec3 p, vec3 n, vec3 rd) {",
+    "  vec3 v = -rd;",
+    "  vec2 uv = vec2(p.x / 0.60 + 0.5, (p.y - 0.640) / 0.40 + 0.5);",
+    "  float fibra = fbm2(p.xy * vec2(90.0, 130.0));",
+    "  vec3 papel = vec3(0.905, 0.855, 0.745) * (0.94 + fibra * 0.09);",
+    "  /* Moldura fina impressa e linhas de texto desenhadas, sem fonte externa. */",
+    "  vec2 borda = min(uv, 1.0 - uv);",
+    "  float moldura = (1.0-smoothstep(0.006, 0.012, abs(min(borda.x, borda.y) - 0.055)));",
+    "  papel = mix(papel, vec3(0.16, 0.13, 0.09), moldura * 0.85);",
+    "  float linha1 = (1.0-smoothstep(0.008, 0.020, abs(uv.y - 0.700))) * (1.0-smoothstep(0.30, 0.34, abs(uv.x - 0.5)));",
+    "  float linha2 = (1.0-smoothstep(0.006, 0.014, abs(uv.y - 0.575))) * (1.0-smoothstep(0.22, 0.26, abs(uv.x - 0.5)));",
+    "  float linha3 = (1.0-smoothstep(0.004, 0.010, abs(uv.y - 0.390))) * (1.0-smoothstep(0.26, 0.30, abs(uv.x - 0.5)));",
+    "  float linha4 = (1.0-smoothstep(0.004, 0.010, abs(uv.y - 0.315))) * (1.0-smoothstep(0.16, 0.20, abs(uv.x - 0.5)));",
+    "  float texto = clamp(linha1 + linha2 * 0.8 + linha3 * 0.65 + linha4 * 0.65, 0.0, 1.0);",
+    "  papel = mix(papel, vec3(0.13, 0.10, 0.07), texto * 0.88);",
+    "  float selo = (1.0-smoothstep(0.045, 0.055, length((uv - vec2(0.5, 0.175)) * vec2(1.5, 1.0))));",
+    "  papel = mix(papel, vec3(0.62, 0.34, 0.08), selo * 0.9);",
+    "  vec3 cor = luzDireta(p, n, v, papel, 0.92, vec3(0.04), 0.0);",
+    "  cor += papel * ambiente(n, 0.85) * 0.55;",
+    "  return cor;",
+    "}",
+    "",
+    "vec3 sombrearMesa(vec3 p, vec3 n, vec3 rd) {",
+    "  vec3 v = -rd;",
+    "  float veio = fbm2(p.xz * vec2(1.4, 3.2) + fbm2(p.xz * 0.8) * 2.4);",
+    "  float veioFino = smoothstep(0.72, 0.95, fbm2(p.xz * vec2(6.0, 11.0)));",
+    "  vec3 pedra = mix(vec3(0.030, 0.033, 0.034), vec3(0.075, 0.078, 0.074), veio);",
+    "  pedra += vec3(0.05, 0.048, 0.040) * veioFino;",
+    "  float aspereza = ROUGH_MESA + (fbm2(p.xz * 9.0) - 0.5) * 0.22;",
+    "  vec3 cor = luzDireta(p, n, v, pedra, aspereza, vec3(0.04), 0.0);",
+    "  /* Reflexo borrado do frasco na pedra polida: marcha curta no raio",
+    "     refletido, cor simplificada por material, misturada pelo Fresnel. */",
+    "  vec3 rdRef = reflect(rd, n);",
+    "  rdRef = normalize(rdRef + vec3(ruido2(p.xz * 22.0) - 0.5, 0.0, ruido2(p.zx * 22.0) - 0.5) * 0.05);",
+    "  vec3 acerto = marchar(p + n * 0.015, rdRef, 0, 6.0);",
+    "  vec3 corReflexo = ambiente(rdRef, aspereza);",
+    "  if (acerto.z > 0.5 && acerto.y > 1.5 && acerto.y < 2.5) {",
+    "    corReflexo = vec3(0.55, 0.22, 0.035) * 1.5;",
+    "  } else if (acerto.z > 0.5 && acerto.y > 2.5 && acerto.y < 4.5) {",
+    "    corReflexo = F0_OURO * ambiente(rdRef, 0.35) * 1.2;",
+    "  }",
+    "  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(0.04));",
+    "  cor += corReflexo * fres * 0.85;",
+    "  cor += pedra * ambiente(n, 0.9) * 0.35;",
+    "  /* Contato duro na base: anel escuro colado no frasco, sem flutuar. */",
+    "  float distBase = length(p.xz / vec2(0.60, 0.40));",
+    "  float contato = (1.0-smoothstep(1.02, 1.55, distBase));",
+    "  cor *= 1.0 - contato * 0.62;",
+    "  cor += causticMesa(p);",
+    "  float longe = smoothstep(3.2, 7.2, length(p.xz));",
+    "  cor = mix(cor, vec3(0.012, 0.016, 0.015), longe * 0.85);",
+    "  return cor;",
+    "}",
+    "",
+    "vec3 sombrearOpaco(vec3 p, vec3 n, vec3 rd, float mat) {",
+    "  if (mat > 2.5 && mat < 3.5) return sombrearMetal(p, n, rd, 1.0);",
+    "  if (mat > 3.5 && mat < 4.5) return sombrearMetal(p, n, rd, 0.0);",
+    "  if (mat > 4.5 && mat < 5.5) return sombrearRotulo(p, n, rd);",
+    "  return sombrearMesa(p, n, rd);",
+    "}",
+    "",
+    "/* ---------- Líquido âmbar ---------- */",
+    "vec3 sombrearLiquido(vec3 p, vec3 n, vec3 rd) {",
+    "  vec3 v = -rd;",
+    "  /* Espessura atravessada manda na cor: centro fundo e avermelhado,",
+    "     borda fina dourada. Beer-Lambert com a corda medida no SDF. */",
+    "  float corda = cordaInterna(p, rd, 2, 1.6);",
+    "  vec3 absorcao = exp(-SIGMA_AMBAR * corda);",
+    "  vec3 saida = p + rd * (corda + 0.03);",
+    "  vec3 atras = marchar(saida, rd, 2, 9.0);",
+    "  vec3 corAtras;",
+    "  if (atras.z > 0.5) {",
+    "    vec3 q = saida + rd * atras.x;",
+    "    vec3 nq = normalModo(q, 2);",
+    "    corAtras = sombrearOpaco(q, nq, rd, atras.y);",
+    "  } else {",
+    "    corAtras = fundo(rd) * 2.4 + ambiente(rd, 0.4) * 0.8;",
+    "  }",
+    "  /* Contraluz: olhar na direção da luz-chave acende o âmbar por dentro. */",
+    "  vec3 paraLuz = normalize(LUZ_CHAVE_POS - p);",
+    "  float contraluz = pow(max(dot(rd, paraLuz), 0.0), 3.0);",
+    "  vec3 transmitida = corAtras * absorcao * (1.15 + contraluz * 2.6);",
+    "  transmitida += vec3(0.85, 0.34, 0.045) * absorcao * contraluz * 1.35;",
+    "  /* Superfície: reflexo de card pelo Fresnel e brilho GGX curto. */",
+    "  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(0.02));",
+    "  vec3 reflexo = ambiente(reflect(rd, n), 0.07);",
+    "  vec3 cor = mix(transmitida, reflexo, clamp(fres * 1.6, 0.0, 0.92));",
+    "  cor += especularGGX(n, v, paraLuz, 0.08, vec3(0.02))",
+    "       * vec3(1.0, 0.86, 0.66) * 5.2 * max(dot(n, paraLuz), 0.0);",
+    "  /* Menisco: linha clara onde o líquido sobe e encosta no vidro. */",
+    "  float borda = max(abs(p.x) / 0.440, abs(p.z) / 0.235);",
+    "  float menisco = smoothstep(0.80, 0.995, borda) * smoothstep(0.35, 0.85, n.y);",
+    "  cor += vec3(1.0, 0.78, 0.42) * menisco * 0.85;",
+    "  float meniscoLateral = smoothstep(0.94, 1.0, borda)",
+    "    * (1.0-smoothstep(0.0, 0.10, abs(p.y - (NIVEL_MENISCO + 0.02))));",
+    "  cor += vec3(1.0, 0.72, 0.34) * meniscoLateral * 0.55;",
+    "  /* Microbolhas presas perto do topo: pontos que pegam a luz. */",
+    "  vec2 celula = floor(p.xz * 46.0);",
+    "  float bolha = step(0.986, hash21(celula))",
+    "    * (1.0-smoothstep(0.02, 0.30, NIVEL_MENISCO - p.y)) * smoothstep(0.4, 0.9, n.y);",
+    "  cor += vec3(1.0, 0.85, 0.55) * bolha * 0.7;",
+    "  return cor;",
+    "}",
+    "",
+    "/* ---------- Vidro grosso ---------- */",
+    "vec3 sombrearVidro(vec3 p, vec3 n, vec3 rd) {",
+    "  vec3 v = -rd;",
+    "  /* Digital e manuseio: a aspereza varia em manchas, borrando o card",
+    "     refletido só onde o dedo passou. Nada de brilho uniforme. */",
+    "  float digital = fbm2(p.xy * vec2(7.0, 11.0) + p.z * 3.0);",
+    "  float mancha = smoothstep(0.58, 0.86, digital) * smoothstep(0.25, 0.75, abs(n.z));",
+    "  float aspereza = ROUGH_VIDRO + mancha * 0.16",
+    "                 + smoothstep(0.97, 1.0, ruido2(p.xy * 160.0)) * 0.05;",
+    "  vec3 rdDentro = refract(rd, n, 1.0 / IOR_VIDRO);",
+    "  if (dot(rdDentro, rdDentro) < 0.001) rdDentro = rd;",
+    "  rdDentro = normalize(rdDentro);",
+    "  /* Corda no vidro: base e cantos, onde o caminho é longo, tingem mais. */",
+    "  float corda = cordaInterna(p, rdDentro, 1, 2.2);",
+    "  vec3 tinta = exp(-SIGMA_VIDRO * corda * 1.35);",
+    "  /* O que se vê através: líquido, opacos ou fundo, já refratado. */",
+    "  vec3 dentro = marchar(p + rdDentro * 0.012, rdDentro, 0, 10.0);",
+    "  vec3 transmitida;",
+    "  if (dentro.z > 0.5) {",
+    "    vec3 q = p + rdDentro * (0.012 + dentro.x);",
+    "    vec3 nq = normalModo(q, 0);",
+    "    if (dentro.y > 1.5 && dentro.y < 2.5) {",
+    "      transmitida = sombrearLiquido(q, nq, rdDentro);",
+    "    } else {",
+    "      transmitida = sombrearOpaco(q, nq, rdDentro, dentro.y);",
+    "    }",
+    "  } else {",
+    "    transmitida = fundo(rdDentro) * 2.2 + ambiente(rdDentro, 0.35) * 0.7;",
+    "  }",
+    "  transmitida *= tinta;",
+    "  /* Reflexo externo pelo Fresnel: de frente quase some, na borda manda. */",
+    "  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(0.04));",
+    "  vec3 reflexo = ambiente(reflect(rd, n), aspereza);",
+    "  vec3 cor = mix(transmitida, reflexo, clamp(fres * 1.35, 0.0, 0.94));",
+    "  vec3 paraLuz = normalize(LUZ_CHAVE_POS - p);",
+    "  cor += especularGGX(n, v, paraLuz, aspereza, vec3(0.04))",
+    "       * vec3(1.0, 0.86, 0.66) * 5.2 * max(dot(n, paraLuz), 0.0);",
+    "  /* Borda de espessura: o contorno do frasco acende com a faixa fria,",
+    "     denunciando a parede grossa em vez de uma casca fina. */",
+    "  float contorno = pow(1.0 - abs(dot(n, v)), 3.0);",
+    "  cor += vec3(0.55, 0.68, 0.80) * contorno * 0.30;",
+    "  cor += vec3(1.0, 0.62, 0.20) * contorno * (1.0-smoothstep(0.0, 0.30, p.y)) * 0.35;",
+    "  return cor;",
+    "}",
+    "",
+    "/* ---------- Pós: ACES, gama, vinheta, grão ---------- */",
+    "vec3 aces(vec3 x) {",
+    "  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);",
+    "}",
+    "",
+    "void main() {",
+    "  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;",
+    "  float az = uAzimute;",
+    "  float pol = clamp(uPolar, 0.35, 1.42);",
+    "  vec3 alvo = vec3(0.0, 1.16, 0.0);",
+    "  vec3 olho = alvo + uDistancia * vec3(",
+    "    sin(pol) * sin(az), cos(pol), sin(pol) * cos(az));",
+    "  vec3 frente = normalize(alvo - olho);",
+    "  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));",
+    "  vec3 cima = cross(direita, frente);",
+    "  float focal = 2.55;",
+    "  vec3 rd = normalize(frente * focal + direita * uv.x + cima * uv.y);",
+    "",
+    "  vec3 acertoVidro = marchar(olho, rd, 1, 14.0);",
+    "  vec3 acertoDentro = marchar(olho, rd, 0, 14.0);",
+    "  vec3 cor;",
+    "  if (acertoVidro.z > 0.5 && (acertoDentro.z < 0.5 || acertoVidro.x < acertoDentro.x + 0.002)) {",
+    "    vec3 p = olho + rd * acertoVidro.x;",
+    "    vec3 n = normalModo(p, 1);",
+    "    cor = sombrearVidro(p, n, rd);",
+    "  } else if (acertoDentro.z > 0.5) {",
+    "    vec3 p = olho + rd * acertoDentro.x;",
+    "    vec3 n = normalModo(p, 0);",
+    "    if (acertoDentro.y > 1.5 && acertoDentro.y < 2.5) {",
+    "      cor = sombrearLiquido(p, n, rd);",
+    "    } else {",
+    "      cor = sombrearOpaco(p, n, rd, acertoDentro.y);",
+    "    }",
+    "  } else {",
+    "    cor = fundo(rd);",
+    "  }",
+    "",
+    "  cor = aces(cor * EXPOSICAO_ACES);",
+    "  cor = pow(cor, vec3(0.4545));",
+    "  float vinheta = (1.0-smoothstep(0.45, 1.55, length(uv * vec2(0.82, 1.0))));",
+    "  cor *= mix(0.72, 1.0, vinheta);",
+    "  float grao = hash21(gl_FragCoord.xy + fract(uTempo) * 371.0) - 0.5;",
+    "  cor += grao * 0.012;",
+    "  gl_FragColor = vec4(clamp(cor, 0.0, 1.0), 1.0);",
+    "}"
+  ].join("\n");
+
+  function compilar(tipo, fonte) {
+    var sh = gl.createShader(tipo);
+    gl.shaderSource(sh, fonte);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      var log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error("Shader não compilou: " + log);
+    }
+    return sh;
+  }
+
+  var programa;
+  try {
+    programa = gl.createProgram();
+    gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+    gl.linkProgram(programa);
+    if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+      throw new Error("Programa não ligou: " + gl.getProgramInfoLog(programa));
+    }
+  } catch (erro) {
+    document.getElementById("sem-webgl").style.display = "block";
+    document.getElementById("sem-webgl").textContent =
+      "Algo falhou ao montar a cena neste navegador. Recarregue a página; se continuar, tente outro navegador.";
+    botao.disabled = true;
+    return;
+  }
+  gl.useProgram(programa);
+
+  var buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  var aPos = gl.getAttribLocation(programa, "aPos");
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+  var uRes = gl.getUniformLocation(programa, "uRes");
+  var uTempo = gl.getUniformLocation(programa, "uTempo");
+  var uAzimute = gl.getUniformLocation(programa, "uAzimute");
+  var uPolar = gl.getUniformLocation(programa, "uPolar");
+  var uDistancia = gl.getUniformLocation(programa, "uDistancia");
+
+  var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var azimute = 0.42;
+  var polar = 1.12;
+  var distancia = 4.7;
+  var girando = !reduzido.matches;
+  var arrastando = false;
+  var ultimoX = 0;
+  var ultimoY = 0;
+  var ponteiros = {};
+  var pincaAnterior = 0;
+  var tempoCena = 0;
+  var ultimoInstante = performance.now();
+  var quadroPedido = false;
+
+  function atualizarBotao() {
+    botao.textContent = girando ? "Pausar giro" : "Girar devagar";
+    botao.setAttribute("aria-pressed", girando ? "false" : "true");
+  }
+  atualizarBotao();
+
+  botao.addEventListener("click", function () {
+    girando = !girando;
+    atualizarBotao();
+    pedirQuadro();
+  });
+
+  if (reduzido.addEventListener) {
+    reduzido.addEventListener("change", function (ev) {
+      if (ev.matches) { girando = false; atualizarBotao(); }
+      pedirQuadro();
+    });
+  }
+
+  function redimensionar() {
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    var largura = Math.max(1, Math.round(window.innerWidth * dpr));
+    var altura = Math.max(1, Math.round(window.innerHeight * dpr));
+    if (canvas.width !== largura || canvas.height !== altura) {
+      canvas.width = largura;
+      canvas.height = altura;
+      gl.viewport(0, 0, largura, altura);
+    }
+    pedirQuadro();
+  }
+  window.addEventListener("resize", redimensionar);
+
+  canvas.addEventListener("pointerdown", function (ev) {
+    ponteiros[ev.pointerId] = { x: ev.clientX, y: ev.clientY };
+    arrastando = true;
+    ultimoX = ev.clientX;
+    ultimoY = ev.clientY;
+    canvas.setPointerCapture(ev.pointerId);
+  });
+
+  canvas.addEventListener("pointermove", function (ev) {
+    if (!ponteiros[ev.pointerId]) return;
+    ponteiros[ev.pointerId] = { x: ev.clientX, y: ev.clientY };
+    var ids = Object.keys(ponteiros);
+    if (ids.length === 2) {
+      var a = ponteiros[ids[0]];
+      var b = ponteiros[ids[1]];
+      var pinca = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pincaAnterior > 0 && pinca > 0) {
+        distancia = Math.min(7.5, Math.max(3.1, distancia * pincaAnterior / pinca));
+      }
+      pincaAnterior = pinca;
+      pedirQuadro();
+      return;
+    }
+    if (!arrastando) return;
+    var dx = ev.clientX - ultimoX;
+    var dy = ev.clientY - ultimoY;
+    ultimoX = ev.clientX;
+    ultimoY = ev.clientY;
+    azimute -= dx * 0.0055;
+    polar = Math.min(1.42, Math.max(0.35, polar - dy * 0.0042));
+    pedirQuadro();
+  });
+
+  function soltar(ev) {
+    delete ponteiros[ev.pointerId];
+    if (Object.keys(ponteiros).length < 2) pincaAnterior = 0;
+    if (Object.keys(ponteiros).length === 0) arrastando = false;
+  }
+  canvas.addEventListener("pointerup", soltar);
+  canvas.addEventListener("pointercancel", soltar);
+
+  canvas.addEventListener("wheel", function (ev) {
+    ev.preventDefault();
+    distancia = Math.min(7.5, Math.max(3.1, distancia * Math.exp(ev.deltaY * 0.0011)));
+    pedirQuadro();
+  }, { passive: false });
+
+  window.addEventListener("keydown", function (ev) {
+    if (ev.key === "ArrowLeft") azimute += 0.09;
+    else if (ev.key === "ArrowRight") azimute -= 0.09;
+    else if (ev.key === "ArrowUp") polar = Math.max(0.35, polar - 0.06);
+    else if (ev.key === "ArrowDown") polar = Math.min(1.42, polar + 0.06);
+    else if (ev.key === "+" || ev.key === "=") distancia = Math.max(3.1, distancia - 0.25);
+    else if (ev.key === "-") distancia = Math.min(7.5, distancia + 0.25);
+    else return;
+    ev.preventDefault();
+    pedirQuadro();
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    ultimoInstante = performance.now();
+    if (!document.hidden) pedirQuadro();
+  });
+
+  function desenhar(agora) {
+    quadroPedido = false;
+    var dt = Math.min(0.05, Math.max(0, (agora - ultimoInstante) / 1000));
+    ultimoInstante = agora;
+    if (!document.hidden) {
+      if (girando && !arrastando) azimute += dt * 0.075;
+      if (!reduzido.matches) tempoCena += dt;
+      gl.uniform2f(uRes, canvas.width, canvas.height);
+      gl.uniform1f(uTempo, tempoCena);
+      gl.uniform1f(uAzimute, azimute);
+      gl.uniform1f(uPolar, polar);
+      gl.uniform1f(uDistancia, distancia);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    if ((girando && !document.hidden) || arrastando) pedirQuadro();
+  }
+
+  function pedirQuadro() {
+    if (!quadroPedido) {
+      quadroPedido = true;
+      requestAnimationFrame(desenhar);
+    }
+  }
+
+  redimensionar();
+  pedirQuadro();
+}
+</script>
+</body>
+</html>

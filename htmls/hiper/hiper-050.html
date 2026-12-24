@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Esfera cromada no jardim — reflexo do ambiente</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #101a12; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+          cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  /* HUD em bloco sólido opaco, canto inferior esquerdo, sem pílula translúcida */
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; z-index: 3;
+    background: #14231a; color: #eef3e6;
+    border: 1px solid #2e4a36; border-left: 5px solid #c8d6b8;
+    padding: 14px 18px 12px; max-width: 330px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45);
+  }
+  #hud h1 { font-size: 20px; font-weight: 600; letter-spacing: .02em; line-height: 1.15; }
+  #hud .sub { margin-top: 5px; font-size: 13px; font-style: italic; color: #b9c9a8; line-height: 1.35; }
+  #hud .spec { margin-top: 9px; padding-top: 8px; border-top: 1px solid #2e4a36;
+               font-family: "Courier New", monospace; font-size: 11px; line-height: 1.55; color: #93a985; }
+  #hud button {
+    margin-top: 10px; background: #eef3e6; color: #14231a; border: 0;
+    font-family: inherit; font-size: 13px; font-weight: 700;
+    padding: 7px 14px; cursor: pointer;
+  }
+  #hud button:hover { background: #ffffff; }
+  #hud button:focus-visible { outline: 3px solid #e8b64c; outline-offset: 2px; }
+  #aviso { position: fixed; inset: 0; display: none; place-items: center; z-index: 5;
+           background: #14231a; color: #eef3e6; padding: 24px; text-align: center; font-size: 16px; }
+  @media (max-width: 560px) {
+    #hud { left: 10px; right: 10px; bottom: 10px; max-width: none; padding: 10px 13px; }
+    #hud h1 { font-size: 16px; }
+    #hud .spec { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #hud button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Esfera cromada sobre a grama de um jardim, refletindo céu, árvores, casa e quem fotografa"></canvas>
+
+<div id="hud">
+  <h1>Esfera cromada no jardim</h1>
+  <p class="sub">Cromo polido sobre a grama: o céu, as árvores, a casa e quem fotografa aparecem curvados no reflexo.</p>
+  <p class="spec">F0 cromo 0,96 · roughness 0,03–0,38<br>digital e micro-riscos · ACES · sombra dura</p>
+  <button id="pausa" type="button">Pausar a órbita</button>
+</div>
+<div id="aviso"><p>Este navegador não liberou WebGL, então a esfera não consegue refletir nada por aqui.</p></div>
+
+<script>
+"use strict";
+/* Esfera cromada (gazing ball) em jardim — WebGL puro, sem biblioteca.
+   O reflexo não é textura: é um ambiente procedural avaliado no shader
+   (céu com nuvens, sol, fileira de árvores, cerca, casa com janelas e a
+   silhueta de quem fotografa, que acompanha a câmera). A mesma função
+   pinta o fundo e o reflexo, então os dois concordam. */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+           canvas.getContext("experimental-webgl");
+if (!gl) { document.getElementById("aviso").style.display = "grid"; throw new Error("sem webgl"); }
+
+const VERT = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main(){ vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const FRAG = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2  uRes;
+uniform float uTempo;
+uniform vec3  uCamPos;    /* posicao da camera no mundo */
+uniform vec3  uCamDir;    /* direcao horizontal da esfera para a camera (fotografo) */
+uniform vec3  uSolDir;    /* direcao para o sol, muda devagar */
+
+const float PI = 3.14159265;
+const vec3 CENTRO = vec3(0.0, 0.60, 0.0);   /* centro da esfera */
+const float RAIO  = 0.62;                    /* raio: base levemente afundada na grama */
+const vec3 F0_CROMO = vec3(0.96, 0.97, 0.98);/* F0 do cromo, quase branco, leve frio */
+
+/* ---------- ruido procedural ---------- */
+float hash12(vec2 p){
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float hash13(vec3 p){
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+float ruido(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1,0)), u.x),
+             mix(hash12(i + vec2(0,1)), hash12(i + vec2(1,1)), u.x), u.y);
+}
+float fbm(vec2 p){
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++){ v += a * ruido(p); p = p * 2.03 + vec2(17.3, 9.1); a *= 0.5; }
+  return v;
+}
+float caixa(vec2 p, vec2 centro, vec2 meia){
+  vec2 d = abs(p - centro) - meia;
+  return step(max(d.x, d.y), 0.0);
+}
+float circulo(vec2 p, vec2 centro, float r){ return step(length(p - centro), r); }
+
+/* ---------- ambiente: o que a esfera reflete e o fundo mostra ----------
+   d = direcao normalizada. Devolve radiancia linear (sol passa de 1). */
+vec3 ambiente(vec3 d){
+  float az = atan(d.x, d.z);            /* azimute -pi..pi */
+  float el = d.y;                       /* elevacao aprox. (seno do angulo) */
+  float cosSol = dot(d, uSolDir);
+
+  /* ceu: zenite fundo, horizonte palido e quente perto do sol */
+  vec3 ceu = mix(vec3(0.62, 0.74, 0.86), vec3(0.10, 0.28, 0.62),
+                 pow(clamp(el, 0.0, 1.0), 0.55));
+  ceu = mix(vec3(0.86, 0.88, 0.84), ceu, smoothstep(-0.02, 0.16, el));
+  ceu += vec3(1.0, 0.72, 0.42) * pow(max(cosSol, 0.0), 6.0) * 0.28;   /* halo quente */
+  ceu += vec3(1.0, 0.86, 0.62) * pow(max(cosSol, 0.0), 90.0) * 1.6;   /* brilho ao redor */
+  ceu += vec3(1.0, 0.94, 0.84) * smoothstep(0.9993, 0.9997, cosSol) * 22.0; /* disco do sol */
+
+  /* nuvens cumulus: projecao no plano, base cinzenta, topo branco aceso */
+  if (el > 0.015){
+    vec2 cp = d.xz / (el + 0.18);
+    float n = fbm(cp * 1.35 + vec2(uTempo * 0.006, 0.0));
+    float n2 = fbm(cp * 3.4 - vec2(uTempo * 0.01, 4.7));
+    float nuvem = smoothstep(0.52, 0.72, n * 0.75 + n2 * 0.35);
+    nuvem *= smoothstep(0.015, 0.14, el);
+    vec3 corNuvem = mix(vec3(0.52, 0.58, 0.66), vec3(1.25, 1.22, 1.16),
+                        clamp(n2 * 1.5 - 0.25 + pow(max(cosSol,0.0),3.0)*0.5, 0.0, 1.0));
+    ceu = mix(ceu, corNuvem, nuvem * 0.92);
+  }
+
+  /* chao distante do ambiente (hemisferio inferior do reflexo) */
+  float gramaLonge = fbm(vec2(az * 9.0, el * 26.0));
+  vec3 chao = mix(vec3(0.05, 0.13, 0.03), vec3(0.16, 0.34, 0.08), gramaLonge);
+  chao = mix(chao, vec3(0.30, 0.42, 0.13), smoothstep(-0.5, -0.05, el) * 0.55);
+  vec3 cor = (el >= 0.0) ? ceu : chao;
+  cor = mix(chao, ceu, smoothstep(-0.035, 0.012, el));   /* linha do horizonte */
+
+  /* fileira de arvores: segmentos por azimute, copa irregular com ruido,
+     falhas onde entra ceu, tronco fino embaixo da copa */
+  {
+    float seg = floor((az + PI) / 0.40);
+    float h1 = hash12(vec2(seg, 3.7));
+    float h2 = hash12(vec2(seg, 9.2));
+    float centroAz = -PI + (seg + 0.5) * 0.40;
+    float dx = az - centroAz;
+    float topo = 0.20 + h1 * 0.26;                       /* altura da copa varia */
+    float borda = (fbm(vec2(az * 22.0, el * 18.0 + seg)) - 0.5) * 0.13;
+    float copa = step(abs(dx), 0.21 + borda) *
+                 step(0.035, el) * step(el, topo + borda) *
+                 step(0.16, h2);                          /* algumas falhas */
+    float folhagem = fbm(vec2(az * 90.0, el * 90.0));
+    float folhagem2 = ruido(vec2(az * 260.0, el * 260.0));
+    vec3 verdeCopa = mix(vec3(0.015, 0.07, 0.02), vec3(0.10, 0.30, 0.06),
+                         folhagem * 0.8 + folhagem2 * 0.35);
+    verdeCopa += vec3(0.10, 0.14, 0.02) * pow(max(cosSol, 0.0), 2.0) * folhagem2; /* folhas acesas */
+    cor = mix(cor, verdeCopa, copa);
+    float tronco = step(abs(dx), 0.012 + h1 * 0.008) * step(0.0, el) * step(el, 0.10) * step(0.16, h2);
+    cor = mix(cor, vec3(0.10, 0.06, 0.035), tronco);
+  }
+
+  /* cerca de madeira clara atras do jardim: dois trilhos e mourões */
+  {
+    float trilho = (step(abs(el - 0.075), 0.008) + step(abs(el - 0.035), 0.008));
+    float mourao = step(fract(az / 0.16), 0.16) * step(0.008, el) * step(el, 0.095);
+    float cerca = clamp(trilho + mourao, 0.0, 1.0) * step(0.0, el);
+    vec3 madeira = mix(vec3(0.42, 0.36, 0.28), vec3(0.68, 0.62, 0.52),
+                       ruido(vec2(az * 140.0, el * 300.0)));
+    cor = mix(cor, madeira, cerca * 0.9);
+  }
+
+  /* casa ao fundo: fachada creme, telhado, janelas com caixilho, porta,
+     chamine e arbustos na base. Borda reta = reflexo com desenho. */
+  {
+    vec3 dirCasa = normalize(vec3(-0.38, 0.0, -1.0));
+    vec3 dirCasaLado = normalize(cross(vec3(0.0, 1.0, 0.0), dirCasa));
+    float frente = dot(d, dirCasa);
+    if (frente > 0.55){
+      vec2 q = vec2(dot(d, dirCasaLado) / frente, d.y / frente);
+      /* parede com tabuas horizontais e sombra do beiral */
+      float parede = caixa(q, vec2(0.0, 0.21), vec2(0.52, 0.21));
+      vec3 corParede = mix(vec3(0.72, 0.62, 0.47), vec3(0.88, 0.79, 0.63),
+                           0.5 + 0.5 * sin(q.y * 190.0));
+      corParede *= 0.82 + 0.18 * (1.0-smoothstep(0.30,0.42,q.y));
+      cor = mix(cor, corParede, parede);
+      /* telhado de duas aguas, telha escura com fileiras */
+      float larguraTelhado = mix(0.60, 0.06, clamp((q.y - 0.42) / 0.26, 0.0, 1.0));
+      float telhado = step(abs(q.x), larguraTelhado) * step(0.42, q.y) * step(q.y, 0.68);
+      vec3 corTelha = mix(vec3(0.16, 0.10, 0.08), vec3(0.38, 0.22, 0.16),
+                          0.5 + 0.5 * sin(q.y * 150.0 + sin(q.x * 40.0)));
+      corTelha += vec3(0.25, 0.16, 0.08) * pow(max(cosSol, 0.0), 3.0);
+      cor = mix(cor, corTelha, telhado);
+      /* chamine de tijolo */
+      float chamine = caixa(q, vec2(0.34, 0.66), vec2(0.045, 0.11));
+      cor = mix(cor, vec3(0.42, 0.24, 0.18) * (0.8 + 0.3 * ruido(q * 90.0)), chamine);
+      /* janelas: vidro refletindo ceu, caixilho branco em cruz */
+      for (int i = 0; i < 3; i++){
+        float wx = -0.34 + float(i) * 0.34;
+        float vidro = caixa(q, vec2(wx, 0.27), vec2(0.085, 0.105));
+        vec3 corVidro = mix(vec3(0.10, 0.20, 0.34), vec3(0.75, 0.85, 0.95),
+                            clamp(0.35 + q.y * 1.4 + 0.3 * sin(q.x * 30.0), 0.0, 1.0));
+        corVidro += vec3(1.0, 0.9, 0.7) * pow(max(cosSol, 0.0), 24.0) * 1.4;
+        cor = mix(cor, corVidro, vidro);
+        float cruz = caixa(q, vec2(wx, 0.27), vec2(0.008, 0.105)) +
+                     caixa(q, vec2(wx, 0.27), vec2(0.085, 0.008));
+        float moldura = caixa(q, vec2(wx, 0.27), vec2(0.10, 0.12)) -
+                        caixa(q, vec2(wx, 0.27), vec2(0.085, 0.105));
+        cor = mix(cor, vec3(0.92, 0.90, 0.84), clamp(cruz + moldura, 0.0, 1.0));
+      }
+      /* porta verde-escura com macaneta */
+      float porta = caixa(q, vec2(0.0, 0.11), vec2(0.075, 0.11));
+      cor = mix(cor, vec3(0.05, 0.16, 0.11), porta);
+      cor = mix(cor, vec3(0.85, 0.68, 0.30), circulo(q, vec2(0.05, 0.11), 0.012));
+      /* arbustos na base da parede */
+      float arbusto = step(q.y, 0.07 + (fbm(vec2(q.x * 14.0, 3.0)) - 0.5) * 0.07) *
+                      step(abs(q.x), 0.56) * step(0.0, q.y);
+      vec3 verdeArbusto = mix(vec3(0.02, 0.09, 0.03), vec3(0.12, 0.32, 0.08),
+                              fbm(q * 60.0));
+      cor = mix(cor, verdeArbusto, arbusto);
+    }
+  }
+
+  /* quem fotografa: silhueta na direcao da camera, so aparece no reflexo
+     (no fundo ela fica atras de quem olha). Cabeca, tronco, pernas,
+     bracos segurando a camera, lente com brilho e luzinha vermelha. */
+  {
+    float azCam = atan(uCamDir.x, uCamDir.z);
+    float dif = az - azCam;
+    dif = mod(dif + PI, 2.0 * PI) - PI;
+    float balanco = sin(uTempo * 0.9) * 0.004;      /* respiracao de quem segura */
+    vec2 p = vec2(dif, el - balanco);
+    if (abs(p.x) < 0.22 && p.y > -0.30 && p.y < 0.42){
+      vec3 roupa = vec3(0.035, 0.05, 0.07);          /* casaco quase preto contra o ceu */
+      vec3 pele  = vec3(0.42, 0.27, 0.19);
+      float pernaE = caixa(p, vec2(-0.035, -0.09), vec2(0.026, 0.10));
+      float pernaD = caixa(p, vec2( 0.035, -0.09), vec2(0.026, 0.10));
+      float tronco = caixa(p, vec2(0.0, 0.115), vec2(0.068, 0.105));
+      float bracoE = caixa(p, vec2(-0.075, 0.16), vec2(0.020, 0.075));
+      float bracoD = caixa(p, vec2( 0.075, 0.16), vec2(0.020, 0.075));
+      float corpo = clamp(pernaE + pernaD + tronco + bracoE + bracoD, 0.0, 1.0);
+      cor = mix(cor, roupa, corpo);
+      float cabeca = circulo(p, vec2(0.0, 0.265), 0.047);
+      cor = mix(cor, pele, cabeca);
+      float cabelo = circulo(p, vec2(0.0, 0.288), 0.046) * step(0.262, p.y);
+      cor = mix(cor, vec3(0.05, 0.035, 0.025), cabelo);
+      float cameraCorpo = caixa(p, vec2(0.0, 0.225), vec2(0.052, 0.034));
+      cor = mix(cor, vec3(0.012, 0.012, 0.016), cameraCorpo);
+      float lente = circulo(p, vec2(0.0, 0.225), 0.021);
+      cor = mix(cor, vec3(0.03, 0.08, 0.16), lente);
+      cor += vec3(0.9, 0.95, 1.0) * circulo(p, vec2(0.008, 0.233), 0.006) * 1.6; /* glint */
+      cor += vec3(1.0, 0.08, 0.04) * circulo(p, vec2(0.040, 0.248), 0.005) * 1.2; /* REC */
+    }
+  }
+  return cor;
+}
+
+/* ---------- grama do primeiro plano ---------- */
+vec3 grama(vec3 p, vec3 rd){
+  vec2 xz = p.xz;
+  float dist = length(xz);
+  /* manchas grandes: verde fundo, verde claro, palha seca */
+  float mancha = fbm(xz * 0.85);
+  float mancha2 = fbm(xz * 3.1 + 7.0);
+  vec3 cor = mix(vec3(0.030, 0.115, 0.022), vec3(0.105, 0.30, 0.055), mancha);
+  cor = mix(cor, vec3(0.30, 0.34, 0.10), smoothstep(0.62, 0.85, mancha2) * 0.55);
+  cor = mix(cor, vec3(0.05, 0.20, 0.05), (1.0-smoothstep(0.25,0.55,mancha)) * 0.6);
+  /* laminas: celulas alongadas com hash, ponta clara onde bate sol */
+  vec2 cel = vec2(xz.x * 46.0, xz.y * 15.0);
+  vec2 idCel = floor(cel);
+  float hCel = hash12(idCel);
+  float lamina = smoothstep(0.0, 0.45, fract(cel.x + hCel * 3.0)) *
+                 (1.0-smoothstep(0.55,1.0,fract(cel.x + hCel * 3.0)));
+  cor *= 0.72 + 0.55 * lamina * hCel;
+  cor += vec3(0.10, 0.16, 0.03) * step(0.965, hCel) * lamina;   /* pontas acesas */
+  /* trevo e florzinhas brancas/amarelas esparsas */
+  float flor = hash12(floor(xz * 22.0));
+  cor = mix(cor, vec3(0.85, 0.84, 0.72), step(0.992, flor) * 0.9);
+  cor = mix(cor, vec3(0.80, 0.62, 0.10), step(0.996, hash12(floor(xz * 19.0) + 4.0)) * 0.9);
+  /* caminho de pedras irregulares indo para a casa */
+  vec2 caminhoUV = vec2(dot(xz, vec2(0.93, -0.36)), dot(xz, vec2(0.36, 0.93)));
+  float lajeId = floor(caminhoUV.y * 1.15);
+  float desloca = (hash12(vec2(lajeId, 1.0)) - 0.5) * 0.22;
+  float laje = step(abs(caminhoUV.x - 1.05 - desloca), 0.34) *
+               step(fract(caminhoUV.y * 1.15), 0.82) * step(-4.5, caminhoUV.y);
+  vec3 pedra = mix(vec3(0.30, 0.30, 0.29), vec3(0.52, 0.51, 0.47),
+                   fbm(xz * 9.0));
+  pedra *= 0.85 + 0.3 * ruido(xz * 60.0);
+  cor = mix(cor, pedra, laje * 0.95);
+  /* terra exposta e respingo em volta da base */
+  float terra = (1.0-smoothstep(0.66,0.92,dist)) * (0.45 + 0.55 * fbm(xz * 14.0));
+  cor = mix(cor, vec3(0.16, 0.10, 0.055), terra * 0.75);
+  /* sombra dura da esfera: elipse projetada na direcao contraria ao sol,
+     borda curta (penumbra pequena), nucleo bem escuro */
+  vec2 centroSombra = CENTRO.xz - (uSolDir.xz / uSolDir.y) * CENTRO.y;
+  vec2 q = xz - centroSombra;
+  vec2 eixoSol = normalize(uSolDir.xz);
+  vec2 qRot = vec2(dot(q, eixoSol), dot(q, vec2(-eixoSol.y, eixoSol.x)));
+  float dElipse = length(qRot / vec2(0.98, 0.66));
+  float sombra = (1.0-smoothstep(0.90,1.0,dElipse));
+  cor *= 1.0 - sombra * 0.78;
+  cor = mix(cor, cor * vec3(0.55, 0.70, 0.95), sombra * 0.45);  /* sombra azulada do ceu */
+  /* oclusao de contato: anel escuro colado na base, sem flutuar */
+  float contato = (1.0-smoothstep(0.60,0.86,dist));
+  cor *= 1.0 - contato * 0.62;
+  /* brilho rasante do ceu na grama molhada de orvalho */
+  float rasante = pow(1.0 - clamp(-rd.y, 0.0, 1.0), 5.0);
+  cor += vec3(0.10, 0.16, 0.22) * rasante * (0.4 + 0.6 * mancha2);
+  /* longe, dissolve para a cor do horizonte do ambiente */
+  cor = mix(cor, vec3(0.13, 0.30, 0.09), smoothstep(7.0, 20.0, dist));
+  return cor;
+}
+
+/* ---------- esfera cromada ---------- */
+vec3 cromo(vec3 ro, vec3 rd, vec3 p, vec3 n){
+  vec3 op = (p - CENTRO) / RAIO;              /* ponto na esfera unitaria */
+  /* micro-riscos: linhas finas em feixes, so em manchas */
+  float feixe = fbm(op.xy * 3.0 + op.z * 2.0);
+  float risco = smoothstep(0.985, 1.0, sin(op.x * 340.0 + op.y * 130.0 + feixe * 22.0));
+  risco += smoothstep(0.99, 1.0, sin(op.y * 420.0 - op.x * 90.0 + feixe * 14.0));
+  risco *= smoothstep(0.45, 0.75, feixe);
+  /* digital: redemoinho de aneis num ponto fixo da superficie */
+  vec3 centroDigital = normalize(vec3(0.48, 0.18, 0.86));
+  float dDigital = acos(clamp(dot(op, centroDigital), -1.0, 1.0));
+  float mascaraDigital = (1.0-smoothstep(0.16,0.46,dDigital));
+  float aneis = 0.5 + 0.5 * sin(dDigital * 300.0 + sin(atan(op.y, op.x) * 3.0) * 2.0);
+  /* poeira de polen e respingo de terra na parte baixa */
+  float polen = step(0.997, hash13(floor(op * 90.0)));
+  float respingo = (1.0-smoothstep(-0.85,-0.45,op.y)) * step(0.72, fbm(op.xz * 26.0 + op.y * 8.0));
+
+  float roughness = 0.028
+                  + risco * 0.16
+                  + mascaraDigital * (0.16 + 0.20 * aneis)
+                  + polen * 0.25
+                  + respingo * 0.30;
+  roughness = clamp(roughness, 0.02, 0.42);
+
+  /* normal perturbada conforme a roughness: borra o reflexo onde ha digital */
+  vec3 tangente = normalize(cross(n, vec3(0.0, 1.0, 0.0)) + vec3(0.001));
+  vec3 bitangente = cross(n, tangente);
+  float tremor = roughness * 0.55;
+  vec3 nPert = normalize(n
+    + tangente   * (ruido(op.xy * 60.0 + op.z * 31.0) - 0.5) * tremor
+    + bitangente * (ruido(op.zy * 60.0 - op.x * 27.0) - 0.5) * tremor);
+
+  vec3 refl = reflect(rd, nPert);
+  refl.y = max(refl.y, -0.92);
+  vec3 reflexo = ambiente(normalize(refl));
+  /* onde a roughness sobe, media de amostras vizinhas (borrao de verdade) */
+  if (roughness > 0.07){
+    vec3 soma = reflexo;
+    soma += ambiente(normalize(refl + tangente * tremor * 0.8));
+    soma += ambiente(normalize(refl - tangente * tremor * 0.8));
+    soma += ambiente(normalize(refl + bitangente * tremor * 0.8));
+    soma += ambiente(normalize(refl - bitangente * tremor * 0.8));
+    reflexo = soma / 5.0;
+  }
+  /* Fresnel de Schlick com F0 do cromo */
+  float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+  vec3 fresnel = F0_CROMO + (1.0 - F0_CROMO) * pow(1.0 - cosT, 5.0);
+  vec3 cor = reflexo * fresnel;
+  /* reflexo do chao escurece a barriga da esfera (grama refletida) */
+  cor *= 0.82 + 0.18 * clamp(op.y * 0.5 + 0.5, 0.0, 1.0);
+  /* especular GGX do sol: ponto quente pequeno, nao mancha leitosa */
+  vec3 h = normalize(uSolDir - rd);
+  float ndh = clamp(dot(nPert, h), 0.0, 1.0);
+  float a = roughness * roughness;
+  float ggx = (a * a) / max(3.14159 * pow(ndh * ndh * (a * a - 1.0) + 1.0, 2.0), 0.0001);
+  cor += vec3(1.0, 0.92, 0.78) * ggx * 0.55 * clamp(dot(n, uSolDir), 0.0, 1.0);
+  /* respingo de terra e polen por cima do metal */
+  cor = mix(cor, vec3(0.14, 0.09, 0.05), respingo * 0.65);
+  cor = mix(cor, vec3(0.55, 0.48, 0.22), polen * 0.5);
+  return cor;
+}
+
+/* ACES filmico (aproximacao de Krzysztof Narkowicz) + gama */
+vec3 aces(vec3 x){
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main(){
+  vec2 uv = (vUv * uRes) / uRes.y;                 /* aspecto corrigido */
+  vec3 ro = uCamPos;
+  vec3 alvo = vec3(0.0, 0.52, 0.0);
+  vec3 frente = normalize(alvo - ro);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  float focal = 2.35;                              /* ~46 graus verticais */
+  vec3 rd = normalize(frente * focal + direita * uv.x + cima * uv.y);
+
+  vec3 cor;
+  /* intersecao analitica com a esfera */
+  vec3 oc = ro - CENTRO;
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - RAIO * RAIO;
+  float disc = b * b - c;
+  float tEsfera = -1.0;
+  if (disc > 0.0){
+    float t = -b - sqrt(disc);
+    if (t > 0.0) tEsfera = t;
+  }
+  /* plano da grama */
+  float tChao = (rd.y < -0.0005) ? (-ro.y / rd.y) : -1.0;
+
+  if (tEsfera > 0.0 && (tChao < 0.0 || tEsfera < tChao)){
+    vec3 p = ro + rd * tEsfera;
+    vec3 n = normalize(p - CENTRO);
+    cor = cromo(ro, rd, p, n);
+    /* laminas de grama encostando na base: recorte escuro irregular */
+    float base = (1.0-smoothstep(0.02,0.16,p.y));
+    float laminaBase = step(0.45, ruido(vec2(atan(p.x, p.z) * 46.0, p.y * 30.0)));
+    cor = mix(cor, vec3(0.02, 0.07, 0.02), base * laminaBase * 0.75);
+  } else if (tChao > 0.0){
+    vec3 p = ro + rd * tChao;
+    cor = grama(p, rd);
+    /* neblina leve so bem longe, sem lavar o contraste */
+    cor = mix(cor, vec3(0.62, 0.72, 0.80), smoothstep(14.0, 34.0, tChao) * 0.55);
+  } else {
+    cor = ambiente(rd);
+  }
+
+  cor *= 1.18;                                     /* exposicao */
+  cor = aces(cor);
+  cor = pow(cor, vec3(0.4545));                    /* gama */
+  /* vinheta discreta e grao fino de foto */
+  float vin = 1.0 - 0.32 * pow(length(vUv * vec2(0.82, 1.0)), 2.4);
+  cor *= vin;
+  cor += (hash12(gl_FragCoord.xy + fract(uTempo) * 91.0) - 0.5) * 0.012;
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+
+function compila(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(s));
+    document.getElementById("aviso").style.display = "grid";
+  }
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compila(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compila(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const U = {};
+for (const nome of ["uRes","uTempo","uCamPos","uCamDir","uSolDir"])
+  U[nome] = gl.getUniformLocation(prog, nome);
+
+/* ---------- câmera: órbita lenta + arrastar + roda/pinça ---------- */
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimute = 0.42, elevacao = 0.34, distancia = 3.35;
+let azAlvo = azimute, elAlvo = elevacao, distAlvo = distancia;
+let orbitando = !reduzMovimento;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+const ponteiros = new Map();
+let pincaAnterior = 0;
+
+const botao = document.getElementById("pausa");
+function atualizaBotao(){ botao.textContent = orbitando ? "Pausar a órbita" : "Retomar a órbita"; }
+botao.addEventListener("click", () => { orbitando = !orbitando; atualizaBotao(); });
+atualizaBotao();
+
+canvas.addEventListener("pointerdown", e => {
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  canvas.setPointerCapture(e.pointerId);
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointermove", e => {
+  if (!ponteiros.has(e.pointerId)) return;
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ponteiros.size === 2) {
+    const [p1, p2] = [...ponteiros.values()];
+    const d = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    if (pincaAnterior > 0) distAlvo = clamp(distAlvo * pincaAnterior / d, 2.1, 5.2);
+    pincaAnterior = d;
+    return;
+  }
+  if (!arrastando) return;
+  azAlvo  -= (e.clientX - ultimoX) * 0.005;
+  elAlvo   = clamp(elAlvo + (e.clientY - ultimoY) * 0.004, 0.10, 0.95);
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+function solta(e){
+  ponteiros.delete(e.pointerId);
+  if (ponteiros.size < 2) pincaAnterior = 0;
+  if (ponteiros.size === 0) arrastando = false;
+}
+canvas.addEventListener("pointerup", solta);
+canvas.addEventListener("pointercancel", solta);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  distAlvo = clamp(distAlvo * (1 + Math.sign(e.deltaY) * 0.08), 2.1, 5.2);
+}, { passive: false });
+function clamp(v, a, b){ return Math.min(b, Math.max(a, v)); }
+
+function redimensiona(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  canvas.width  = Math.round(window.innerWidth  * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensiona);
+redimensiona();
+
+let inicio = performance.now(), ultimoQuadro = inicio, visivel = true;
+document.addEventListener("visibilitychange", () => { visivel = !document.hidden; });
+
+function quadro(agora){
+  requestAnimationFrame(quadro);
+  if (!visivel) { ultimoQuadro = agora; return; }   /* pausa em aba oculta */
+  const dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  const t = reduzMovimento ? 12.0 : (agora - inicio) / 1000;
+
+  if (orbitando && !arrastando) azAlvo += dt * 0.055;  /* volta completa em ~2 min */
+  const suaviza = 1 - Math.exp(-dt * 7);
+  azimute  += (azAlvo  - azimute)  * suaviza;
+  elevacao += (elAlvo  - elevacao) * suaviza;
+  distancia += (distAlvo - distancia) * suaviza;
+
+  const camX = Math.sin(azimute) * Math.cos(elevacao) * distancia;
+  const camY = 0.52 + Math.sin(elevacao) * distancia;
+  const camZ = Math.cos(azimute) * Math.cos(elevacao) * distancia;
+
+  /* sol passeia poucos graus: o reflexo respira sem virar outro dia */
+  const solAz = -0.85 + Math.sin(t * 0.021) * 0.10;
+  const solEl = 0.86 + Math.sin(t * 0.013 + 1.7) * 0.05;
+  const sol = [Math.sin(solAz) * Math.cos(solEl), Math.sin(solEl), Math.cos(solAz) * Math.cos(solEl)];
+
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uTempo, t);
+  gl.uniform3f(U.uCamPos, camX, camY, camZ);
+  const comp = Math.hypot(camX, camZ) || 1;
+  gl.uniform3f(U.uCamDir, camX / comp, 0, camZ / comp);  /* onde fica quem fotografa */
+  gl.uniform3f(U.uSolDir, sol[0], sol[1], sol[2]);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chocolate quebrado derretendo — hiper-realismo WebGL</title>
+<style>
+  /* Cena em tela cheia; o HUD é um bloco sólido opaco no canto inferior
+     esquerdo, sem pill translúcida e sem sobrepor o protagonista. */
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #17100b;
+    font-family: Georgia, "Times New Roman", serif;
+  }
+  #cena {
+    display: block; width: 100vw; height: 100vh;
+    touch-action: none; cursor: grab; outline: none;
+  }
+  #cena:active { cursor: grabbing; }
+  #cena:focus-visible { box-shadow: inset 0 0 0 3px #d9a05b; }
+  #hud {
+    position: fixed; left: 16px; bottom: 16px; z-index: 2;
+    max-width: min(350px, calc(100vw - 32px));
+    background: #1d130c; color: #f3e4cf;
+    border: 1px solid #5a3d24; border-left: 5px solid #b5793a;
+    padding: 13px 16px 12px; pointer-events: none;
+  }
+  #hud h1 {
+    margin: 0 0 4px; font-size: 19px; line-height: 1.15;
+    font-weight: 700; letter-spacing: 0.01em;
+  }
+  #hud p {
+    margin: 0; font-size: 13px; line-height: 1.45; color: #d8c3a5;
+    font-family: Verdana, Geneva, sans-serif;
+  }
+  #hud .material {
+    display: block; margin-top: 7px; font-size: 11px;
+    letter-spacing: 0.14em; text-transform: uppercase; color: #c99a5e;
+    font-family: Verdana, Geneva, sans-serif;
+  }
+  #sem-webgl {
+    position: fixed; inset: 0; z-index: 3; display: none;
+    align-items: center; justify-content: center; padding: 24px;
+    background: #1d130c; color: #f3e4cf; text-align: center;
+    font-size: 16px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    #hud { left: 10px; bottom: 10px; padding: 10px 12px; }
+    #hud h1 { font-size: 16px; }
+    #hud p { font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" tabindex="0" role="img"
+  aria-label="Barra de chocolate meio amargo quebrada ao meio sobre ardósia escura, com a superfície derretendo, brilho úmido, bloom de gordura esbranquiçado e migalhas espalhadas. Arraste para orbitar."></canvas>
+
+<div id="hud">
+  <h1>Chocolate quebrado, derretendo</h1>
+  <p>Arraste para orbitar, role para aproximar. A face da quebra é fosca e
+     áspera; onde derrete, o brilho fica úmido e espelhado.</p>
+  <span class="material">cacau 70% · bloom de gordura · ardósia</span>
+</div>
+
+<div id="sem-webgl">
+  <p>Este navegador não liberou WebGL, então a barra de chocolate não
+     conseguiu aparecer. Tente um navegador atualizado com aceleração
+     gráfica ativada.</p>
+</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Barra de chocolate quebrada derretendo — WebGL puro, offline.
+   Nada externo: a geometria é SDF raymarchado no fragment shader
+   (placa com gomos chanfrados, corte de quebra irregular, gotas,
+   poça e migalhas), o ambiente é procedural com cards brilhantes de
+   borda definida, e o sombreamento é PBR próprio (GGX + Fresnel de
+   Schlick + F0 dielétrico) com ACES e gama.
+   Anti-plástico: roughness varia por ruído em toda a superfície —
+   bloom de gordura esbranquiçado e fosco nas placas, derretido úmido
+   quase espelho nas gotas e na poça, face da quebra áspera e clara,
+   sombra de contato dura na base.
+   ===================================================================== */
+
+/* ---- constantes secas da cena (mesmos nomes do planejamento) ---- */
+const EXPOSICAO = 1.18;          // exposição antes do ACES
+const RUG_BASE = 0.38;           // roughness do chocolate firme
+const RUG_DERRETIDO = 0.09;      // roughness do chocolate derretido
+const RUG_BLOOM = 0.78;         // roughness do bloom de gordura
+const RUG_QUEBRA = 0.94;         // roughness da face quebrada
+const F0_CHOCOLATE = 0.045;      // F0 dielétrico do cacau
+const DIST_MIN = 4.6;            // zoom máximo (perto)
+const DIST_MAX = 10.5;           // zoom máximo (longe)
+const ELEV_MIN = 0.16;           // elevação mínima da câmera (rad)
+const ELEV_MAX = 1.12;           // elevação máxima da câmera (rad)
+const VELOCIDADE_ORBITA = 0.055; // rad/s da órbita automática
+const DPR_MAX = 1.75;            // teto de resolução p/ não fritar GPU
+
+const canvas = document.getElementById("cena");
+const caixaFallback = document.getElementById("sem-webgl");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+/* Estado da câmera orbital. */
+let azimute = -0.42;
+let elevacao = 0.52;
+let distancia = 7.4;
+let arrastando = false;
+let ultimoX = 0;
+let ultimoY = 0;
+let tempoAnterior = 0;
+let tempoCena = 0;
+let rodando = true;
+const ponteiros = new Map();     // pointerId -> {x, y} p/ pinça
+let distanciaPinca = 0;
+
+/* ------------------------- vertex shader ------------------------- */
+/* Quad de tela cheia: só repassa a posição normalizada. */
+const VERTICE = [
+  "attribute vec2 posicao;",
+  "varying vec2 vUv;",
+  "void main() {",
+  "  vUv = posicao;",
+  "  gl_Position = vec4(posicao, 0.0, 1.0);",
+  "}"
+].join("\n");
+
+/* ------------------------ fragment shader ------------------------ */
+const FRAGMENTO = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2 resolucao;
+uniform float tempo;
+uniform float azimute;
+uniform float elevacao;
+uniform float distancia;
+uniform float exposicao;
+
+/* Materiais devolvidos pelo SDF em map().y */
+#define MAT_ARDOSIA   0.0
+#define MAT_CHOCOLATE 1.0
+#define MAT_QUEBRA    2.0
+#define MAT_DERRETIDO 3.0
+#define MAT_MIGALHA   4.0
+
+/* ---------------- ruído procedural (sem textura) ---------------- */
+float hash13(vec3 p) {
+  p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.13));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float ruido(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+        mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+    mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+        mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y),
+    f.z);
+}
+float fbm(vec3 p) {
+  float v = 0.0;
+  float a = 0.55;
+  for (int i = 0; i < 4; i++) {
+    v += a * ruido(p);
+    p = p * 2.03 + vec3(1.7, 4.2, 2.9);
+    a *= 0.5;
+  }
+  return v;
+}
+
+/* ---------------- primitivas SDF ---------------- */
+float sdCaixa(vec3 p, vec3 b, float r) {
+  vec3 q = abs(p) - b;
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+float sdCapsula(vec3 p, vec3 a, vec3 b, float r) {
+  vec3 pa = p - a;
+  vec3 ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h) - r;
+}
+float sdElipsoide(vec3 p, vec3 r) {
+  float k0 = length(p / r);
+  float k1 = length(p / (r * r));
+  return k0 * (k0 - 1.0) / max(k1, 0.0001);
+}
+vec2 rot2(vec2 p, float a) {
+  float c = cos(a); float s = sin(a);
+  return mat2(c, -s, s, c) * p;
+}
+
+/* Corpo da barra em coordenadas locais: placa fina + gomos chanfrados
+   em grade 4x2 separados por sulcos. Um único gomo é avaliado por
+   repetição de domínio com célula limitada — barato e exato. */
+float corpoBarra(vec3 lp) {
+  float placa = sdCaixa(lp - vec3(0.0, 0.0, 0.0),
+                        vec3(1.50, 0.21, 0.90), 0.07);
+  float col = clamp(floor((lp.x + 1.55) / 0.775), 0.0, 3.0);
+  float lin = clamp(floor((lp.z + 0.95) / 0.95), 0.0, 1.0);
+  vec3 centro = vec3(-1.1625 + col * 0.775, 0.27, -0.475 + lin * 0.95);
+  vec3 q = lp - centro;
+  /* chanfro: o gomo estreita conforme sobe, como molde de verdade */
+  float estreita = 1.0 + 0.55 * smoothstep(-0.05, 0.16, q.y);
+  vec3 qt = vec3(q.x * estreita, q.y, q.z * estreita);
+  float gomo = sdCaixa(qt, vec3(0.30, 0.13, 0.39), 0.055) * 0.82;
+  return min(placa, gomo);
+}
+
+/* Plano de quebra diagonal com dente irregular em duas escalas:
+   serrilha grossa do rompimento + grão fino da massa de cacau. */
+float planoQuebra(vec3 lp) {
+  float dente = (ruido(lp * 5.0) - 0.5) * 0.22
+              + (ruido(lp * 17.0) - 0.5) * 0.07;
+  return (lp.x + 0.42 * lp.z - 0.48 + dente) / 1.085;
+}
+
+/* Gotas escorrendo pela frente da barra (z positivo local): cápsulas
+   verticais com ponta mais grossa, unidas por min suave p/ parecer
+   massa fluindo, não peças coladas. */
+float smin(float a, float b, float k) {
+  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+  return mix(b, a, h) - k * h * (1.0 - h);
+}
+float gotasFrente(vec3 lp, float desloca) {
+  float d = 1e5;
+  /* gota 1: longa, quase tocando a mesa */
+  d = smin(d, sdCapsula(lp, vec3(-1.18 + desloca, 0.30, 0.90),
+                        vec3(-1.16 + desloca, -0.34, 0.96), 0.085), 0.06);
+  d = smin(d, length(lp - vec3(-1.16 + desloca, -0.38, 0.97)) - 0.115, 0.05);
+  /* gota 2: média, parou no meio do caminho */
+  d = smin(d, sdCapsula(lp, vec3(-0.42 + desloca, 0.34, 0.90),
+                        vec3(-0.40 + desloca, -0.08, 0.95), 0.070), 0.06);
+  d = smin(d, length(lp - vec3(-0.40 + desloca, -0.12, 0.96)) - 0.095, 0.05);
+  /* gota 3: curta e grossa perto da quebra */
+  d = smin(d, sdCapsula(lp, vec3(0.28 + desloca, 0.28, 0.88),
+                        vec3(0.30 + desloca, 0.02, 0.94), 0.095), 0.06);
+  d = smin(d, length(lp - vec3(0.30 + desloca, -0.02, 0.95)) - 0.12, 0.05);
+  /* lâmina derretida escorrendo pelo topo do gomo da frente */
+  d = smin(d, sdElipsoide(lp - vec3(-0.78 + desloca, 0.40, 0.52),
+                          vec3(0.42, 0.075, 0.34)), 0.07);
+  d = smin(d, sdElipsoide(lp - vec3(0.05 + desloca, 0.41, -0.45),
+                          vec3(0.34, 0.065, 0.30)), 0.07);
+  return d;
+}
+
+/* ---------------- cena SDF completa ----------------
+   Devolve vec2(distância, material). O material da quebra nasce do
+   max() com o plano de corte: onde o plano manda, a superfície é a
+   face rompida (fosca, clara), não a casca moldada. */
+vec2 map(vec3 p) {
+  vec2 res = vec2(p.y, MAT_ARDOSIA);           /* mesa de ardósia */
+
+  /* --- pedaço maior, à esquerda, levemente girado --- */
+  vec3 lp = p - vec3(-0.62, 0.30, -0.08);
+  lp.xz = rot2(lp.xz, 0.16);
+  /* esfera envolvente: longe da barra, nem avalia o detalhe */
+  float cercaA = length(lp) - 2.05;
+  if (cercaA < 0.25) {
+    float corpoA = corpoBarra(lp);
+    float corteA = planoQuebra(lp);
+    float dA = max(corpoA, corteA);
+    float matA = (corteA > corpoA - 0.012) ? MAT_QUEBRA : MAT_CHOCOLATE;
+    if (dA < res.x) res = vec2(dA, matA);
+    float dGotasA = gotasFrente(lp, 0.0);
+    if (dGotasA < res.x) res = vec2(dGotasA, MAT_DERRETIDO);
+  } else if (cercaA < res.x) {
+    res = vec2(cercaA, MAT_CHOCOLATE);
+  }
+
+  /* --- pedaço quebrado, separado e virado, mostrando a face --- */
+  vec3 lq = p - vec3(1.72, 0.30, 0.62);
+  lq.xz = rot2(lq.xz, -0.62);
+  lq.xy = rot2(lq.xy, 0.05);
+  /* recentra: o pedaço é a porção x>quebra do mesmo corpo local */
+  vec3 lq2 = lq + vec3(-1.05, 0.0, 0.0);
+  float cercaB = length(lq) - 1.55;
+  if (cercaB < 0.25) {
+    float corpoB = corpoBarra(lq2);
+    float corteB = planoQuebra(lq2);
+    float dB = max(corpoB, -corteB);
+    float matB = (-corteB > corpoB - 0.012) ? MAT_QUEBRA : MAT_CHOCOLATE;
+    if (dB < res.x) res = vec2(dB, matB);
+    float dGotasB = gotasFrente(lq2, 0.85);
+    if (dGotasB < res.x) res = vec2(dGotasB, MAT_DERRETIDO);
+  } else if (cercaB < res.x) {
+    res = vec2(cercaB, MAT_CHOCOLATE);
+  }
+
+  /* --- poça derretida na mesa: elipsoide achatado com borda
+         irregular por ângulo, brilho úmido de espelho --- */
+  vec3 pp = p - vec3(-0.15, 0.015, 1.42);
+  float ang = atan(pp.z, pp.x);
+  float borda = 1.0 + 0.16 * sin(ang * 3.0 + 1.3)
+                    + 0.10 * sin(ang * 7.0 - 0.6);
+  float dPoca = sdElipsoide(pp, vec3(1.25 * borda, 0.045, 0.52 * borda));
+  if (dPoca < res.x) res = vec2(dPoca, MAT_DERRETIDO);
+  vec3 pp2 = p - vec3(1.95, 0.012, 1.30);
+  float dPoca2 = sdElipsoide(pp2, vec3(0.55, 0.035, 0.34));
+  if (dPoca2 < res.x) res = vec2(dPoca2, MAT_DERRETIDO);
+
+  /* --- migalhas: esferas deformadas por ruído, espalhadas na
+         frente e ao redor da quebra; tamanhos e tons variam --- */
+  if (p.y < 0.42) {
+  for (int i = 0; i < 20; i++) {
+    float fi = float(i);
+    float h1 = hash13(vec3(fi, 3.1, 7.7));
+    float h2 = hash13(vec3(fi, 9.4, 1.2));
+    float h3 = hash13(vec3(fi, 5.5, 8.8));
+    vec3 c = vec3(-2.1 + h1 * 4.6, 0.0, 0.95 + h2 * 1.15);
+    if (i > 13) c = vec3(0.55 + h1 * 1.5, 0.0, -0.35 + h2 * 1.3);
+    float r = 0.028 + h3 * 0.065;
+    c.y = r * 0.62;
+    vec3 q = p - c;
+    float distC = length(q);
+    float deform = (distC < 0.30)
+      ? 0.72 + 0.55 * ruido(normalize(q + 0.0001) * 2.4 + fi) : 1.0;
+    float d = distC - r * deform;
+    if (d < res.x) res = vec2(d, MAT_MIGALHA);
+  }
+  /* lascas finas: caixinhas achatadas giradas perto da quebra */
+  for (int i = 0; i < 6; i++) {
+    float fi = float(i);
+    float h1 = hash13(vec3(fi, 21.0, 4.0));
+    float h2 = hash13(vec3(fi, 13.0, 9.0));
+    vec3 c = vec3(0.35 + h1 * 1.9, 0.035, 0.55 + h2 * 1.15);
+    vec3 q = p - c;
+    q.xz = rot2(q.xz, fi * 1.13 + h1 * 2.0);
+    q.xy = rot2(q.xy, (h2 - 0.5) * 0.5);
+    float d = sdCaixa(q, vec3(0.13 + h1 * 0.10, 0.028, 0.09), 0.02);
+    if (d < res.x) res = vec2(d, MAT_QUEBRA);
+  }
+  }
+  return res;
+}
+
+vec3 normalSDF(vec3 p) {
+  float e = 0.0016;
+  vec2 k = vec2(1.0, -1.0);
+  return normalize(
+    k.xyy * map(p + k.xyy * e).x +
+    k.yyx * map(p + k.yyx * e).x +
+    k.yxy * map(p + k.yxy * e).x +
+    k.xxx * map(p + k.xxx * e).x);
+}
+
+/* Sombra dura: marcha curta em direção à luz com cone estreito —
+   penumbra mínima, contato bem marcado na base da barra. */
+float sombraDura(vec3 ro, vec3 rd) {
+  float res = 1.0;
+  float t = 0.02;
+  for (int i = 0; i < 20; i++) {
+    float h = map(ro + rd * t).x;
+    res = min(res, 22.0 * h / t);
+    t += clamp(h, 0.015, 0.22);
+    if (res < 0.004 || t > 7.0) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+/* Oclusão ambiente por amostras ao longo da normal. */
+float oclusao(vec3 p, vec3 n) {
+  float occ = 0.0;
+  float escala = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float h = 0.02 + 0.11 * float(i);
+    float d = map(p + n * h).x;
+    occ += (h - d) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 1.9 * occ, 0.0, 1.0);
+}
+
+/* ------------- ambiente procedural com cards -------------
+   Fundo escuro quente + janela alta à esquerda, faixa de teto e
+   rebote âmbar baixo à direita. Cards têm borda definida: é essa
+   borda que aparece refletida no derretido e prova o brilho úmido.
+   rugBorrão alarga a borda conforme a roughness (mip falso). */
+vec3 ambiente(vec3 d, float borrao) {
+  float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.030, 0.020, 0.014), vec3(0.115, 0.082, 0.058), t);
+  float suave = 0.012 + borrao * 0.55;
+  /* janela alta à esquerda (card principal) */
+  vec3 dirJanela = normalize(vec3(-0.72, 0.38, 0.35));
+  float janela = (1.0 - smoothstep(0.30 - suave, 0.30 + suave,
+                            abs(d.x - dirJanela.x) * 1.15))
+               * (1.0 - smoothstep(0.52 - suave, 0.52 + suave,
+                            abs(d.y - dirJanela.y)));
+  cor += vec3(1.00, 0.90, 0.76) * janela * 2.6 * step(0.0, d.z + 0.55);
+  /* faixa estreita de teto: risca branca no topo dos gomos */
+  float faixa = (1.0 - smoothstep(0.10 - suave, 0.10 + suave, abs(d.y - 0.86)))
+              * (1.0 - smoothstep(0.25, 0.85, abs(d.x)));
+  cor += vec3(0.95, 0.97, 1.00) * faixa * 1.9;
+  /* rebote âmbar baixo à direita, sem estourar */
+  float rebote = (1.0 - smoothstep(0.15, 0.55 + suave, length(d.xz - vec2(0.85, 0.1))))
+               * (1.0 - smoothstep(-0.05, 0.45, d.y));
+  cor += vec3(0.55, 0.30, 0.13) * rebote * 0.85;
+  return cor;
+}
+
+/* ---------------- PBR: GGX + Smith + Schlick ---------------- */
+float distribuicaoGGX(vec3 n, vec3 h, float rug) {
+  float a = rug * rug;
+  float a2 = a * a;
+  float ndh = max(dot(n, h), 0.0);
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159 * den * den);
+}
+float geometriaSmith(vec3 n, vec3 v, vec3 l, float rug) {
+  float k = (rug + 1.0) * (rug + 1.0) / 8.0;
+  float ndv = max(dot(n, v), 0.0);
+  float ndl = max(dot(n, l), 0.0);
+  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+vec3 fresnelSchlick(float cosT, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+
+/* Perturbação de normal por grão: forte na quebra/migalha, sutil na
+   casca — é o que tira o aspecto de plástico liso de IA. */
+vec3 perturbaNormal(vec3 p, vec3 n, float forca, float escala) {
+  float e = 0.012;
+  float c = ruido(p * escala) + 0.5 * ruido(p * escala * 2.7);
+  vec3 grad = vec3(
+    ruido((p + vec3(e, 0.0, 0.0)) * escala)
+      + 0.5 * ruido((p + vec3(e, 0.0, 0.0)) * escala * 2.7) - c,
+    ruido((p + vec3(0.0, e, 0.0)) * escala)
+      + 0.5 * ruido((p + vec3(0.0, e, 0.0)) * escala * 2.7) - c,
+    ruido((p + vec3(0.0, 0.0, e)) * escala)
+      + 0.5 * ruido((p + vec3(0.0, 0.0, e)) * escala * 2.7) - c);
+  grad -= n * dot(grad, n);
+  return normalize(n - grad * forca);
+}
+
+/* ---------------- sombreamento por material ---------------- */
+vec3 sombrear(vec3 p, vec3 nGeo, vec3 v, float mat) {
+  vec3 albedo;
+  float rug;
+  vec3 f0 = vec3(0.045);
+  vec3 n = nGeo;
+  float topo = clamp(nGeo.y, 0.0, 1.0);
+
+  if (mat < 0.5) {
+    /* ardósia: cinza-marrom escuro, veios e roughness manchada */
+    float veio = fbm(vec3(p.x * 1.4, p.y * 6.0, p.z * 1.4));
+    float mancha = fbm(p * 0.55 + 3.0);
+    albedo = mix(vec3(0.045, 0.040, 0.038), vec3(0.105, 0.092, 0.080),
+                 veio);
+    albedo *= 0.75 + 0.5 * mancha;
+    rug = mix(0.42, 0.72, mancha);
+    n = perturbaNormal(p, nGeo, 0.55, 14.0);
+    f0 = vec3(0.04);
+  } else if (mat < 1.5) {
+    /* casca moldada: marrom profundo com variação de cacau,
+       bloom de gordura esbranquiçado e fosco em placas, e filme
+       derretido úmido onde o calor pegou (topo e frente) */
+    float cacau = fbm(p * 3.2);
+    albedo = mix(vec3(0.135, 0.055, 0.026), vec3(0.235, 0.105, 0.052),
+                 cacau);
+    float bloom = smoothstep(0.56, 0.74, fbm(p * 2.1 + 7.0))
+                * (0.35 + 0.65 * topo);
+    bloom *= 0.65 + 0.35 * ruido(p * 26.0);
+    albedo = mix(albedo, vec3(0.42, 0.36, 0.30), bloom * 0.75);
+    rug = mix(0.38, 0.78, bloom);
+    rug += (ruido(p * 34.0) - 0.5) * 0.10;      /* grão fino */
+    float filme = smoothstep(0.58, 0.80, fbm(p * 1.7 + 13.0))
+                * smoothstep(0.25, 0.85, topo + max(nGeo.z, 0.0) * 0.4);
+    filme *= 1.0 - bloom;
+    albedo = mix(albedo, albedo * 0.45, filme);
+    rug = mix(rug, 0.09, filme);
+    n = perturbaNormal(p, nGeo, 0.35 + bloom * 0.8, 30.0);
+  } else if (mat < 2.5) {
+    /* face da quebra: miolo claro, poroso, fosco, com pontinhos
+       escuros de cacau e cavidades — nada de corte limpo de faca */
+    float poro = ruido(p * 46.0);
+    float grao = fbm(p * 9.0);
+    albedo = mix(vec3(0.26, 0.135, 0.070), vec3(0.40, 0.23, 0.13), grao);
+    albedo *= 0.72 + 0.45 * poro;
+    float ponto = smoothstep(0.78, 0.92, ruido(p * 70.0 + 4.0));
+    albedo = mix(albedo, vec3(0.10, 0.045, 0.02), ponto * 0.7);
+    rug = 0.94;
+    n = perturbaNormal(p, nGeo, 2.6, 22.0);
+  } else if (mat < 3.5) {
+    /* derretido: quase preto de tão escuro, roughness mínima,
+       espelho úmido que devolve a borda dos cards do ambiente */
+    float fluxo = fbm(p * 4.5);
+    albedo = mix(vec3(0.055, 0.024, 0.012), vec3(0.10, 0.045, 0.022),
+                 fluxo);
+    rug = 0.09 + 0.05 * ruido(p * 18.0);
+    n = perturbaNormal(p, nGeo, 0.10, 9.0);
+  } else {
+    /* migalha: miolo e casca misturados, fosca e irregular */
+    float tom = hash13(floor(p * 14.0));
+    albedo = mix(vec3(0.16, 0.075, 0.038), vec3(0.34, 0.19, 0.105), tom);
+    albedo *= 0.8 + 0.35 * ruido(p * 60.0);
+    rug = 0.88;
+    n = perturbaNormal(p, nGeo, 1.8, 34.0);
+  }
+  rug = clamp(rug, 0.05, 1.0);
+
+  /* luz principal quente de janela, à esquerda e acima */
+  vec3 dirLuz = normalize(vec3(-0.58, 0.82, 0.42));
+  vec3 corLuz = vec3(1.00, 0.88, 0.72) * 3.4;
+  float sombra = sombraDura(p + nGeo * 0.012, dirLuz);
+  float ao = oclusao(p, nGeo);
+
+  vec3 cor = vec3(0.0);
+  /* difuso + especular GGX da luz principal */
+  {
+    vec3 h = normalize(v + dirLuz);
+    float ndl = max(dot(n, dirLuz), 0.0);
+    float ndv = max(dot(n, v), 0.0);
+    vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
+    float d = distribuicaoGGX(n, h, rug);
+    float g = geometriaSmith(n, v, dirLuz, rug);
+    vec3 espec = d * g * f / max(4.0 * ndv * ndl, 0.001);
+    vec3 difuso = (1.0 - f) * albedo / 3.14159;
+    cor += (difuso + espec) * corLuz * ndl * sombra;
+  }
+  /* preenchimento frio de trás/direita, sem sombra: separa o
+     contorno do pedaço quebrado do fundo escuro */
+  {
+    vec3 dirFill = normalize(vec3(0.75, 0.35, -0.55));
+    float ndl = max(dot(n, dirFill), 0.0);
+    cor += albedo * vec3(0.45, 0.55, 0.72) * ndl * 0.55;
+  }
+  /* ambiente: difuso hemisférico + reflexão dos cards com fresnel;
+     no derretido a reflexão é nítida, no bloom ela some fosca */
+  vec3 refl = reflect(-v, n);
+  vec3 fAmb = fresnelSchlick(max(dot(n, v), 0.0), f0);
+  vec3 especAmb = ambiente(refl, rug) * fAmb
+                * (1.0 - rug * 0.82);
+  vec3 difAmb = ambiente(n, 1.0) * albedo * 0.85;
+  cor += (difAmb + especAmb * 2.2) * ao;
+
+  /* brilho úmido extra (clearcoat fino) só onde derreteu: segunda
+     lobe estreita que estala quando a câmera gira */
+  if (mat > 2.5 && mat < 3.5) {
+    vec3 h = normalize(v + dirLuz);
+    float d = distribuicaoGGX(n, h, 0.045);
+    cor += vec3(1.0, 0.93, 0.82) * d * 0.045 * sombra;
+  }
+  return cor;
+}
+
+/* ACES fílmico aproximado (Narkowicz) + gama */
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - resolucao) / resolucao.y;
+
+  /* câmera orbital olhando para o centro da barra */
+  vec3 alvo = vec3(0.05, 0.42, 0.25);
+  vec3 olho = alvo + distancia * vec3(
+    cos(elevacao) * sin(azimute),
+    sin(elevacao),
+    cos(elevacao) * cos(azimute));
+  vec3 frente = normalize(alvo - olho);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 rd = normalize(frente * 1.85 + uv.x * direita + uv.y * cima);
+
+  /* marcha do raio com passo conservador (SDF tem min suave) */
+  float t = 0.0;
+  float mat = -1.0;
+  for (int i = 0; i < 80; i++) {
+    vec3 p = olho + rd * t;
+    vec2 h = map(p);
+    if (h.x < 0.0012 * max(t, 1.0)) { mat = h.y; break; }
+    t += h.x * 0.82;
+    if (t > 30.0) break;
+  }
+
+  vec3 cor;
+  if (mat < 0.0) {
+    /* fundo fotográfico: parede escura quente, janela desfocada à
+       esquerda sem estourar, vinheta de contraste real */
+    cor = ambiente(rd, 0.85) * 0.55;
+    cor += vec3(0.10, 0.065, 0.04) * (1.0 - smoothstep(-0.6, 0.4, rd.y));
+  } else {
+    vec3 p = olho + rd * t;
+    vec3 n = normalSDF(p);
+    vec3 v = normalize(olho - p);
+    cor = sombrear(p, n, v, mat);
+    /* névoa curta e escura: a mesa some no fundo, sem horizonte
+       branco lavado */
+    float neblina = 1.0 - exp(-max(t - 7.0, 0.0) * 0.055);
+    cor = mix(cor, vec3(0.045, 0.030, 0.020), clamp(neblina, 0.0, 0.85));
+  }
+
+  cor *= exposicao;
+  cor = aces(cor);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  /* vinheta + grão fotográfico discreto */
+  float vin = (1.0 - smoothstep(0.45, 1.55, length(uv)));
+  cor *= mix(0.72, 1.0, vin);
+  float grao = hash13(vec3(gl_FragCoord.xy, floor(tempo * 24.0)));
+  cor += (grao - 0.5) * 0.012;
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+/* ----------------- montagem do programa WebGL ----------------- */
+function compilar(gl, tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(shader));
+    gl.deleteShader(shader);
+    return null;
+  }
+  return shader;
+}
+function criarPrograma(gl) {
+  const vs = compilar(gl, gl.VERTEX_SHADER, VERTICE);
+  const fs = compilar(gl, gl.FRAGMENT_SHADER, FRAGMENTO);
+  if (!vs || !fs) return null;
+  const programa = gl.createProgram();
+  gl.attachShader(programa, vs);
+  gl.attachShader(programa, fs);
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(programa));
+    return null;
+  }
+  return programa;
+}
+
+const gl = canvas.getContext("webgl", {
+  antialias: false, depth: false, stencil: false,
+  powerPreference: "high-performance"
+}) || canvas.getContext("experimental-webgl");
+
+if (!gl) {
+  caixaFallback.style.display = "flex";
+} else {
+  const programa = criarPrograma(gl);
+  if (!programa) {
+    caixaFallback.style.display = "flex";
+  } else {
+    gl.useProgram(programa);
+
+    /* quad de tela cheia (dois triângulos via strip) */
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const atrPosicao = gl.getAttribLocation(programa, "posicao");
+    gl.enableVertexAttribArray(atrPosicao);
+    gl.vertexAttribPointer(atrPosicao, 2, gl.FLOAT, false, 0, 0);
+
+    const uni = {
+      resolucao: gl.getUniformLocation(programa, "resolucao"),
+      tempo: gl.getUniformLocation(programa, "tempo"),
+      azimute: gl.getUniformLocation(programa, "azimute"),
+      elevacao: gl.getUniformLocation(programa, "elevacao"),
+      distancia: gl.getUniformLocation(programa, "distancia"),
+      exposicao: gl.getUniformLocation(programa, "exposicao")
+    };
+
+    function redimensionar() {
+      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+      const largura = Math.max(1, Math.round(canvas.clientWidth * dpr));
+      const altura = Math.max(1, Math.round(canvas.clientHeight * dpr));
+      if (canvas.width !== largura || canvas.height !== altura) {
+        canvas.width = largura;
+        canvas.height = altura;
+        gl.viewport(0, 0, largura, altura);
+      }
+    }
+
+    function desenhar(agoraMs) {
+      if (!rodando) return;
+      const dt = Math.min((agoraMs - tempoAnterior) / 1000, 0.05);
+      tempoAnterior = agoraMs;
+      /* órbita lenta só sem arrastar e sem reduced-motion */
+      if (!arrastando && !reduzMovimento.matches) {
+        azimute += VELOCIDADE_ORBITA * dt;
+      }
+      if (!reduzMovimento.matches) tempoCena += dt;
+      redimensionar();
+      gl.uniform2f(uni.resolucao, canvas.width, canvas.height);
+      gl.uniform1f(uni.tempo, tempoCena);
+      gl.uniform1f(uni.azimute, azimute);
+      gl.uniform1f(uni.elevacao, elevacao);
+      gl.uniform1f(uni.distancia, distancia);
+      gl.uniform1f(uni.exposicao, EXPOSICAO);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      requestAnimationFrame(desenhar);
+    }
+
+    /* ---------- interação: arrastar orbita, pinça/roda aproxima --- */
+    function limitarCamera() {
+      elevacao = Math.min(ELEV_MAX, Math.max(ELEV_MIN, elevacao));
+      distancia = Math.min(DIST_MAX, Math.max(DIST_MIN, distancia));
+    }
+    canvas.addEventListener("pointerdown", function (ev) {
+      canvas.setPointerCapture(ev.pointerId);
+      ponteiros.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      arrastando = true;
+      ultimoX = ev.clientX;
+      ultimoY = ev.clientY;
+      if (ponteiros.size === 2) {
+        const pts = Array.from(ponteiros.values());
+        distanciaPinca = Math.hypot(pts[0].x - pts[1].x,
+                                    pts[0].y - pts[1].y);
+      }
+    });
+    canvas.addEventListener("pointermove", function (ev) {
+      if (!ponteiros.has(ev.pointerId)) return;
+      ponteiros.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      if (ponteiros.size === 2) {
+        const pts = Array.from(ponteiros.values());
+        const nova = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (distanciaPinca > 0) distancia *= distanciaPinca / nova;
+        distanciaPinca = nova;
+        limitarCamera();
+        return;
+      }
+      azimute -= (ev.clientX - ultimoX) * 0.0055;
+      elevacao += (ev.clientY - ultimoY) * 0.0042;
+      ultimoX = ev.clientX;
+      ultimoY = ev.clientY;
+      limitarCamera();
+    });
+    function soltarPonteiro(ev) {
+      ponteiros.delete(ev.pointerId);
+      if (ponteiros.size === 0) arrastando = false;
+      distanciaPinca = 0;
+    }
+    canvas.addEventListener("pointerup", soltarPonteiro);
+    canvas.addEventListener("pointercancel", soltarPonteiro);
+    canvas.addEventListener("wheel", function (ev) {
+      ev.preventDefault();
+      distancia *= ev.deltaY > 0 ? 1.08 : 0.93;
+      limitarCamera();
+    }, { passive: false });
+    canvas.addEventListener("keydown", function (ev) {
+      const passo = 0.09;
+      if (ev.key === "ArrowLeft") azimute -= passo;
+      else if (ev.key === "ArrowRight") azimute += passo;
+      else if (ev.key === "ArrowUp") elevacao += passo * 0.6;
+      else if (ev.key === "ArrowDown") elevacao -= passo * 0.6;
+      else if (ev.key === "+" || ev.key === "=") distancia *= 0.92;
+      else if (ev.key === "-") distancia *= 1.08;
+      else return;
+      ev.preventDefault();
+      limitarCamera();
+    });
+
+    /* pausa com a aba oculta; retoma sem salto de tempo */
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        rodando = false;
+      } else if (!rodando) {
+        rodando = true;
+        tempoAnterior = performance.now();
+        requestAnimationFrame(desenhar);
+      }
+    });
+    window.addEventListener("resize", redimensionar);
+
+    limitarCamera();
+    tempoAnterior = performance.now();
+    requestAnimationFrame(desenhar);
+  }
+}
+</script>
+</body>
+</html>

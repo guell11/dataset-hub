@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capô vermelho metálico — flake e clearcoat</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #141a21; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; color: #f2ead9; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  .hud { position: fixed; top: 18px; left: 18px; max-width: 300px; background: #10141a;
+    border-left: 4px solid #c8102e; padding: 12px 16px 11px; border-radius: 3px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45); }
+  .hud h1 { margin: 0 0 4px; font-family: Georgia, serif; font-size: 20px; font-weight: 600; }
+  .hud p { margin: 0; font-size: 12.5px; line-height: 1.45; color: #c9c2b2; }
+  .controles { position: fixed; right: 18px; bottom: 18px; display: flex; gap: 8px; }
+  .controles button { font: inherit; font-size: 13px; color: #f2ead9; background: #10141a;
+    border: 1px solid #3a4350; border-radius: 3px; padding: 9px 14px; cursor: pointer; }
+  .controles button:hover { border-color: #c8102e; }
+  .controles button[aria-pressed="true"] { background: #c8102e; border-color: #c8102e; color: #fff; }
+  .dica { position: fixed; left: 18px; bottom: 18px; margin: 0; background: #10141a;
+    border-radius: 3px; padding: 8px 12px; font-size: 12px; color: #c9c2b2; }
+  @media (max-width: 620px) {
+    .hud { max-width: 220px; padding: 9px 12px; }
+    .hud h1 { font-size: 16px; } .hud p { font-size: 11.5px; } .dica { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Carro vermelho, capô metálico em primeiro plano"></canvas>
+<header class="hud">
+  <h1>Capô vermelho metálico</h1>
+  <p>Basecoat candy com flake, clearcoat refletindo o ambiente, carro inteiro assentado nas rodas.</p>
+</header>
+<nav class="controles">
+  <button id="btnLuz" type="button" aria-pressed="false">Entardecer</button>
+  <button id="btnPausa" type="button" aria-pressed="false">Pausar órbita</button>
+</nav>
+<p class="dica">Arraste para orbitar · roda aproxima do capô</p>
+<script>
+"use strict";
+/* Carro inteiro, capô protagonista, asfalto e céu. WebGL2 puro offline,
+   PBR próprio: GGX + Smith + Schlick, pintura em duas camadas. */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl2", { antialias: true });
+if (!gl) { document.querySelector(".hud p").textContent = "Este navegador não abriu WebGL2."; throw new Error("sem webgl2"); }
+const VERT = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in float aMat;
+layout(location=3) in vec2 aUv;
+uniform mat4 uMVP;
+out vec3 vPos; out vec3 vNor; out float vMat; out vec2 vUv;
+void main(){
+  vPos = aPos; vNor = aNor; vMat = aMat; vUv = aUv; gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+const FRAG = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNor; in float vMat; in vec2 vUv;
+uniform vec3 uOlho, uSolDir, uSolCor;
+uniform float uEntardecer, uTempo;
+uniform vec2 uTela;
+out vec4 corFinal;
+const float ROUGH_CLEARCOAT = 0.05, F0_VERNIZ = 0.04, ESCALA_FLAKE = 72.0;
+const float EXPOSICAO_ACES = 1.16, PI = 3.14159265;
+float hash1(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+vec3 hash3(vec3 p){
+  p = vec3(dot(p, vec3(127.1, 311.7, 74.7)), dot(p, vec3(269.5, 183.3, 246.1)), dot(p, vec3(113.5, 271.9, 124.6)));
+  return fract(sin(p) * 43758.5453);
+}
+float ruido(vec2 p){
+  vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash1(i), hash1(i + vec2(1, 0)), u.x), mix(hash1(i + vec2(0, 1)), hash1(i + vec2(1, 1)), u.x), u.y);
+}
+float fbm(vec2 p){
+  return 0.55 * ruido(p) + 0.30 * ruido(p * 2.13 + 7.3) + 0.15 * ruido(p * 4.41 + 3.1);
+}
+/* Card do ambiente: retângulo cuja borda a roughness alarga; desenha a
+   faixa de reflexo com borda definida na curva do capô. */
+float card(vec3 d, vec3 centro, vec3 direita, vec3 cima, vec2 metade, float rough){
+  float frente = dot(d, centro); if (frente <= 0.02) return 0.0;
+  vec2 q = vec2(dot(d, direita), dot(d, cima)) / frente; float macio = mix(0.015, 0.30, rough);
+  float mx = 1.0 - smoothstep(metade.x - macio, metade.x + macio, abs(q.x));
+  float my = 1.0 - smoothstep(metade.y - macio, metade.y + macio, abs(q.y)); return mx * my;
+}
+/* Ambiente procedural: céu, prédios e árvores no horizonte, sol, cards. */
+vec3 ambiente(vec3 d, float rough){
+  float e = uEntardecer; vec3 zenite = mix(vec3(0.10, 0.24, 0.48), vec3(0.10, 0.14, 0.30), e);
+  vec3 horizonte = mix(vec3(0.62, 0.72, 0.82), vec3(0.98, 0.52, 0.26), e);
+  vec3 chaoLonge = mix(vec3(0.20, 0.21, 0.22), vec3(0.16, 0.11, 0.09), e); float h = clamp(d.y, -1.0, 1.0);
+  vec3 cor = mix(horizonte, zenite, pow(clamp(h, 0.0, 1.0), 0.55));
+  cor = mix(chaoLonge, cor, smoothstep(-0.06, 0.015, h));
+  if (h < 0.22 && h > -0.02) {
+    float az = atan(d.z, d.x); float alturaPredio = 0.05 + 0.13 * hash1(vec2(floor((az + PI) * 4.5), 3.7));
+    float macioBorda = mix(0.004, 0.05, rough);
+    float predio = (1.0 - smoothstep(alturaPredio - macioBorda, alturaPredio + macioBorda, h))
+                 * smoothstep(-0.01, 0.01, h);
+    if (predio > 0.003) {
+      vec3 corPredio = mix(vec3(0.30, 0.36, 0.44), vec3(0.16, 0.13, 0.18), e);
+      float detalhe = 1.0 - smoothstep(0.05, 0.45, rough);
+      float janela = step(0.82, hash1(floor(vec2(az * 90.0, h * 160.0)))) * detalhe;
+      corPredio += vec3(1.0, 0.72, 0.38) * janela * (0.25 + 0.9 * e); cor = mix(cor, corPredio, predio * 0.85);
+    }
+  }
+  float sol = max(dot(d, uSolDir), 0.0);
+  cor += uSolCor * (smoothstep(0.99925, 0.99965, sol) * 6.0 + pow(sol, 24.0) * 0.35);
+  float atenua = 1.0 / (1.0 + rough * 7.0);
+  cor += vec3(1.0, 0.97, 0.92) * 4.6 * atenua * card(d, vec3(-0.170, 0.944, 0.283),
+    vec3(0.995, 0.0, 0.100), vec3(0.095, 0.301, -0.948), vec2(1.15, 0.17), rough);
+  cor += vec3(0.82, 0.90, 1.05) * 3.1 * atenua * card(d, vec3(0.341, 0.813, -0.472),
+    vec3(0.970, 0.0, -0.243), vec3(-0.221, -0.419, -0.881), vec2(0.92, 0.11), rough);
+  cor += mix(vec3(0.95, 0.98, 1.05), vec3(1.05, 0.55, 0.28), e) * 2.0 * atenua
+    * card(d, vec3(-0.840, 0.286, 0.462), vec3(0.479, 0.0, 0.878), vec3(0.251, 0.959, -0.137), vec2(0.55, 0.30), rough);
+  return cor;
+}
+float distribuicaoGGX(float nDotH, float rough){
+  float a = rough * rough; float a2 = a * a; float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * d * d, 1e-5);
+}
+float geometriaSmith(float nDotV, float nDotL, float rough){
+  float k = (rough + 1.0) * (rough + 1.0) / 8.0; float gv = nDotV / max(nDotV * (1.0 - k) + k, 1e-5);
+  float gl = nDotL / max(nDotL * (1.0 - k) + k, 1e-5); return gv * gl;
+}
+vec3 fresnelSchlick(float cosTeta, vec3 f0){
+  float m = clamp(1.0 - cosTeta, 0.0, 1.0); float m2 = m * m; return f0 + (1.0 - f0) * m2 * m2 * m;
+}
+/* Lobo PBR único: o branch só escolhe parâmetros (pintura roda dois,
+   pelo clearcoat), nunca um lobo por material. */
+vec3 loboPBR(vec3 N, vec3 V, vec3 albedo, float rough, vec3 f0, float metal, float ao, float pesoAmb){
+  vec3 L = uSolDir; vec3 H = normalize(L + V); float nDotL = max(dot(N, L), 0.0); float nDotV = max(dot(N, V), 0.0);
+  float nDotH = max(dot(N, H), 0.0); vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
+  float D = distribuicaoGGX(nDotH, rough); float G = geometriaSmith(nDotV, nDotL, rough);
+  vec3 especDireto = D * G * F / max(4.0 * nDotV * nDotL, 0.001) * nDotL;
+  vec3 difuso = albedo * (1.0 - metal) * (1.0 - F) / PI * nDotL; vec3 especAmb = vec3(0.0);
+  if (pesoAmb > 0.5) {
+    vec3 R = reflect(-V, N); float m = 1.0 - nDotV; float m2 = m * m;
+    vec3 fAmb = f0 + (max(vec3(1.0 - rough), f0) - f0) * m2 * m2 * m;
+    especAmb = ambiente(R, rough) * fAmb * (1.0 - rough * 0.45);
+  }
+  vec3 hemisferio = mix(vec3(0.16, 0.15, 0.14), mix(vec3(0.42, 0.52, 0.66),
+                    vec3(0.40, 0.30, 0.30), uEntardecer), clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+  vec3 difusoAmb = albedo * (1.0 - metal) * hemisferio * 0.85;
+  return (difuso + especDireto) * uSolCor * ao + (difusoAmb + especAmb) * ao;
+}
+vec3 finalizar(vec3 cor, vec2 tela){
+  cor *= EXPOSICAO_ACES; cor = clamp((cor * (2.51 * cor + 0.03)) / (cor * (2.43 * cor + 0.59) + 0.14), 0.0, 1.0);
+  cor = pow(cor, vec3(1.0 / 2.2)); vec2 q = (tela - 0.5) * 1.35; float vinheta = 1.0 - 0.20 * dot(q, q);
+  float grao = (hash1(tela * vec2(1920.0, 1080.0) + fract(uTempo)) - 0.5) * 0.012;
+  return clamp(cor * vinheta + grao, 0.0, 1.0);
+}
+void main(){
+  int mat = int(vMat + 0.5); vec3 V = normalize(uOlho - vPos); vec3 N = normalize(vNor);
+  if (!gl_FrontFacing && mat != 10) N = -N; vec3 albedo = vec3(0.02); vec3 f0 = vec3(0.04); vec3 emissivo = vec3(0.0);
+  vec3 nUso = N; vec3 nVerniz = N; float rough = 0.8, metal = 0.0, ao = 1.0, pesoAmb = 1.0;
+  float multiplicador = 1.0, ehPintura = 0.0, poeiraPintura = 0.0;
+  if (mat == 10) {
+    /* Fundo de contraste baixo: o carro manda na cena. */
+    vec3 d = normalize(vPos); float e = uEntardecer;
+    vec3 ceu = mix(mix(vec3(0.62, 0.72, 0.82), vec3(0.98, 0.52, 0.26), e), mix(vec3(0.10, 0.24, 0.48), vec3(0.10, 0.14, 0.30), e),
+                   pow(clamp(d.y, 0.0, 1.0), 0.55));
+    ceu += uSolCor * pow(max(dot(d, uSolDir), 0.0), 90.0) * 1.4; emissivo = mix(ceu, vec3(0.62, 0.68, 0.74), 0.08);
+    albedo = vec3(0.0); ao = 0.0; pesoAmb = 0.0;
+  } else if (mat == 9) {
+    /* Asfalto e sombra de contato: pegada do sol, núcleo duro e pneus. */
+    vec2 p = vPos.xz; float agregado = fbm(p * 14.0); float pedrinha = step(0.97, hash1(floor(p * 90.0)));
+    albedo = vec3(0.034, 0.035, 0.038) * (0.80 + 0.42 * agregado) + pedrinha * 0.02;
+    float junta = (1.0 - smoothstep(0.012, 0.03, abs(fract(p.x * 0.25 + 0.5) - 0.5) * 4.0))
+                + (1.0 - smoothstep(0.012, 0.03, abs(fract(p.y * 0.25 + 0.5) - 0.5) * 4.0));
+    albedo *= 1.0 - clamp(junta, 0.0, 1.0) * 0.35;
+    float faixa = (1.0 - smoothstep(0.04, 0.06, abs(p.y - 1.55)))
+                * (1.0 - smoothstep(2.6, 3.4, abs(p.x)));
+    albedo = mix(albedo, vec3(0.42, 0.40, 0.34), faixa * (0.22 + 0.25 * agregado));
+    vec2 desloc = -uSolDir.xz / max(uSolDir.y, 0.25) * 0.55;
+    vec2 q = abs(p - vec2(0.05, 0.0) - desloc) - vec2(1.85, 0.62);
+    float sdPegada = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.42;
+    float sombra = 0.36 + 0.64 * smoothstep(-0.10, 0.34, sdPegada); vec2 qNucleo = abs(p) - vec2(1.95, 0.72);
+    float sdNucleo = length(max(qNucleo, 0.0)) + min(max(qNucleo.x, qNucleo.y), 0.0) - 0.30;
+    sombra *= 0.55 + 0.45 * smoothstep(-0.06, 0.20, sdNucleo);
+    for (int i = 0; i < 4; i++) {
+      vec2 centroPneu = vec2(i < 2 ? -1.45 : 1.45, (i == 0 || i == 2) ? 0.82 : -0.82);
+      vec2 dp = (p - centroPneu) / vec2(0.34, 0.17); sombra *= 0.38 + 0.62 * smoothstep(0.55, 1.15, length(dp));
+    }
+    multiplicador = sombra; rough = 0.93; f0 = vec3(0.03);
+  } else if (mat == 0) {
+    /* Basecoat candy: flake de ~1,4 cm que some por fwidth no subpixel,
+       poeira na roughness, casca de laranja; clearcoat no 2º lobo. */
+    float mancha = fbm(vPos.xz * 2.6 + vPos.y * 1.7);
+    float poeira = clamp(mancha * 0.95 + 0.30 * ruido(vPos.xy * 7.0) - 0.22, 0.0, 1.0)
+                 * (0.35 + 0.65 * clamp(N.y, 0.0, 1.0));
+    albedo = mix(vec3(0.30, 0.008, 0.011), vec3(0.50, 0.018, 0.020), mancha);
+    albedo = mix(albedo, vec3(0.30, 0.20, 0.16), poeira * 0.16); rough = mix(0.30, 0.52, poeira);
+    float passoPixel = fwidth(vPos.x) + fwidth(vPos.y) + fwidth(vPos.z);
+    float flakeVisivel = 1.0 - smoothstep(0.010, 0.022, passoPixel); vec3 sorteio = hash3(floor(vPos * ESCALA_FLAKE));
+    float palheta = step(0.62, sorteio.x); vec3 nFlake = normalize(N + (sorteio - 0.5) * 0.85);
+    float alinhamento = max(dot(nFlake, normalize(uSolDir + V)), 0.0); float a2 = alinhamento * alinhamento;
+    float a4 = a2 * a2; float glint = a4 * a4 * a4 * a4 * a4 * a4 * a4 * a4 * palheta;
+    albedo += vec3(0.042, 0.018, 0.016) * step(0.92, sorteio.y) * palheta
+            * flakeVisivel * (1.0 - poeira * 0.6);
+    emissivo = vec3(1.0, 0.72, 0.64) * glint * 1.9 * flakeVisivel
+             * (1.0 - poeira * 0.55) * max(dot(N, uSolDir), 0.0);
+    vec3 micro = vec3(ruido(vPos.xy * 46.0) - 0.5, ruido(vPos.yz * 46.0) - 0.5, ruido(vPos.xz * 46.0) - 0.5);
+    nUso = normalize(N + micro * 0.040); nVerniz = normalize(N + micro * 0.012);
+    f0 = vec3(0.05, 0.02, 0.02); metal = 0.35; pesoAmb = 0.0; ao = mix(0.62, 1.0, smoothstep(0.10, 0.72, vPos.y));
+    ehPintura = 1.0; poeiraPintura = poeira;
+  } else if (mat == 1) {
+    float gradiente = smoothstep(0.95, 1.45, vPos.y);
+    albedo = mix(vec3(0.014, 0.024, 0.034), vec3(0.038, 0.060, 0.080), gradiente); rough = 0.045; f0 = vec3(0.075);
+  } else if (mat == 2) {
+    float sulco = 0.5 + 0.5 * sin(vUv.x * 6.2831 * 36.0 + sin(vUv.y * 9.0) * 1.4);
+    float anel = 0.5 + 0.5 * sin(vUv.y * 44.0);
+    albedo = vec3(0.013, 0.013, 0.014) * (0.7 + 0.5 * sulco)
+           + vec3(0.028, 0.022, 0.016) * fbm(vPos.xy * 9.0 + vPos.z * 5.0);
+    rough = mix(0.88, 0.97, sulco * anel); f0 = vec3(0.025); ao = mix(0.55, 1.0, smoothstep(0.0, 0.30, vPos.y));
+  } else if (mat == 3 || mat == 7) {
+    float risco = fbm(vPos.xy * 60.0 + vPos.z * 40.0);
+    rough = mat == 3 ? mix(0.30, 0.48, risco) : mix(0.10, 0.20, risco);
+    albedo = mat == 3 ? vec3(0.34) : vec3(0.55); f0 = vec3(0.92, 0.94, 0.97); metal = 1.0;
+  } else if (mat == 5) {
+    vec2 uv = vUv; float d1 = length((uv - vec2(0.30, 0.46)) * vec2(1.0, 1.7));
+    float d2 = length((uv - vec2(0.68, 0.46)) * vec2(1.0, 1.7));
+    float anel = max(1.0 - smoothstep(0.015, 0.045, abs(d1 - 0.16)), 1.0 - smoothstep(0.015, 0.045, abs(d2 - 0.13)));
+    float lente = max(1.0 - smoothstep(0.05, 0.16, d1), 1.0 - smoothstep(0.04, 0.13, d2));
+    float led = 1.0 - smoothstep(0.035, 0.07, abs(uv.y - 0.80));
+    albedo = vec3(0.020, 0.028, 0.040) + lente * vec3(0.10, 0.16, 0.24);
+    emissivo = vec3(0.75, 0.88, 1.10) * (anel * 0.85 + led * 1.5 + lente * 0.35);
+    rough = 0.08; f0 = vec3(0.05); metal = 0.2;
+  } else if (mat == 6) {
+    float segmento = 0.55 + 0.45 * sin(vUv.x * 6.2831 * 5.0);
+    float faixa = 1.0 - smoothstep(0.16, 0.34, abs(vUv.y - 0.52)); albedo = vec3(0.10, 0.004, 0.006);
+    emissivo = vec3(0.85, 0.03, 0.04) * faixa * segmento * 0.9; rough = 0.10; f0 = vec3(0.05);
+  } else if (mat == 8) {
+    vec2 g = vUv * vec2(26.0, 9.0); g.x += mod(floor(g.y), 2.0) * 0.5;
+    float furo = 1.0 - smoothstep(0.16, 0.30, length(fract(g) - 0.5));
+    albedo = mix(vec3(0.045, 0.048, 0.055), vec3(0.004), furo);
+    rough = mix(0.42, 0.80, furo); f0 = vec3(0.04); metal = 0.3; ao = 0.9;
+  } else if (mat == 12) {
+    albedo = vec3(0.30, 0.38, 0.46); rough = 0.05; f0 = vec3(0.85, 0.90, 0.98); metal = 1.0;
+  } else if (mat == 13) {
+    float faixaTopo = smoothstep(0.78, 0.82, vUv.y);
+    float bloco = step(0.35, fract(vUv.x * 7.0)) * (1.0 - smoothstep(0.30, 0.36, abs(vUv.y - 0.42)));
+    albedo = mix(vec3(0.62, 0.63, 0.62), vec3(0.05, 0.10, 0.34), faixaTopo);
+    albedo = mix(albedo, vec3(0.05), bloco * 0.8); rough = 0.45; f0 = vec3(0.04);
+  } else {
+    float graoPlastico = fbm(vPos.xy * 34.0 + vPos.z * 22.0);
+    albedo = vec3(0.018, 0.019, 0.021) * (0.75 + 0.6 * graoPlastico); rough = 0.82; f0 = vec3(0.03);
+    ao = mat == 11 ? 0.35 : mix(0.55, 1.0, smoothstep(0.08, 0.65, vPos.y));
+  }
+  vec3 cor = loboPBR(nUso, V, albedo, rough, f0, metal, ao, pesoAmb);
+  if (ehPintura > 0.5) {
+    float m = 1.0 - max(dot(nVerniz, V), 0.0); float m2 = m * m;
+    float fVerniz = F0_VERNIZ + (1.0 - F0_VERNIZ) * m2 * m2 * m;
+    vec3 verniz = loboPBR(nVerniz, V, vec3(0.0), ROUGH_CLEARCOAT + poeiraPintura * 0.06, vec3(F0_VERNIZ), 0.0, ao, 1.0);
+    cor = cor * (1.0 - fVerniz * 0.85) + verniz;
+  }
+  cor = cor * multiplicador + emissivo;
+  corFinal = vec4(finalizar(cor, gl_FragCoord.xy / uTela), 1.0);
+}`;
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo); gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const [uMVP, uOlho, uSolDir, uSolCor, uEntardecer, uTempo, uTela] =
+  ["uMVP","uOlho","uSolDir","uSolCor","uEntardecer","uTempo","uTela"]
+    .map((nome) => gl.getUniformLocation(prog, nome));
+const MAT = { PINTURA: 0, VIDRO: 1, PNEU: 2, RODA: 3, PLASTICO: 4, FAROL: 5, LANTERNA: 6,
+  CROMO: 7, GRADE: 8, ASFALTO: 9, FUNDO: 10, INTERIOR: 11, ESPELHO: 12, PLACA: 13 };
+const posicoes = [], normais = [], materiais = [], uvs = [], indices = [];
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+function vertice(p, n, mat, u, v) {
+  posicoes.push(p[0], p[1], p[2]); const c = Math.hypot(n[0], n[1], n[2]) || 1;
+  normais.push(n[0] / c, n[1] / c, n[2] / c); materiais.push(mat); uvs.push(u, v); return posicoes.length / 3 - 1;
+}
+/* Grade paramétrica, normais por diferença finita. */
+function grade(nu, nv, fn, mat, inverter) {
+  const base = posicoes.length / 3, eps = 0.0015;
+  for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) {
+    const u = i / nu, v = j / nv, p = fn(u, v);
+    const pu = fn(clamp(u + eps, 0, 1), v), pu0 = fn(clamp(u - eps, 0, 1), v);
+    const pv = fn(u, clamp(v + eps, 0, 1)), pv0 = fn(u, clamp(v - eps, 0, 1));
+    const du = [pu[0] - pu0[0], pu[1] - pu0[1], pu[2] - pu0[2]];
+    const dv = [pv[0] - pv0[0], pv[1] - pv0[1], pv[2] - pv0[2]];
+    let n = [du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]];
+    if (inverter) n = [-n[0], -n[1], -n[2]]; vertice(p, n, mat, u, v);
+  }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    const a = base + j * (nu + 1) + i, b = a + 1, c = a + nu + 1, d = c + 1;
+    if (inverter) indices.push(a, c, b, b, c, d); else indices.push(a, b, c, b, d, c);
+  }
+}
+function caixa(cx, cy, cz, sx, sy, sz, mat, rotZ) {
+  const faces = [[[1,0,0],[0,1,0],[0,0,1]],[[-1,0,0],[0,1,0],[0,0,-1]], [[0,1,0],[0,0,1],[1,0,0]],[[0,-1,0],[0,0,-1],[1,0,0]],
+    [[0,0,1],[1,0,0],[0,1,0]],[[0,0,-1],[-1,0,0],[0,1,0]]];
+  const czr = Math.cos(rotZ || 0), szr = Math.sin(rotZ || 0);
+  const gira = (p) => [cx + p[0] * czr - p[1] * szr, cy + p[0] * szr + p[1] * czr, cz + p[2]];
+  for (const [n, t1, t2] of faces) {
+    const meio = [n[0] * sx / 2, n[1] * sy / 2, n[2] * sz / 2];
+    const e1 = [t1[0] * sx / 2, t1[1] * sy / 2, t1[2] * sz / 2];
+    const e2 = [t2[0] * sx / 2, t2[1] * sy / 2, t2[2] * sz / 2];
+    const cantos = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a, b]) =>
+      gira([meio[0] + a * e1[0] + b * e2[0], meio[1] + a * e1[1] + b * e2[1], meio[2] + a * e1[2] + b * e2[2]]));
+    const normal = gira([n[0], n[1], n[2]]).map((v, i) => v - [cx, cy, cz][i]);
+    const ids = cantos.map((p, i) => vertice(p, normal, mat, i % 2, i > 1 ? 1 : 0));
+    indices.push(ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]);
+  }
+}
+function elipsoide(cx, cy, cz, rx, ry, rz, mat, inverter) {
+  grade(28, 18, (u, v) => {
+    const teta = u * Math.PI * 2, fi = v * Math.PI;
+    return [cx + rx * Math.sin(fi) * Math.cos(teta), cy + ry * Math.cos(fi), cz + rz * Math.sin(fi) * Math.sin(teta)];
+  }, mat, inverter);
+}
+function tubo(pontos, raio, mat, lados) {
+  lados = lados || 10; const base = posicoes.length / 3;
+  for (let i = 0; i < pontos.length; i++) {
+    const p = pontos[i]; const q = pontos[Math.min(i + 1, pontos.length - 1)]; const q0 = pontos[Math.max(i - 1, 0)];
+    let eixo = [q[0] - q0[0], q[1] - q0[1], q[2] - q0[2]];
+    const c = Math.hypot(eixo[0], eixo[1], eixo[2]) || 1; eixo = eixo.map((v) => v / c);
+    const ref = Math.abs(eixo[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+    let t1 = [eixo[1] * ref[2] - eixo[2] * ref[1], eixo[2] * ref[0] - eixo[0] * ref[2], eixo[0] * ref[1] - eixo[1] * ref[0]];
+    const c1 = Math.hypot(t1[0], t1[1], t1[2]) || 1; t1 = t1.map((v) => v / c1);
+    const t2 = [eixo[1] * t1[2] - eixo[2] * t1[1], eixo[2] * t1[0] - eixo[0] * t1[2], eixo[0] * t1[1] - eixo[1] * t1[0]];
+    for (let k = 0; k <= lados; k++) {
+      const a = k / lados * Math.PI * 2, ca = Math.cos(a), sa = Math.sin(a);
+      const n = [ca * t1[0] + sa * t2[0], ca * t1[1] + sa * t2[1], ca * t1[2] + sa * t2[2]];
+      vertice([p[0] + n[0] * raio, p[1] + n[1] * raio, p[2] + n[2] * raio], n, mat, k / lados, i);
+    }
+  }
+  for (let i = 0; i < pontos.length - 1; i++) for (let k = 0; k < lados; k++) {
+    const a = base + i * (lados + 1) + k, b = a + 1, c = a + lados + 1, d = c + 1; indices.push(a, b, c, b, d, c);
+  }
+}
+function disco(cx, cy, cz, raio, mat, eixoX) {
+  const normal = eixoX ? [Math.sign(cx) || 1, 0, 0] : [0, 0, Math.sign(cz) || 1];
+  const centro = vertice([cx, cy, cz], normal, mat, 0.5, 0.5); const ids = [];
+  for (let k = 0; k <= 36; k++) {
+    const a = k / 36 * Math.PI * 2;
+    const p = eixoX ? [cx, cy + Math.cos(a) * raio, cz + Math.sin(a) * raio]
+                    : [cx + Math.cos(a) * raio, cy + Math.sin(a) * raio, cz];
+    ids.push(vertice(p, normal, mat, 0.5 + Math.cos(a) / 2, 0.5 + Math.sin(a) / 2));
+  }
+  const sinal = eixoX ? Math.sign(cx) : Math.sign(cz);
+  for (let k = 0; k < 36; k++) {
+    if (sinal >= 0) indices.push(centro, ids[k], ids[k + 1]); else indices.push(centro, ids[k + 1], ids[k]);
+  }
+}
+function curva(pontos, x) {
+  if (x <= pontos[0][0]) return pontos[0][1];
+  for (let i = 1; i < pontos.length; i++) {
+    if (x <= pontos[i][0]) {
+      const x0 = pontos[i - 1][0], y0 = pontos[i - 1][1]; const x1 = pontos[i][0], y1 = pontos[i][1];
+      const t = (x - x0) / (x1 - x0); return lerp(y0, y1, t * t * (3 - 2 * t));
+    }
+  }
+  return pontos[pontos.length - 1][1];
+}
+const largura = (x) => curva([[-2.14,0.80],[-1.85,0.895],[-1.45,0.915],[-0.4,0.90],
+  [0.8,0.90],[1.45,0.915],[1.9,0.895],[2.14,0.82]], x);
+const topoLateral = (x) => curva([[-2.12,0.80],[-1.9,0.855],[-1.45,0.915],[-0.55,0.985],
+  [0.4,0.99],[1.2,1.005],[1.85,0.99],[2.12,0.93]], x);
+function baseLateral(x) {
+  let y = 0.30;
+  for (const centroRoda of [-1.45, 1.45]) {
+    const dx = x - centroRoda;
+    if (Math.abs(dx) < 0.46) y = Math.max(y, 0.34 + Math.sqrt(0.46 * 0.46 - dx * dx) * 0.96);
+  }
+  return y;
+}
+function zLateral(x, y) {
+  const v = clamp((y - baseLateral(x)) / Math.max(topoLateral(x) - baseLateral(x), 0.01), 0, 1);
+  return largura(x) - 0.13 * Math.pow(1 - v, 2) - 0.055 * Math.pow(v, 6);
+}
+elipsoide(0, 0, 0, 38, 38, 38, MAT.FUNDO, true);
+grade(1, 1, (u, v) => [lerp(-38, 38, u), 0, lerp(-38, 38, v)], MAT.ASFALTO, true);
+for (const lado of [1, -1]) {
+  grade(110, 16, (u, v) => {
+    let x = lerp(-2.10, 2.10, u); const y = lerp(baseLateral(x), topoLateral(x), Math.pow(v, 0.92));
+    x += Math.max(0, -1.82 - x) * 0.30 - Math.max(0, x - 1.82) * 0.30;
+    let z = largura(x) - 0.13 * Math.pow(1 - v, 2) - 0.055 * Math.pow(v, 6);
+    z += 0.014 * Math.exp(-Math.pow((y - 0.74) / 0.05, 2));
+    z += 0.010 * Math.exp(-Math.pow((y - 0.44) / 0.07, 2)); return [x, y, lado * z];
+  }, MAT.PINTURA, lado < 0);
+  for (const centroRoda of [-1.45, 1.45]) {
+    disco(centroRoda, 0.34, lado * 0.845, 0.455, MAT.INTERIOR, false); const arco = [];
+    for (let k = 0; k <= 20; k++) {
+      const a = Math.PI * (k / 20);
+      arco.push([centroRoda + Math.cos(a) * 0.465, 0.34 + Math.sin(a) * 0.465, lado * 0.895]);
+    }
+    tubo(arco, 0.030, MAT.PLASTICO, 10);
+  }
+  caixa(0, 0.315, lado * 0.845, 1.95, 0.10, 0.05, MAT.PLASTICO);
+  for (const xPorta of [-0.44, 0.80]) {
+    const pontos = [];
+    for (let k = 0; k <= 8; k++) {
+      const y = lerp(0.40, 0.965, k / 8);
+      pontos.push([xPorta + 0.03 * Math.sin(k / 8 * Math.PI), y, lado * (zLateral(xPorta, y) + 0.004)]);
+    }
+    tubo(pontos, 0.0055, MAT.PLASTICO, 6);
+  }
+  caixa(-0.08, 0.885, lado * (zLateral(-0.08, 0.885) + 0.012), 0.15, 0.022, 0.024, MAT.CROMO);
+  caixa(0.64, 0.885, lado * (zLateral(0.64, 0.885) + 0.012), 0.15, 0.022, 0.024, MAT.CROMO);
+  tubo([[-0.50, 1.00, lado * 0.80], [-0.52, 1.05, lado * 0.94]], 0.022, MAT.PLASTICO, 8);
+  elipsoide(-0.52, 1.07, lado * 1.00, 0.055, 0.058, 0.095, MAT.PINTURA, false);
+  caixa(-0.470, 1.07, lado * 1.00, 0.012, 0.070, 0.120, MAT.ESPELHO);
+}
+function alturaCapo(x, zn) {
+  const u = clamp((x + 2.13) / 1.63, 0, 1); let y = topoLateral(x) + 0.004;
+  y += 0.088 * Math.pow(Math.cos(zn * Math.PI / 2), 1.4) * (0.16 + 0.84 * u);
+  y += 0.020 * Math.exp(-Math.pow(zn / 0.34, 2)) * Math.sin(Math.PI * u);
+  y -= 0.018 * Math.exp(-Math.pow((Math.abs(zn) - 0.60) / 0.05, 2)); return y;
+}
+grade(56, 40, (u, v) => {
+  const x = lerp(-2.13, -0.50, u), zn = lerp(-1, 1, v);
+  return [x, alturaCapo(x, zn), zn * (largura(x) - 0.045) * (0.86 + 0.14 * u)];
+}, MAT.PINTURA, true);
+for (const lado of [1, -1]) {
+  grade(40, 4, (u, v) => {
+    const x = lerp(-2.05, -0.52, u);
+    const zCapo = (largura(x) - 0.045) * (0.86 + 0.14 * clamp((x + 2.13) / 1.63, 0, 1));
+    return [x, lerp(alturaCapo(x, lado * 0.99), topoLateral(x), v),
+            lado * lerp(zCapo, largura(x) - 0.05, v)];
+  }, MAT.PINTURA, lado > 0);
+  const costura = [];
+  for (let k = 0; k <= 24; k++) {
+    const x = lerp(-2.09, -0.54, k / 24);
+    costura.push([x, alturaCapo(x, lado * 0.97) + 0.002, lado * (largura(x) - 0.052)]);
+  }
+  tubo(costura, 0.003, MAT.PLASTICO, 6);
+}
+grade(30, 32, (u, v) => {
+  const x = lerp(1.16, 2.08, u), zn = lerp(-1, 1, v);
+  const y = topoLateral(x) + 0.010 + 0.045 * Math.pow(Math.cos(zn * Math.PI / 2), 1.5);
+  return [x, y, zn * (largura(x) - 0.045)];
+}, MAT.PINTURA, true);
+caixa(2.10, 0.985, 0, 0.07, 0.035, 1.30, MAT.PINTURA, 0.10);
+const xFrente = (zn, v) => -2.14 + 0.09 * zn * zn + 0.11 * Math.pow(1 - v, 2) - 0.025 * Math.sin(Math.PI * v);
+grade(40, 18, (u, v) => {
+  const zn = lerp(-1, 1, u); return [xFrente(zn, v), lerp(0.295, 0.825, v), zn * (largura(-2.05) - 0.03 - 0.05 * v)];
+}, MAT.PINTURA, false);
+const xTras = (zn, v) => 2.14 - 0.09 * zn * zn - 0.09 * Math.pow(1 - v, 2) + 0.02 * Math.sin(Math.PI * v);
+grade(40, 18, (u, v) => {
+  const zn = lerp(-1, 1, u); return [xTras(zn, v), lerp(0.32, 0.945, v), zn * (largura(2.05) - 0.03 - 0.04 * v)];
+}, MAT.PINTURA, true);
+caixa(0, 0.24, 0, 3.85, 0.20, 1.52, MAT.INTERIOR);
+elipsoide(0.44, 1.08, 0, 0.70, 0.31, 0.71, MAT.INTERIOR, false);
+grade(36, 20, (u, v) => {
+  const zn = lerp(-1, 1, u);
+  const x = lerp(-0.54, -0.04, v) - 0.035 * Math.cos(zn * Math.PI / 2) * Math.sin(Math.PI * v);
+  return [x, lerp(0.985, 1.405, v), zn * lerp(0.795, 0.685, v)];
+}, MAT.VIDRO, false);
+grade(30, 30, (u, v) => {
+  const x = lerp(-0.04, 0.90, u), zn = lerp(-1, 1, v);
+  return [x, 1.405 + 0.038 * Math.pow(Math.cos(zn * Math.PI / 2), 1.4) * Math.sin(Math.PI * Math.min(u * 1.2, 1)), zn * 0.695];
+}, MAT.PINTURA, true);
+grade(30, 18, (u, v) => {
+  const zn = lerp(-1, 1, u); return [lerp(0.90, 1.24, v), lerp(1.405, 1.015, v), zn * lerp(0.685, 0.79, v)];
+}, MAT.VIDRO, false);
+for (const lado of [1, -1]) {
+  grade(44, 14, (u, v) => {
+    const x = lerp(-0.52, 1.22, u);
+    const topoVidro = curva([[-0.52, 1.00], [-0.04, 1.395], [0.55, 1.415], [0.90, 1.39], [1.22, 1.03]], x);
+    const y = lerp(0.975, topoVidro, v); return [x, y, lado * lerp(0.795, 0.70, v)];
+  }, MAT.VIDRO, lado < 0);
+  tubo([[-0.54, 0.98, lado * 0.79], [-0.30, 1.20, lado * 0.75], [-0.04, 1.40, lado * 0.685]], 0.034, MAT.PINTURA, 10);
+  tubo([[-0.04, 1.41, lado * 0.685], [0.45, 1.435, lado * 0.685], [0.90, 1.40, lado * 0.685]], 0.020, MAT.PINTURA, 10);
+  tubo([[0.90, 1.39, lado * 0.685], [1.08, 1.20, lado * 0.75], [1.24, 1.01, lado * 0.79]], 0.052, MAT.PINTURA, 10);
+  tubo([[0.34, 0.98, lado * 0.79], [0.34, 1.40, lado * 0.705]], 0.026, MAT.PLASTICO, 8);
+}
+grade(24, 10, (u, v) => {
+  const zn = lerp(-0.46, 0.46, u), y = lerp(0.52, 0.745, v);
+  return [xFrente(zn / 0.86, (y - 0.295) / 0.53) - 0.014, y, zn];
+}, MAT.GRADE, false);
+caixa(-2.160, 0.765, 0, 0.025, 0.030, 0.90, MAT.CROMO);
+disco(-2.175, 0.635, 0, 0.058, MAT.CROMO, true);
+grade(16, 8, (u, v) => {
+  const zn = lerp(-0.58, 0.58, u), y = lerp(0.335, 0.475, v);
+  return [xFrente(zn / 0.86, (y - 0.295) / 0.53) - 0.012, y, zn];
+}, MAT.PLASTICO, false);
+for (const lado of [1, -1]) {
+  grade(20, 10, (u, v) => {
+    const z = lado * lerp(0.45, 0.76, u); const y = lerp(0.640 + 0.030 * u, 0.815 - 0.010 * u, v);
+    return [xFrente(z / 0.86, (y - 0.295) / 0.53) - 0.016, y, z];
+  }, MAT.FAROL, false);
+  grade(20, 8, (u, v) => {
+    const z = lado * lerp(0.40, 0.76, u); const y = lerp(0.775, 0.875 - 0.02 * u, v);
+    return [xTras(z / 0.86, (y - 0.32) / 0.625) + 0.016, y, z];
+  }, MAT.LANTERNA, true);
+  disco(-2.045, 0.405, lado * 0.66, 0.045, MAT.FAROL, true);
+  tubo([[2.08, 0.30, lado * 0.55], [2.20, 0.30, lado * 0.55]], 0.038, MAT.CROMO, 14);
+}
+grade(12, 6, (u, v) => [xFrente(lerp(-0.24, 0.24, u) / 0.86, 0.30) - 0.020,
+                        lerp(0.385, 0.505, v), lerp(-0.24, 0.24, u)], MAT.PLACA, false);
+grade(12, 6, (u, v) => [xTras(lerp(-0.24, 0.24, u) / 0.86, 0.55) + 0.030,
+                        lerp(0.60, 0.72, v), lerp(-0.24, 0.24, u)], MAT.PLACA, true);
+function roda(cx, lado) {
+  const cz = lado * 0.82, cy = 0.34;
+  const perfil = [[0.205,-0.105],[0.295,-0.125],[0.335,-0.095],[0.346,-0.040],
+    [0.346,0.040],[0.335,0.095],[0.295,0.125],[0.205,0.105]];
+  grade(56, 14, (u, v) => {
+    const a = u * Math.PI * 2; const s = v * (perfil.length - 1), i = Math.min(Math.floor(s), perfil.length - 2);
+    const r = lerp(perfil[i][0], perfil[i + 1][0], s - i); const dz = lerp(perfil[i][1], perfil[i + 1][1], s - i);
+    return [cx + Math.cos(a) * r, cy + Math.sin(a) * r, cz + dz];
+  }, MAT.PNEU, false);
+  const faceExterna = cz + lado * 0.112; disco(cx, cy, cz + lado * 0.045, 0.205, MAT.INTERIOR, false);
+  disco(cx, cy, cz + lado * 0.075, 0.155, MAT.RODA, false);
+  caixa(cx + 0.10, cy + 0.05, cz + lado * 0.085, 0.07, 0.13, 0.035, MAT.PINTURA);
+  for (let k = 0; k < 5; k++) {
+    const a = k / 5 * Math.PI * 2 + 0.35;
+    caixa(cx + Math.cos(a) * 0.105, cy + Math.sin(a) * 0.105, faceExterna, 0.210, 0.052, 0.030, MAT.RODA, a);
+  }
+  const labio = [];
+  for (let k = 0; k <= 28; k++) {
+    const a = k / 28 * Math.PI * 2; labio.push([cx + Math.cos(a) * 0.198, cy + Math.sin(a) * 0.198, faceExterna]);
+  }
+  tubo(labio, 0.017, MAT.RODA, 8);
+  tubo([[cx, cy, cz + lado * 0.07], [cx, cy, faceExterna + lado * 0.02]], 0.052, MAT.RODA, 18);
+  disco(cx, cy, faceExterna + lado * 0.021, 0.030, MAT.CROMO, false);
+}
+for (const cx of [-1.45, 1.45]) for (const lado of [1, -1]) roda(cx, lado);
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+[[posicoes, 3], [normais, 3], [materiais, 1], [uvs, 2]].forEach(([dados, tamanho], i) => {
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, tamanho, gl.FLOAT, false, 0, 0);
+});
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(indices), gl.STATIC_DRAW);
+gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimute = 0.68, elevacao = 0.37, distancia = 5.9;
+let arrastando = false, ultimoToque = -10000, pausado = reduzMovimento;
+let entardecer = 0, entardecerAlvo = 0;
+let ultimoX = 0, ultimoY = 0;
+canvas.addEventListener("pointerdown", (ev) => {
+  arrastando = true; ultimoX = ev.clientX; ultimoY = ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", (ev) => {
+  if (!arrastando) return;
+  azimute = clamp(azimute - (ev.clientX - ultimoX) * 0.005, -0.15, 2.55);
+  elevacao = clamp(elevacao + (ev.clientY - ultimoY) * 0.004, 0.10, 0.95);
+  ultimoX = ev.clientX; ultimoY = ev.clientY; ultimoToque = performance.now();
+});
+const soltar = () => { arrastando = false; ultimoToque = performance.now(); };
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", (ev) => {
+  ev.preventDefault(); distancia = clamp(distancia * (1 + Math.sign(ev.deltaY) * 0.08), 4.1, 8.6);
+  ultimoToque = performance.now();
+}, { passive: false });
+const btnLuz = document.getElementById("btnLuz");
+const btnPausa = document.getElementById("btnPausa");
+btnLuz.addEventListener("click", () => {
+  entardecerAlvo = entardecerAlvo > 0.5 ? 0 : 1; btnLuz.setAttribute("aria-pressed", String(entardecerAlvo > 0.5));
+});
+btnPausa.setAttribute("aria-pressed", String(pausado));
+btnPausa.addEventListener("click", () => {
+  pausado = !pausado; btnPausa.setAttribute("aria-pressed", String(pausado));
+});
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16); m[0] = f / aspecto; m[5] = f;
+  m[10] = (longe + perto) / (perto - longe); m[11] = -1; m[14] = 2 * longe * perto / (perto - longe); return m;
+}
+function olharDe(olho, alvo) {
+  let z = [olho[0] - alvo[0], olho[1] - alvo[1], olho[2] - alvo[2]];
+  const cz = Math.hypot(z[0], z[1], z[2]); z = z.map((v) => v / cz); let x = [z[2], 0, -z[0]];
+  const cx = Math.hypot(x[0], x[1], x[2]) || 1; x = x.map((v) => v / cx);
+  const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+  const m = new Float32Array(16); m[0] = x[0]; m[4] = x[1]; m[8] = x[2]; m[1] = y[0]; m[5] = y[1]; m[9] = y[2];
+  m[2] = z[0]; m[6] = z[1]; m[10] = z[2]; m[12] = -(x[0] * olho[0] + x[1] * olho[1] + x[2] * olho[2]);
+  m[13] = -(y[0] * olho[0] + y[1] * olho[1] + y[2] * olho[2]);
+  m[14] = -(z[0] * olho[0] + z[1] * olho[1] + z[2] * olho[2]); m[15] = 1; return m;
+}
+function multiplicar(a, b) {
+  const m = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let soma = 0; for (let k = 0; k < 4; k++) soma += a[k * 4 + r] * b[c * 4 + k]; m[c * 4 + r] = soma;
+  }
+  return m;
+}
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75); canvas.width = Math.round(canvas.clientWidth * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr); gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+const normaliza = (v) => { const c = Math.hypot(v[0], v[1], v[2]); return v.map((x) => x / c); };
+const inicio = performance.now();
+function quadro(agora) {
+  requestAnimationFrame(quadro); if (document.hidden) return; const t = (agora - inicio) / 1000;
+  entardecer += (entardecerAlvo - entardecer) * 0.045;
+  const balanco = (!pausado && !arrastando && agora - ultimoToque > 2600)
+    ? Math.sin(t * 0.16) * 0.13 : 0;
+  const az = azimute + balanco; const aspecto = canvas.width / Math.max(canvas.height, 1);
+  const distEfetiva = distancia * clamp(1.35 / aspecto, 1, 1.9); const alvo = [-0.18, 0.60, 0];
+  const olho = [
+    alvo[0] - Math.cos(elevacao) * Math.cos(az) * distEfetiva, alvo[1] + Math.sin(elevacao) * distEfetiva,
+    alvo[2] + Math.cos(elevacao) * Math.sin(az) * distEfetiva];
+  const mvp = multiplicar(perspectiva(0.66, aspecto, 0.1, 90), olharDe(olho, alvo));
+  const solDia = normaliza([-0.52, 0.88, 0.42]); const solTarde = normaliza([-0.92, 0.30, 0.34]);
+  const solDir = normaliza(solDia.map((v, i) => lerp(v, solTarde[i], entardecer)));
+  const solCor = [lerp(3.1, 3.6, entardecer), lerp(3.0, 1.85, entardecer), lerp(2.85, 1.05, entardecer)];
+  gl.uniformMatrix4fv(uMVP, false, mvp); gl.uniform3fv(uOlho, olho); gl.uniform3fv(uSolDir, solDir);
+  gl.uniform3fv(uSolCor, solCor); gl.uniform1f(uEntardecer, entardecer); gl.uniform1f(uTempo, t);
+  gl.uniform2f(uTela, canvas.width, canvas.height); gl.clearColor(0.45, 0.53, 0.62, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_INT, 0);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

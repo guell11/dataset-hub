@@ -1,0 +1,775 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laranja com orvalho — casca porosa e luz lateral</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #101312; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3ead9; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 16px; left: 16px; z-index: 3; max-width: 248px;
+    background: #171310; border: 1px solid #4a3a28; border-left: 5px solid #e8760d;
+    border-radius: 6px; padding: 11px 13px 10px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 20px; line-height: 1.08; font-weight: 600; letter-spacing: .2px; }
+  #hud p { margin: 0; font-family: Verdana, Geneva, sans-serif; font-size: 11px; line-height: 1.45; color: #d8c9ae; }
+  #hud .ficha { margin-top: 7px; padding-top: 7px; border-top: 1px solid #3c3022; color: #b9a888; }
+  #hud .botoes { display: flex; gap: 6px; margin-top: 9px; flex-wrap: wrap; }
+  #hud button {
+    font-family: Verdana, Geneva, sans-serif; font-size: 12px; font-weight: 700;
+    color: #1d1308; background: #e8760d; border: 1px solid #ffb066; border-radius: 4px;
+    padding: 6px 8px; cursor: pointer;
+  }
+  #hud button.secundario { color: #f3ead9; background: #2b2118; border-color: #6b543a; }
+  #hud button:focus-visible { outline: 3px solid #ffd9ae; outline-offset: 2px; }
+  #dica {
+    position: fixed; right: 14px; bottom: 14px; z-index: 3;
+    background: #171310; border: 1px solid #4a3a28; border-radius: 6px;
+    padding: 7px 10px; font-family: Verdana, Geneva, sans-serif; font-size: 11px; color: #d8c9ae;
+    box-shadow: 0 10px 26px rgba(0,0,0,.5);
+  }
+  #aviso {
+    position: fixed; inset: auto 18px 70px 18px; z-index: 4; display: none;
+    background: #3a1408; border: 1px solid #e8760d; border-radius: 6px; padding: 14px 16px;
+    font-family: Verdana, Geneva, sans-serif; font-size: 14px; line-height: 1.5;
+  }
+  @media (max-width: 640px) {
+    #hud { top: 10px; left: 10px; max-width: 212px; padding: 9px 11px; }
+    #hud h1 { font-size: 17px; }
+    #hud p { display: none; }
+    #dica { right: 10px; bottom: 10px; font-size: 11px; padding: 7px 9px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #hud button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Laranja com casca porosa, gotas de água e folha, sob luz lateral de janela"></canvas>
+
+<header id="hud">
+  <h1>Laranja com orvalho</h1>
+  <p>Casca porosa com glândulas de óleo, gotas que refratam o laranja debaixo delas e uma folha ainda presa no talo.</p>
+  <p class="ficha">Casca rugosa variável, cera entre os poros, água com Fresnel físico, sombra de contato dura.</p>
+  <div class="botoes">
+    <button id="btnOrbita" type="button">Pausar órbita</button>
+    <button id="btnLuz" class="secundario" type="button">Trocar a luz</button>
+  </div>
+</header>
+
+<div id="dica">Arraste para orbitar · roda do rato aproxima · setas também giram</div>
+<div id="aviso" role="alert">Este navegador não abriu WebGL2, então a laranja não pôde ser desenhada. Tente um navegador atual com aceleração gráfica ligada.</div>
+
+<script>
+"use strict";
+/* Cena hiper-realista em WebGL2 puro, sem nada externo.
+   PBR GGX + Fresnel de Schlick, ambiente procedural com cards,
+   ACES, poros por voronoi 3D e gotas instanciadas. */
+const EXPOSICAO = 1.05;
+const RAIO_LARANJA = 1.0;
+const CENTRO_LARANJA = [0, 0.94, 0];
+const LUZ_LATERAL = [-3.8, 2.15, 1.55];
+const TOTAL_GOTAS = 310;
+const canvas = document.getElementById("cena");
+const aviso = document.getElementById("aviso");
+const btnOrbita = document.getElementById("btnOrbita");
+const btnLuz = document.getElementById("btnLuz");
+const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+if (!gl) { aviso.style.display = "block"; throw new Error("WebGL2 indisponível"); }
+
+const VERT_COMUM = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModelo; uniform mat4 uVista; uniform mat4 uProjecao; uniform float uFundo;
+out vec3 vMundo; out vec3 vNormal; out vec2 vUv; out vec3 vLocal;
+void main(){
+  vUv = aUv; vLocal = aPos;
+  if (uFundo > 0.5) {
+    vMundo = aPos; vNormal = vec3(0.0, 0.0, 1.0);
+    gl_Position = vec4(aPos.xy, 0.999, 1.0);
+    return;
+  }
+  vec4 mundo = uModelo * vec4(aPos, 1.0);
+  vMundo = mundo.xyz;
+  vNormal = normalize(mat3(uModelo) * aNormal);
+  gl_Position = uProjecao * uVista * mundo;
+}`;
+
+const VERT_GOTAS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 aI0;
+layout(location=4) in vec4 aI1;
+layout(location=5) in vec4 aI2;
+layout(location=6) in vec4 aI3;
+uniform mat4 uVista; uniform mat4 uProjecao;
+out vec3 vMundo; out vec3 vNormal; out vec2 vUv; out vec3 vLocal;
+void main(){
+  mat4 modelo = mat4(aI0, aI1, aI2, aI3);
+  vec4 mundo = modelo * vec4(aPos, 1.0);
+  vMundo = mundo.xyz;
+  vNormal = normalize(mat3(modelo) * aNormal);
+  vUv = aUv; vLocal = aPos;
+  gl_Position = uProjecao * uVista * mundo;
+}`;
+
+const FRAG = `#version 300 es
+precision highp float;
+in vec3 vMundo; in vec3 vNormal; in vec2 vUv; in vec3 vLocal;
+uniform vec3 uCamera; uniform vec3 uLuzDir; uniform float uTempo;
+uniform int uMaterial; uniform float uExposicao;
+out vec4 corFinal;
+vec3 gAlbedo; vec3 gNormal; vec3 gExtra; float gRugosidade; float gWrap; float gTrans; float gFator;
+const float PI = 3.14159265;
+
+float hash13(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+vec3 hash33(vec3 p){
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.xxy + p.yxx) * p.zyx);
+}
+float ruido(vec3 p){
+  vec3 i = floor(p); vec3 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
+                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
+                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){
+  float v = 0.0; float a = 0.62;
+  for (int i = 0; i < 2; i++) { v += a * ruido(p); p = p * 2.13 + vec3(5.2); a *= 0.5; }
+  return v;
+}
+/* Distância ao centro da célula: é o poro da casca. Só as 8 células
+   vizinhas mais próximas: com o ponto entre 0,25 e 0,75 da célula, o
+   resultado é exato onde a covinha do poro importa (distância < 0,4)
+   e custa um terço do voronoi 3x3x3. */
+float voronoi(vec3 p){
+  vec3 cel = floor(p - 0.5); float menor = 8.0;
+  for (int x = 0; x <= 1; x++) for (int y = 0; y <= 1; y++) for (int z = 0; z <= 1; z++) {
+    vec3 g = cel + vec3(float(x), float(y), float(z));
+    vec3 ponto = g + 0.25 + 0.5 * hash33(g);
+    menor = min(menor, length(ponto - p));
+  }
+  return menor;
+}
+/* Ambiente procedural: janela retangular à esquerda dá borda ao reflexo,
+   faixa fria em cima à direita desenha o contorno, chão quase preto. */
+vec3 ambiente(vec3 dir, float rugosidade){
+  vec3 d = normalize(dir);
+  float altura = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.012, 0.014, 0.013), vec3(0.10, 0.13, 0.13), pow(altura, 1.6));
+  cor += vec3(0.05, 0.07, 0.07) * pow(max(d.y, 0.0), 3.0);
+  float suavidade = mix(0.015, 0.30, rugosidade);
+  vec3 eixoJanela = normalize(vec3(sign(uLuzDir.x) * 0.72, 0.34, 0.60));
+  vec3 ladoJ = normalize(cross(vec3(0.0, 1.0, 0.0), eixoJanela));
+  vec3 cimaJ = cross(eixoJanela, ladoJ);
+  float frente = dot(d, eixoJanela);
+  if (frente > 0.05) {
+    vec2 q = vec2(dot(d, ladoJ), dot(d, cimaJ)) / frente;
+    float janela = (1.0 - smoothstep(0.62 - suavidade, 0.62, abs(q.x))) * (1.0 - smoothstep(0.85 - suavidade, 0.85, abs(q.y)));
+    float caixilho = (1.0 - smoothstep(0.02, 0.045, abs(q.x))) + (1.0 - smoothstep(0.02, 0.045, abs(q.y)));
+    cor += vec3(1.0, 0.86, 0.66) * janela * mix(5.2, 0.55, rugosidade) * (1.0 - 0.55 * clamp(caixilho, 0.0, 1.0));
+  }
+  vec3 eixoFaixa = normalize(vec3(-sign(uLuzDir.x) * 0.55, 0.78, -0.30));
+  float faixa = pow(max(dot(d, eixoFaixa), 0.0), mix(90.0, 7.0, rugosidade));
+  cor += vec3(0.55, 0.68, 0.80) * faixa * mix(1.5, 0.25, rugosidade);
+  return cor;
+}
+vec3 fresnelSchlick(float cosT, vec3 F0){ return F0 + (1.0 - F0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0); }
+float ggx(vec3 N, vec3 H, float rugosidade){
+  float a = rugosidade * rugosidade; float a2 = a * a;
+  float ndh = max(dot(N, H), 0.0);
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * den * den, 1e-5);
+}
+float geometriaGGX(float ndv, float rugosidade){
+  float k = (rugosidade + 1.0) * (rugosidade + 1.0) / 8.0;
+  return ndv / max(ndv * (1.0 - k) + k, 1e-5);
+}
+/* Perturba a normal com a altura procedural (poros, veios, pedra). */
+vec3 perturbar(vec3 N, vec3 pos, float altura, float forca){
+  vec3 dpx = dFdx(pos); vec3 dpy = dFdy(pos);
+  float dhx = dFdx(altura); float dhy = dFdy(altura);
+  vec3 r1 = cross(dpy, N); vec3 r2 = cross(N, dpx);
+  float det = dot(dpx, r1);
+  vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+  return normalize(abs(det) * N - forca * grad);
+}
+/* Luz principal lateral + preenchimento frio fraco + ambiente dos cards.
+   wrap > 0 simula subsurface falso da casca e da folha. */
+vec3 iluminar(vec3 N, vec3 V, vec3 albedo, float rugosidade, vec3 F0, float wrap, float translucidez){
+  vec3 L = normalize(uLuzDir);
+  vec3 H = normalize(L + V);
+  float ndlCru = dot(N, L);
+  float difusa = clamp((ndlCru + wrap) / (1.0 + wrap), 0.0, 1.0);
+  difusa = pow(difusa, 1.35);
+  vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+  float D = ggx(N, H, rugosidade);
+  float G = geometriaGGX(max(dot(N, V), 0.0), rugosidade) * geometriaGGX(max(ndlCru, 0.0), rugosidade);
+  vec3 especular = D * G * F / max(4.0 * max(dot(N, V), 0.001) * max(ndlCru, 0.001), 0.001);
+  especular *= smoothstep(-0.02, 0.12, ndlCru);
+  vec3 cor = albedo * difusa * vec3(1.0, 0.88, 0.72) * 2.15;
+  cor += especular * vec3(1.0, 0.90, 0.76) * 2.15 * max(ndlCru, 0.0);
+  vec3 L2 = normalize(vec3(-sign(uLuzDir.x) * 2.6, 1.1, -1.8));
+  cor += albedo * max(dot(N, L2), 0.0) * vec3(0.35, 0.48, 0.62) * 0.32;
+  vec3 R = reflect(-V, N);
+  vec3 Famb = fresnelSchlick(max(dot(N, V), 0.0), F0);
+  if (rugosidade < 0.62) cor += ambiente(R, rugosidade) * Famb * (1.0 - rugosidade * 0.55);
+  cor += albedo * mix(vec3(0.012), vec3(0.075, 0.095, 0.095), clamp(N.y * 0.5 + 0.5, 0.0, 1.0)) * 0.9;
+  float atras = pow(clamp(dot(V, -L), 0.0, 1.0), 3.0) * clamp(0.35 + 0.65 * max(-ndlCru, 0.0), 0.0, 1.0);
+  cor += albedo * atras * translucidez * vec3(1.0, 0.62, 0.30);
+  return cor;
+}
+vec3 aces(vec3 x){ return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }
+vec3 finalizar(vec3 cor){
+  cor = aces(cor * uExposicao);
+  return pow(cor, vec3(1.0 / 2.2));
+}
+
+/* Casca: poros voronoi escuros e fundos, cera entre eles, manchas de cor. */
+void materialLaranja(vec3 N, vec3 V){
+  vec3 p = normalize(vLocal);
+  float poroFino = voronoi(p * 21.0);
+  float glandula = ruido(p * 7.0 + vec3(11.0)) * 0.62;
+  float covinha = 1.0 - smoothstep(0.06, 0.34, poroFino);
+  float covinhaGrande = 1.0 - smoothstep(0.05, 0.34, glandula);
+  float mancha = fbm(p * 3.4);
+  float micro = ruido(p * 90.0);
+  vec3 albedo = mix(vec3(0.55, 0.13, 0.006), vec3(0.88, 0.30, 0.015), smoothstep(0.25, 0.85, mancha));
+  albedo = mix(albedo, vec3(0.95, 0.42, 0.03), smoothstep(0.55, 0.88, mancha) * 0.22);
+  albedo = mix(albedo, vec3(0.48, 0.18, 0.01), covinha * 0.28);
+  albedo = mix(albedo, vec3(0.54, 0.21, 0.015), covinhaGrande * 0.18);
+  albedo *= 0.96 + 0.08 * micro;
+  float pertoTalo = smoothstep(0.72, 0.98, p.y);
+  albedo = mix(albedo, vec3(0.55, 0.42, 0.08), pertoTalo * 0.35 * (0.4 + 0.6 * mancha));
+  float rugosidade = clamp(0.48 + covinha * 0.30 + covinhaGrande * 0.12 + (micro - 0.5) * 0.10 + (mancha - 0.5) * 0.16 - smoothstep(0.58, 0.9, mancha) * 0.18, 0.30, 0.82);
+  float altura = -covinha * 0.35 - covinhaGrande * 0.16 + micro * 0.03;
+  vec3 Np = perturbar(N, vMundo, altura, 0.06);
+  /* Oclusão de contato na base: a casca escurece onde encosta na pedra. */
+  gFator = mix(0.52, 1.0, smoothstep(-1.0, -0.42, p.y));
+  gAlbedo = albedo; gNormal = Np; gRugosidade = rugosidade; gWrap = 0.42; gTrans = 0.85;
+  /* Brilho só no ponto quente da cera, sem bloom lavado na cena. */
+  vec3 L = normalize(uLuzDir); vec3 H = normalize(L + V);
+  gExtra = vec3(1.0, 0.72, 0.42) * pow(max(dot(Np, H), 0.0), 180.0) * (1.0 - covinha) * 0.3;
+}
+void materialFolha(vec3 N, vec3 V){
+  vec3 Nf = gl_FrontFacing ? N : -N;
+  float u = vUv.x; float v = vUv.y * 2.0 - 1.0;
+  float nervura = 1.0 - smoothstep(0.015, 0.10, abs(v));
+  float veios = pow(abs(sin((u * 26.0 - abs(v) * 7.0) * PI)), 14.0) * (1.0 - nervura);
+  float mancha = fbm(vec3(vUv * vec2(7.0, 4.0), 2.0));
+  vec3 albedo = mix(vec3(0.015, 0.09, 0.02), vec3(0.04, 0.20, 0.04), smoothstep(0.2, 0.9, mancha));
+  albedo = mix(albedo, vec3(0.12, 0.26, 0.07), nervura * 0.7 + veios * 0.24);
+  albedo = mix(albedo, vec3(0.16, 0.30, 0.05), smoothstep(0.78, 1.0, abs(v)) * 0.6);
+  float rugosidade = clamp(0.36 + mancha * 0.20 + nervura * 0.18 - veios * 0.08, 0.26, 0.66);
+  vec3 Np = perturbar(Nf, vMundo, nervura * 0.55 + veios * 0.22, 0.10);
+  gAlbedo = albedo; gNormal = Np; gRugosidade = rugosidade; gWrap = 0.4; gTrans = 0.8;
+}
+void materialPedra(vec3 N, vec3 V){
+  vec3 p = vMundo;
+  float mancha = fbm(vec3(p.xz * 1.6, 0.0));
+  float veio = pow(1.0 - abs(sin((p.x * 0.8 + p.z * 1.7 + mancha * 4.0))), 18.0);
+  vec3 albedo = mix(vec3(0.018, 0.018, 0.02), vec3(0.05, 0.047, 0.042), smoothstep(0.15, 0.9, mancha));
+  albedo += vec3(0.01) * veio;
+  float rugosidade = clamp(0.56 + (mancha - 0.5) * 0.3 - veio * 0.2, 0.34, 0.85);
+  vec3 Np = perturbar(N, vMundo, mancha * 0.3, 0.04);
+  gAlbedo = albedo; gNormal = Np; gRugosidade = rugosidade; gWrap = 0.0; gTrans = 0.0;
+  /* Sombra dura: elipse deslocada para longe da janela, borda curta,
+     mais o anel de contato quase preto onde a fruta encosta. */
+  vec2 dirSombra = normalize(vec2(-uLuzDir.x, -uLuzDir.z));
+  vec2 centroSombra = dirSombra * 0.36;
+  vec2 q = (p.xz - centroSombra) / vec2(1.30, 1.00);
+  float sombra = 1.0 - smoothstep(0.93, 1.0, length(q));
+  float contato = 1.0 - smoothstep(0.80, 1.04, length(p.xz / vec2(1.05, 0.99)));
+  vec2 qFolha = (p.xz - vec2(-uLuzDir.x * 0.34 + 0.55, -0.35)) / vec2(0.85, 0.34);
+  float sombraFolha = 1.0 - smoothstep(0.92, 1.0, length(qFolha));
+  float luzRestante = (1.0 - sombra * 0.90) * (1.0 - contato * 0.62) * (1.0 - sombraFolha * 0.35);
+  gFator = mix(0.10, 1.0, luzRestante);
+  float distancia = length(p.xz);
+  gAlbedo = mix(gAlbedo, vec3(0.010, 0.014, 0.014), smoothstep(2.2, 5.5, distancia));
+}
+void materialTalo(vec3 N, vec3 V){
+  float fibras = ruido(vec3(atan(vLocal.z, vLocal.x) * 9.0, vLocal.y * 26.0, 1.0));
+  vec3 albedo = mix(vec3(0.10, 0.16, 0.035), vec3(0.30, 0.34, 0.10), fibras);
+  vec3 Np = perturbar(N, vMundo, fibras * 0.4, 0.06);
+  gAlbedo = albedo; gNormal = Np; gRugosidade = 0.72; gWrap = 0.25; gTrans = 0.25;
+}
+/* Gota: lente que inverte a casca, Fresnel da água (F0 0,02),
+   highlight pontual da janela e borda escura de contato. */
+void materialGota(vec3 N, vec3 V, out vec3 cor, out float alfa){
+  float ndv = clamp(dot(N, V), 0.0, 1.0);
+  vec3 refratado = refract(-V, N, 1.0 / 1.333);
+  vec3 amostra = normalize(vLocal + refratado * 1.7);
+  float covinha = smoothstep(0.55, 0.85, ruido(amostra * 26.0));
+  vec3 casca = mix(vec3(0.95, 0.40, 0.035), vec3(0.45, 0.16, 0.012), covinha * 0.8);
+  float naPedra = step(1.15, length(vMundo.xz)) * (1.0 - smoothstep(0.02, 0.10, vMundo.y));
+  casca = mix(casca, vec3(0.05, 0.05, 0.048), naPedra);
+  casca = mix(casca, vec3(0.05, 0.26, 0.06), smoothstep(1.75, 1.9, vMundo.y));
+  casca *= 0.75 + 0.55 * clamp(dot(N, normalize(uLuzDir)) * 0.5 + 0.5, 0.0, 1.0);
+  float F = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+  vec3 R = reflect(-V, N);
+  vec3 reflexo = ambiente(R, 0.04);
+  cor = mix(casca, reflexo, clamp(F * 2.2, 0.0, 0.95));
+  vec3 L = normalize(uLuzDir); vec3 H = normalize(L + V);
+  cor += vec3(1.0, 0.90, 0.74) * pow(max(dot(N, H), 0.0), 180.0) * 5.0;
+  cor += vec3(1.0, 0.80, 0.55) * pow(max(dot(N, H), 0.0), 36.0) * 0.6;
+  float borda = 1.0 - smoothstep(0.0, 0.42, ndv);
+  cor *= 1.0 - borda * 0.45;
+  cor += vec3(1.0, 0.55, 0.15) * pow(ndv, 3.0) * 0.18;
+  alfa = clamp(0.72 + F * 0.4 + borda * 0.2, 0.0, 0.97);
+}
+void materialFundo(out vec3 cor){
+  vec2 q = vUv;
+  float vinheta = 1.0 - smoothstep(0.25, 1.25, length(q - vec2(0.5, 0.46)));
+  cor = mix(vec3(0.005, 0.006, 0.006), vec3(0.030, 0.045, 0.045), pow(q.y, 1.5));
+  float lado = uLuzDir.x < 0.0 ? q.x : 1.0 - q.x;
+  float janela = (1.0 - smoothstep(0.0, 0.55, lado)) * smoothstep(0.05, 0.45, q.y) * (1.0 - smoothstep(0.62, 1.0, q.y));
+  cor += vec3(0.30, 0.22, 0.13) * janela * 0.4;
+  cor += vec3(0.05, 0.07, 0.08) * smoothstep(0.75, 1.0, q.y) * 0.5;
+  cor *= 0.35 + 0.65 * vinheta;
+}
+void main(){
+  vec3 V = normalize(uCamera - vMundo);
+  vec3 N = normalize(vNormal);
+  vec3 cor = vec3(0.0); float alfa = 1.0;
+  gExtra = vec3(0.0); gFator = 1.0;
+  if (uMaterial <= 3) {
+    if (uMaterial == 0) materialLaranja(N, V);
+    else if (uMaterial == 1) materialFolha(N, V);
+    else if (uMaterial == 2) materialPedra(N, V);
+    else materialTalo(N, V);
+    cor = iluminar(gNormal, V, gAlbedo, gRugosidade, vec3(0.04), gWrap, gTrans) * gFator + gExtra;
+  }
+  else if (uMaterial == 4) materialGota(N, V, cor, alfa);
+  else materialFundo(cor);
+  corFinal = vec4(finalizar(cor), alfa);
+}`;
+
+function compilarShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+function criarPrograma(fonteVertice) {
+  const programa = gl.createProgram();
+  gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, fonteVertice));
+  gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(programa));
+  }
+  const uni = {};
+  const total = gl.getProgramParameter(programa, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < total; i++) {
+    const info = gl.getActiveUniform(programa, i);
+    uni[info.name] = gl.getUniformLocation(programa, info.name);
+  }
+  return { programa, uni };
+}
+const progComum = criarPrograma(VERT_COMUM);
+const progGotas = criarPrograma(VERT_GOTAS);
+
+/* Matrizes coluna-major, só o necessário. */
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[k * 4 + l] * b[c * 4 + k];
+    r[c * 4 + l] = s;
+  }
+  return r;
+}
+function transladar(x, y, z) { const m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function escalar(x, y, z) { const m = identidade(); m[0] = x; m[5] = y; m[10] = z; return m; }
+function girarX(a) { const c = Math.cos(a), s = Math.sin(a); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
+function girarY(a) { const c = Math.cos(a), s = Math.sin(a); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
+function girarZ(a) { const c = Math.cos(a), s = Math.sin(a); return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]; }
+function compor(...partes) { return partes.reduce(multiplicar, identidade()); }
+function matrizPerspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto,0,0,0, 0,f,0,0, 0,0,(longe + perto) * nf,-1, 0,0,2 * longe * perto * nf,0];
+}
+function subtrair(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function cruzar(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function normalizar(v) { const n = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/n, v[1]/n, v[2]/n]; }
+function matrizOlhar(olho, alvo, cima) {
+  const z = normalizar(subtrair(olho, alvo));
+  const x = normalizar(cruzar(cima, z));
+  const y = cruzar(z, x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -(x[0]*olho[0]+x[1]*olho[1]+x[2]*olho[2]),
+    -(y[0]*olho[0]+y[1]*olho[1]+y[2]*olho[2]),
+    -(z[0]*olho[0]+z[1]*olho[1]+z[2]*olho[2]), 1];
+}
+function transformarPonto(m, p) {
+  return [m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],
+          m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
+          m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+}
+function transformarDirecao(m, p) {
+  return normalizar([m[0]*p[0]+m[4]*p[1]+m[8]*p[2],
+                     m[1]*p[0]+m[5]*p[1]+m[9]*p[2],
+                     m[2]*p[0]+m[6]*p[1]+m[10]*p[2]]);
+}
+
+/* Geometrias procedurais com normais próprias. */
+function raioLaranja(dir) {
+  let r = RAIO_LARANJA - 0.045 * Math.pow(Math.abs(dir[1]), 6);
+  const topo = Math.max(0, (dir[1] - 0.90) / 0.10);
+  r -= 0.055 * topo * topo;
+  const base = Math.max(0, (-dir[1] - 0.93) / 0.07);
+  r -= 0.03 * base * base;
+  r += 0.007 * Math.sin(dir[0] * 9 + dir[1] * 5) * Math.sin(dir[2] * 8 - dir[1] * 4);
+  return r;
+}
+function malhaEsfera(largura, altura, deformar) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= altura; j++) {
+    const phi = j / altura * Math.PI;
+    for (let i = 0; i <= largura; i++) {
+      const teta = i / largura * Math.PI * 2;
+      const dir = [Math.sin(phi) * Math.cos(teta), Math.cos(phi), Math.sin(phi) * Math.sin(teta)];
+      const r = deformar ? raioLaranja(dir) : 1;
+      pos.push(dir[0] * r, dir[1] * r, dir[2] * r);
+      nor.push(dir[0], dir[1], dir[2]);
+      uv.push(i / largura, 1 - j / altura);
+    }
+  }
+  for (let j = 0; j < altura; j++) for (let i = 0; i < largura; i++) {
+    const a = j * (largura + 1) + i, b = a + largura + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  return { pos, nor, uv, idx };
+}
+function pontoFolha(u, v) {
+  const larguraFolha = 0.36 * Math.pow(Math.sin(Math.PI * Math.min(Math.max(u, 0.001), 0.999)), 0.72);
+  const x = u * 1.18;
+  const z = v * larguraFolha;
+  const y = Math.sin(u * Math.PI) * 0.13 - u * u * 0.20 + Math.abs(v) * Math.abs(v) * 0.085 + v * u * 0.05;
+  return [x, y, z];
+}
+function malhaFolha() {
+  const nu = 34, nv = 16, pos = [], nor = [], uv = [], idx = [], eps = 0.01;
+  for (let j = 0; j <= nv; j++) {
+    const v = j / nv * 2 - 1;
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu;
+      const p = pontoFolha(u, v);
+      const pu = pontoFolha(Math.min(u + eps, 1), v);
+      const pv = pontoFolha(u, Math.min(v + eps, 1));
+      const n = normalizar(cruzar(subtrair(pu, p), subtrair(pv, p)));
+      pos.push(p[0], p[1], p[2]);
+      nor.push(n[0], Math.abs(n[1]) < 0.15 ? 0.9 : n[1], n[2]);
+      uv.push(u, j / nv);
+    }
+  }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    const a = j * (nu + 1) + i, b = a + nu + 1;
+    idx.push(a, a + 1, b, b, a + 1, b + 1);
+  }
+  return { pos, nor, uv, idx };
+}
+function malhaCilindro(raioTopo, raioBase, alturaCil, lados) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= 1; j++) {
+    const y = (j - 0.5) * alturaCil, r = j ? raioTopo : raioBase;
+    for (let i = 0; i <= lados; i++) {
+      const a = i / lados * Math.PI * 2;
+      pos.push(Math.cos(a) * r, y, Math.sin(a) * r);
+      nor.push(Math.cos(a), 0.25, Math.sin(a));
+      uv.push(i / lados, j);
+    }
+  }
+  for (let i = 0; i < lados; i++) {
+    const a = i, b = i + lados + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  const centroTopo = pos.length / 3;
+  pos.push(0, alturaCil / 2, 0); nor.push(0, 1, 0); uv.push(0.5, 1);
+  for (let i = 0; i < lados; i++) idx.push(centroTopo, lados + 1 + i + 1, lados + 1 + i);
+  return { pos, nor, uv, idx };
+}
+function malhaPlano(tamanho) {
+  const t = tamanho / 2;
+  return {
+    pos: [-t,0,-t, t,0,-t, t,0,t, -t,0,t],
+    nor: [0,1,0, 0,1,0, 0,1,0, 0,1,0],
+    uv: [0,0, 1,0, 1,1, 0,1],
+    idx: [0,2,1, 0,3,2]
+  };
+}
+function malhaFundo() {
+  return {
+    pos: [-1,-1,0, 1,-1,0, 1,1,0, -1,1,0],
+    nor: [0,0,1, 0,0,1, 0,0,1, 0,0,1],
+    uv: [0,0, 1,0, 1,1, 0,1],
+    idx: [0,1,2, 0,2,3]
+  };
+}
+function enviarMalha(malha, instancias) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const atributos = [[0, malha.pos, 3], [1, malha.nor, 3], [2, malha.uv, 2]];
+  for (const [loc, dados, tamanho] of atributos) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, tamanho, gl.FLOAT, false, 0, 0);
+  }
+  const idxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(malha.idx), gl.STATIC_DRAW);
+  if (instancias) {
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(instancias), gl.STATIC_DRAW);
+    for (let i = 0; i < 4; i++) {
+      gl.enableVertexAttribArray(3 + i);
+      gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, 64, i * 16);
+      gl.vertexAttribDivisor(3 + i, 1);
+    }
+  }
+  gl.bindVertexArray(null);
+  return { vao, total: malha.idx.length };
+}
+
+/* Semente fixa: a mesma chuva de gotas em todo carregamento. */
+function mulberry32(semente) {
+  return function () {
+    semente |= 0; semente = semente + 0x6D2B79F5 | 0;
+    let t = Math.imul(semente ^ semente >>> 15, 1 | semente);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const modeloFolha = compor(transladar(0.06, 1.88, 0.03), girarY(-0.55), girarZ(0.34), girarX(0.14));
+function matrizGota(centro, normal, tamanho, achatamento) {
+  const ajuda = Math.abs(normal[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const t1 = normalizar(cruzar(ajuda, normal));
+  const t2 = cruzar(normal, t1);
+  return [
+    t1[0]*tamanho, t1[1]*tamanho, t1[2]*tamanho, 0,
+    normal[0]*tamanho*achatamento, normal[1]*tamanho*achatamento, normal[2]*tamanho*achatamento, 0,
+    t2[0]*tamanho, t2[1]*tamanho, t2[2]*tamanho, 0,
+    centro[0], centro[1], centro[2], 1
+  ];
+}
+function posicionarGotas() {
+  const aleatorio = mulberry32(20261223);
+  const matrizes = [];
+  /* 260 na casca: mais no topo e no lado da janela, poucas embaixo.
+     Escala real: fruta de ~8 cm, gota de orvalho de 0,6 a 2,6 mm, ou
+     seja raio de 0,008 a 0,024 do raio da fruta; só 4% chegam a
+     0,024-0,032. Nada de gota gigante: teto de ~3% do diâmetro. */
+  for (let i = 0; i < 260; i++) {
+    let dir;
+    do {
+      const u = aleatorio() * 2 - 1, a = aleatorio() * Math.PI * 2;
+      const s = Math.sqrt(Math.max(0, 1 - u * u));
+      dir = [s * Math.cos(a), u, s * Math.sin(a)];
+    } while (dir[1] < -0.55 && aleatorio() < 0.85);
+    const r = raioLaranja(dir);
+    const centro = [
+      CENTRO_LARANJA[0] + dir[0] * r * 1.03,
+      CENTRO_LARANJA[1] + dir[1] * r * 0.95,
+      CENTRO_LARANJA[2] + dir[2] * r * 1.03
+    ];
+    const grande = aleatorio() < 0.04;
+    const tamanho = grande ? 0.024 + aleatorio() * 0.008 : 0.008 + Math.pow(aleatorio(), 2.6) * 0.016;
+    const normal = normalizar([dir[0] / 1.03, dir[1] / 0.95, dir[2] / 1.03]);
+    const pos = [centro[0] + normal[0] * tamanho * 0.18,
+                 centro[1] + normal[1] * tamanho * 0.18,
+                 centro[2] + normal[2] * tamanho * 0.18];
+    matrizes.push(...matrizGota(pos, normal, tamanho, 0.46));
+  }
+  /* 30 na folha, seguindo a curvatura dela, ainda menores. */
+  for (let i = 0; i < 30; i++) {
+    const u = 0.14 + aleatorio() * 0.78, v = (aleatorio() * 2 - 1) * 0.72;
+    const local = pontoFolha(u, v);
+    const centro = transformarPonto(modeloFolha, [local[0], local[1] + 0.006, local[2]]);
+    const normal = transformarDirecao(modeloFolha, [0, 1, 0]);
+    const tamanho = 0.009 + Math.pow(aleatorio(), 1.9) * 0.013;
+    matrizes.push(...matrizGota(centro, normal, tamanho, 0.42));
+  }
+  /* 20 respingos bem achatados na pedra, longe do contato. */
+  for (let i = 0; i < 20; i++) {
+    const a = aleatorio() * Math.PI * 2, d = 1.3 + aleatorio() * 1.5;
+    const centro = [Math.cos(a) * d, 0.004, Math.sin(a) * d * 0.8 + 0.25];
+    const tamanho = 0.016 + aleatorio() * 0.020;
+    matrizes.push(...matrizGota(centro, [0, 1, 0], tamanho, 0.12));
+  }
+  return matrizes;
+}
+
+const malhaLaranja = enviarMalha(malhaEsfera(96, 68, true));
+const malhaDaFolha = enviarMalha(malhaFolha());
+const malhaPedra = enviarMalha(malhaPlano(26));
+const malhaTalo = enviarMalha(malhaCilindro(0.038, 0.058, 0.24, 20));
+const malhaCalice = enviarMalha(malhaCilindro(0.045, 0.17, 0.055, 28));
+const malhaDoFundo = enviarMalha(malhaFundo());
+const instanciasGotas = posicionarGotas();
+const malhaGotas = enviarMalha(malhaEsfera(14, 10, false), instanciasGotas);
+
+const modeloLaranja = compor(transladar(...CENTRO_LARANJA), escalar(1.03, 0.95, 1.03));
+const modeloPedra = identidade();
+const modeloTalo = compor(transladar(0.015, 1.93, 0.01), girarZ(-0.16), girarX(0.08));
+const modeloCalice = compor(transladar(0, 1.845, 0), girarZ(0.03));
+
+/* Estado da câmera e da luz. */
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimute = -0.55, elevacao = 0.34, distancia = 4.9;
+let velocidadeAzimute = 0, arrastando = false, ultimoX = 0, ultimoY = 0;
+let orbitando = !reduzMovimento;
+let luzX = LUZ_LATERAL[0], luzAlvoX = LUZ_LATERAL[0];
+let quadroId = 0, tempoAnterior = performance.now();
+
+function atualizarBotaoOrbita() {
+  btnOrbita.textContent = orbitando ? "Pausar órbita" : "Retomar órbita";
+}
+atualizarBotaoOrbita();
+btnOrbita.addEventListener("click", () => { orbitando = !orbitando; atualizarBotaoOrbita(); });
+btnLuz.addEventListener("click", () => { luzAlvoX = -luzAlvoX; });
+
+canvas.addEventListener("pointerdown", (evento) => {
+  arrastando = true; ultimoX = evento.clientX; ultimoY = evento.clientY;
+  velocidadeAzimute = 0;
+  canvas.setPointerCapture(evento.pointerId);
+});
+canvas.addEventListener("pointermove", (evento) => {
+  if (!arrastando) return;
+  const dx = evento.clientX - ultimoX, dy = evento.clientY - ultimoY;
+  ultimoX = evento.clientX; ultimoY = evento.clientY;
+  azimute -= dx * 0.0055;
+  elevacao = Math.min(1.05, Math.max(0.06, elevacao + dy * 0.004));
+  velocidadeAzimute = -dx * 0.00035;
+});
+function soltarArrasto() { arrastando = false; }
+canvas.addEventListener("pointerup", soltarArrasto);
+canvas.addEventListener("pointercancel", soltarArrasto);
+canvas.addEventListener("wheel", (evento) => {
+  evento.preventDefault();
+  distancia = Math.min(7.2, Math.max(3.6, distancia + evento.deltaY * 0.0035));
+}, { passive: false });
+window.addEventListener("keydown", (evento) => {
+  if (evento.key === "ArrowLeft") azimute += 0.12;
+  else if (evento.key === "ArrowRight") azimute -= 0.12;
+  else if (evento.key === "ArrowUp") elevacao = Math.min(1.05, elevacao + 0.06);
+  else if (evento.key === "ArrowDown") elevacao = Math.max(0.06, elevacao - 0.06);
+  else return;
+  evento.preventDefault();
+});
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const largura = Math.floor(window.innerWidth * dpr);
+  const altura = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura; canvas.height = altura;
+  }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+function desenharObjeto(malha, modelo, material, vista, projecao, camera, luzDir, tempo) {
+  const uni = progComum.uni;
+  gl.uniformMatrix4fv(uni.uModelo, false, modelo);
+  gl.uniformMatrix4fv(uni.uVista, false, vista);
+  gl.uniformMatrix4fv(uni.uProjecao, false, projecao);
+  gl.uniform3fv(uni.uCamera, camera);
+  gl.uniform3fv(uni.uLuzDir, luzDir);
+  gl.uniform1f(uni.uTempo, tempo);
+  gl.uniform1f(uni.uExposicao, EXPOSICAO);
+  gl.uniform1f(uni.uFundo, material === 5 ? 1 : 0);
+  gl.uniform1i(uni.uMaterial, material);
+  gl.bindVertexArray(malha.vao);
+  gl.drawElements(gl.TRIANGLES, malha.total, gl.UNSIGNED_INT, 0);
+}
+function desenhar(agora) {
+  const dt = Math.min((agora - tempoAnterior) / 1000, 0.05);
+  tempoAnterior = agora;
+  if (orbitando && !arrastando) azimute += dt * 0.11;
+  if (!arrastando && Math.abs(velocidadeAzimute) > 0.00001) {
+    azimute += velocidadeAzimute;
+    velocidadeAzimute *= 0.94;
+  }
+  luzX += (luzAlvoX - luzX) * Math.min(1, dt * 3.2);
+  const luzDir = [luzX, LUZ_LATERAL[1], LUZ_LATERAL[2]];
+  const alvo = [0, 0.92, 0];
+  /* Em retrato a câmera afasta para a fruta inteira caber sem o HUD
+     de 248 px invadir o quadrante dela; em paisagem ela segue grande. */
+  const aspecto = canvas.width / canvas.height;
+  const distanciaEfetiva = distancia * (aspecto < 1.15 ? Math.min(2.1, 1.15 / aspecto) : 1);
+  const camera = [
+    alvo[0] + distanciaEfetiva * Math.cos(elevacao) * Math.sin(azimute),
+    alvo[1] + distanciaEfetiva * Math.sin(elevacao),
+    alvo[2] + distanciaEfetiva * Math.cos(elevacao) * Math.cos(azimute)
+  ];
+  const vista = matrizOlhar(camera, alvo, [0, 1, 0]);
+  const projecao = matrizPerspectiva(0.72, aspecto, 0.1, 40);
+  const tempo = agora / 1000;
+
+  gl.disable(gl.BLEND);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthMask(true);
+  gl.clearColor(0.03, 0.04, 0.04, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(progComum.programa);
+  gl.disable(gl.DEPTH_TEST);
+  desenharObjeto(malhaDoFundo, identidade(), 5, vista, projecao, camera, luzDir, tempo);
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  desenharObjeto(malhaPedra, modeloPedra, 2, vista, projecao, camera, luzDir, tempo);
+  desenharObjeto(malhaLaranja, modeloLaranja, 0, vista, projecao, camera, luzDir, tempo);
+  desenharObjeto(malhaCalice, modeloCalice, 3, vista, projecao, camera, luzDir, tempo);
+  desenharObjeto(malhaTalo, modeloTalo, 3, vista, projecao, camera, luzDir, tempo);
+  desenharObjeto(malhaDaFolha, modeloFolha, 1, vista, projecao, camera, luzDir, tempo);
+
+  /* Gotas por último: transparência com teste de profundidade ligado. */
+  gl.useProgram(progGotas.programa);
+  const uniG = progGotas.uni;
+  gl.uniformMatrix4fv(uniG.uVista, false, vista);
+  gl.uniformMatrix4fv(uniG.uProjecao, false, projecao);
+  gl.uniform3fv(uniG.uCamera, camera);
+  gl.uniform3fv(uniG.uLuzDir, luzDir);
+  gl.uniform1f(uniG.uTempo, tempo);
+  gl.uniform1f(uniG.uExposicao, EXPOSICAO);
+  gl.uniform1i(uniG.uMaterial, 4);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.bindVertexArray(malhaGotas.vao);
+  gl.drawElementsInstanced(gl.TRIANGLES, malhaGotas.total, gl.UNSIGNED_INT, 0, TOTAL_GOTAS);
+  gl.depthMask(true);
+  gl.bindVertexArray(null);
+}
+function quadro(agora) {
+  desenhar(agora);
+  quadroId = requestAnimationFrame(quadro);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    cancelAnimationFrame(quadroId);
+  } else {
+    tempoAnterior = performance.now();
+    quadroId = requestAnimationFrame(quadro);
+  }
+});
+quadroId = requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

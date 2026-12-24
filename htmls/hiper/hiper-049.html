@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Biblioteca antiga — couro, papel e poeira na luz</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14100b; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; max-width: min(340px, calc(100vw - 36px));
+    background: #1b130b; color: #e8dcc4; border: 1px solid #8a6a35; border-radius: 4px;
+    padding: 14px 16px 12px; box-shadow: 0 10px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 19px; font-weight: normal; letter-spacing: .02em; color: #f0e3c2; }
+  #hud p { margin: 0; font-size: 13px; line-height: 1.5; color: #c9b995; }
+  #hud .mat { color: #d9b96a; }
+  #hud button {
+    margin-top: 10px; font: inherit; font-size: 12.5px; color: #f0e3c2;
+    background: #2c1e10; border: 1px solid #8a6a35; border-radius: 3px;
+    padding: 6px 12px; cursor: pointer;
+  }
+  #hud button:hover { background: #3a2814; }
+  #hud button:focus-visible { outline: 2px solid #d9b96a; outline-offset: 2px; }
+  @media (max-width: 560px) {
+    #hud { left: 10px; bottom: 10px; padding: 10px 12px; }
+    #hud h1 { font-size: 16px; }
+    #hud p { font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Cena 3D de livros antigos de couro numa biblioteca, com feixe de luz de janela e poeira no ar"></canvas>
+<div id="hud">
+  <h1>Biblioteca antiga</h1>
+  <p><span class="mat">Couro gasto, papel amarelado e ouro na lombada</span> sob o feixe da janela. Arraste para orbitar, role para aproximar.</p>
+  <button id="pausa" type="button">Pausar a órbita</button>
+</div>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+           canvas.getContext("experimental-webgl");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const VERT = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main(){ vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+/* Cena inteira por raymarching SDF: caixas arredondadas viram livros de
+   verdade (canto gasto, não quina de plástico), sombra dura marchada até
+   a janela, PBR próprio com GGX + Fresnel de Schlick + F0 por material. */
+const FRAG = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2 uRes;
+uniform float uTempo;
+uniform vec3 uCam;      /* posição da câmera */
+uniform vec3 uAlvo;     /* ponto olhado */
+uniform float uFoco;    /* distância focal */
+
+/* Luz da janela: vem da esquerda, de cima e um pouco da frente, para
+   raspar nas lombadas e acender o ouro sem lavar o couro. */
+const vec3 LUZ_CHAVE = vec3(-0.58, 0.62, 0.42);
+const vec3 COR_LUZ = vec3(1.0, 0.83, 0.58);
+const vec3 F0_OURO = vec3(1.0, 0.71, 0.29);
+const float EXPOSICAO = 1.12;
+
+/* material do primitivo mais perto, preenchido por cena() */
+float gMat;    /* 0 couro, 1 papel, 2 madeira, 3 parede, 4 janela, 5 fita, 6 lápis */
+float gKind;   /* 0 em pé, 1 deitado, 2 livro aberto, 3 outro */
+vec3 gCor;
+vec3 gLocal;   /* coordenada no referencial do livro */
+vec3 gMeia;    /* meias-medidas do livro */
+float gSeed;
+
+float hash21(vec2 p){ p = fract(p * vec2(234.34, 435.345)); p += dot(p, p + 34.23); return fract(p.x * p.y); }
+float hash31(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float ruido(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash31(i), hash31(i + vec3(1,0,0)), f.x),
+                 mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),
+                 mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){
+  float v = 0.0, a = 0.5;
+  for(int i = 0; i < 4; i++){ v += a * ruido(p); p = p * 2.03 + 11.7; a *= 0.5; }
+  return v;
+}
+float caixa(vec3 p, vec3 b, float r){
+  vec3 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+/* registra candidato se for o mais perto */
+float cand(float d, float atual, float mat, float kind, vec3 cor, vec3 local, vec3 meia, float seed){
+  if(d < atual){ gMat = mat; gKind = kind; gCor = cor; gLocal = local; gMeia = meia; gSeed = seed; return d; }
+  return atual;
+}
+/* livro: caixa arredondada girada no eixo Y (e Z p/ encostado) */
+float livro(vec3 p, float atual, vec3 centro, vec3 meia, float giroY, float giroZ, vec3 cor, float kind, float seed){
+  vec3 q = p - centro;
+  q.xz = rot(giroY) * q.xz;
+  q.xy = rot(giroZ) * q.xy;
+  float d = caixa(q, meia, 0.028);
+  /* lombada levemente abaulada: empurra a face da frente no meio */
+  return cand(d, atual, 0.0, kind, cor, q, meia, seed);
+}
+
+float cena(vec3 p){
+  float d = 1e5;
+  /* mesa de nogueira escura, tampo em y=0 */
+  d = cand(caixa(p - vec3(0.0, -0.30, 0.1), vec3(3.6, 0.30, 2.3), 0.05), d,
+           2.0, 3.0, vec3(0.16, 0.09, 0.045), p, vec3(3.6, 0.3, 2.3), 1.0);
+  /* parede do fundo, verde-garrafa apagado */
+  d = cand(caixa(p - vec3(0.0, 1.9, -1.85), vec3(4.6, 2.4, 0.14), 0.02), d,
+           3.0, 3.0, vec3(0.10, 0.12, 0.09), p, vec3(4.6, 2.4, 0.14), 2.0);
+  /* janela alta à esquerda, vidro fosco de fim de tarde */
+  d = cand(caixa(p - vec3(-2.45, 1.85, -1.68), vec3(0.66, 1.12, 0.07), 0.02), d,
+           2.0, 3.0, vec3(0.10, 0.06, 0.03), p, vec3(0.66, 1.12, 0.07), 3.0);
+  d = cand(caixa(p - vec3(-2.45, 1.85, -1.63), vec3(0.55, 1.01, 0.04), 0.01), d,
+           4.0, 3.0, vec3(1.0, 0.85, 0.60), p - vec3(-2.45, 1.85, -1.63), vec3(0.55, 1.01, 0.04), 4.0);
+  d = cand(caixa(p - vec3(-2.45, 1.85, -1.58), vec3(0.035, 1.01, 0.03), 0.008), d,
+           2.0, 3.0, vec3(0.08, 0.05, 0.025), p, vec3(0.1), 5.0);
+  d = cand(caixa(p - vec3(-2.45, 1.85, -1.58), vec3(0.55, 0.035, 0.03), 0.008), d,
+           2.0, 3.0, vec3(0.08, 0.05, 0.025), p, vec3(0.1), 6.0);
+  d = cand(caixa(p - vec3(-2.45, 2.36, -1.58), vec3(0.55, 0.028, 0.03), 0.008), d,
+           2.0, 3.0, vec3(0.08, 0.05, 0.025), p, vec3(0.1), 7.0);
+  /* prateleira de cima, à direita: segunda fileira meio na sombra */
+  d = cand(caixa(p - vec3(1.55, 2.22, -1.05), vec3(1.55, 0.06, 0.62), 0.02), d,
+           2.0, 3.0, vec3(0.13, 0.075, 0.04), p, vec3(1.55, 0.06, 0.62), 8.0);
+  d = livro(p, d, vec3(0.62, 2.78, -1.08), vec3(0.15, 0.50, 0.42), 0.0, 0.0, vec3(0.20, 0.07, 0.05), 0.0, 21.0);
+  d = livro(p, d, vec3(0.95, 2.84, -1.08), vec3(0.17, 0.56, 0.44), 0.0, 0.0, vec3(0.07, 0.13, 0.09), 0.0, 22.0);
+  d = livro(p, d, vec3(1.31, 2.74, -1.08), vec3(0.13, 0.46, 0.40), 0.0, 0.0, vec3(0.25, 0.16, 0.08), 0.0, 23.0);
+  d = livro(p, d, vec3(1.63, 2.86, -1.08), vec3(0.18, 0.58, 0.45), 0.0, 0.0, vec3(0.08, 0.09, 0.16), 0.0, 24.0);
+  d = livro(p, d, vec3(2.00, 2.79, -1.08), vec3(0.16, 0.51, 0.42), 0.0, 0.0, vec3(0.23, 0.10, 0.10), 0.0, 25.0);
+  d = livro(p, d, vec3(2.34, 2.83, -1.08), vec3(0.15, 0.55, 0.43), 0.0, 0.03, vec3(0.13, 0.10, 0.06), 0.0, 26.0);
+
+  /* fileira principal em pé: lombadas para a câmera, alturas desencontradas */
+  d = livro(p, d, vec3(0.78, 0.86, -0.78), vec3(0.155, 0.86, 0.50), 0.0, 0.0, vec3(0.26, 0.07, 0.05), 0.0, 31.0);
+  d = livro(p, d, vec3(1.12, 0.94, -0.80), vec3(0.175, 0.94, 0.52), 0.0, 0.0, vec3(0.08, 0.16, 0.10), 0.0, 32.0);
+  d = livro(p, d, vec3(1.48, 0.80, -0.76), vec3(0.145, 0.80, 0.48), 0.0, 0.0, vec3(0.32, 0.20, 0.09), 0.0, 33.0);
+  d = livro(p, d, vec3(1.82, 0.99, -0.82), vec3(0.19, 0.99, 0.54), 0.0, 0.0, vec3(0.09, 0.10, 0.20), 0.0, 34.0);
+  d = livro(p, d, vec3(2.18, 0.88, -0.78), vec3(0.16, 0.88, 0.50), 0.0, 0.0, vec3(0.30, 0.11, 0.09), 0.0, 35.0);
+  d = livro(p, d, vec3(2.50, 0.82, -0.76), vec3(0.14, 0.82, 0.47), 0.0, -0.02, vec3(0.16, 0.12, 0.07), 0.0, 36.0);
+  /* um encostado, caindo para a fileira */
+  d = livro(p, d, vec3(0.38, 0.78, -0.72), vec3(0.14, 0.80, 0.47), 0.05, 0.20, vec3(0.22, 0.14, 0.20), 0.0, 37.0);
+
+  /* pilha deitada à esquerda, cada um torto um pouquinho */
+  d = livro(p, d, vec3(-1.72, 0.13, -0.55), vec3(0.68, 0.13, 0.48), 0.10, 0.0, vec3(0.10, 0.14, 0.18), 1.0, 41.0);
+  d = livro(p, d, vec3(-1.68, 0.37, -0.52), vec3(0.62, 0.11, 0.44), -0.07, 0.0, vec3(0.28, 0.09, 0.06), 1.0, 42.0);
+  d = livro(p, d, vec3(-1.74, 0.58, -0.56), vec3(0.55, 0.10, 0.40), 0.16, 0.0, vec3(0.13, 0.18, 0.11), 1.0, 43.0);
+
+  /* livro aberto no centro: capa, bloco de páginas e folha curvada */
+  vec3 q = p - vec3(-0.42, 0.0, 0.78);
+  q.xz = rot(-0.13) * q.xz;
+  float lado = sign(q.x + 0.0001);
+  vec3 qc = q; qc.x -= lado * 0.58; qc.xy = rot(lado * 0.085) * qc.xy;
+  d = cand(caixa(qc - vec3(0.0, 0.055, 0.0), vec3(0.60, 0.035, 0.68), 0.02), d,
+           0.0, 2.0, vec3(0.24, 0.08, 0.05), qc, vec3(0.60, 0.035, 0.68), 51.0);
+  vec3 qb = q; qb.x -= lado * 0.55; qb.xy = rot(lado * 0.10) * qb.xy;
+  d = cand(caixa(qb - vec3(0.0, 0.125, 0.0), vec3(0.56, 0.055, 0.63), 0.015), d,
+           1.0, 2.0, vec3(0.82, 0.74, 0.56), qb, vec3(0.56, 0.055, 0.63), 52.0);
+  /* folha de cima: sobe do vale da costura e cai na borda */
+  float perfil = 0.185 + 0.115 * sin(3.14159 * clamp(abs(q.x) / 1.12, 0.0, 1.0) * 0.82);
+  vec3 qf = vec3(q.x, q.y - perfil, q.z);
+  float dFolha = caixa(qf, vec3(1.10, 0.012, 0.62), 0.008);
+  d = cand(dFolha, d, 1.0, 2.0, vec3(0.87, 0.79, 0.61), q, vec3(1.10, 0.02, 0.62), 53.0);
+  /* fita marcadora vermelha escorrendo para a mesa */
+  vec3 qr = q; qr.xy = rot(0.30) * (qr.xy - vec2(0.10, 0.10));
+  d = cand(caixa(qr - vec3(0.0, 0.0, 0.30), vec3(0.035, 0.006, 0.42), 0.004), d,
+           5.0, 3.0, vec3(0.42, 0.05, 0.06), qr, vec3(0.04, 0.01, 0.42), 54.0);
+  /* folha solta e lápis sobre a mesa, escala da cena */
+  vec3 qs = p - vec3(1.15, 0.012, 0.95); qs.xz = rot(0.5) * qs.xz;
+  d = cand(caixa(qs, vec3(0.34, 0.008, 0.46), 0.004), d,
+           1.0, 3.0, vec3(0.84, 0.77, 0.60), qs, vec3(0.34, 0.01, 0.46), 55.0);
+  vec3 qp = p - vec3(0.55, 0.035, 1.28); qp.xz = rot(-0.7) * qp.xz;
+  float dLapis = length(vec2(length(qp.yz) - 0.0, max(abs(qp.x) - 0.34, 0.0))) - 0.030;
+  dLapis = max(dLapis, -(length(qp - vec3(0.42, 0.0, 0.0)) - 0.09));
+  d = cand(dLapis, d, 6.0, 3.0, vec3(0.55, 0.34, 0.12), qp, vec3(0.4, 0.03, 0.03), 56.0);
+  return d;
+}
+
+vec3 normalEm(vec3 p){
+  vec2 e = vec2(0.0016, -0.0016);
+  return normalize(e.xyy * cena(p + e.xyy) + e.yyx * cena(p + e.yyx) +
+                   e.yxy * cena(p + e.yxy) + e.xxx * cena(p + e.xxx));
+}
+/* sombra dura da janela: marcha curta, borda seca de verdade */
+float sombra(vec3 p, vec3 dir){
+  float res = 1.0, t = 0.03;
+  for(int i = 0; i < 36; i++){
+    float h = cena(p + dir * t);
+    if(h < 0.0015) return 0.0;
+    res = min(res, 42.0 * h / t);
+    t += clamp(h, 0.02, 0.22);
+    if(t > 6.0) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+float oclusao(vec3 p, vec3 n){
+  float occ = 0.0, escala = 1.0;
+  for(int i = 0; i < 5; i++){
+    float h = 0.03 + 0.11 * float(i);
+    occ += (h - cena(p + n * h)) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 1.9 * occ, 0.05, 1.0);
+}
+/* ambiente procedural com cards: a janela vira retângulo com borda no
+   reflexo do ouro e do couro encerado, não um borrão de plástico */
+vec3 ambiente(vec3 dir, float rug){
+  float up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 col = mix(vec3(0.10, 0.07, 0.045), vec3(0.16, 0.15, 0.13), up);
+  float card = pow(max(dot(dir, normalize(LUZ_CHAVE)), 0.0), mix(90.0, 6.0, rug));
+  col += COR_LUZ * card * mix(2.6, 0.55, rug);
+  float cardFrio = pow(max(dot(dir, normalize(vec3(0.7, 0.25, 0.55))), 0.0), mix(40.0, 5.0, rug));
+  col += vec3(0.35, 0.42, 0.52) * cardFrio * 0.35;
+  col += vec3(0.30, 0.18, 0.09) * pow(clamp(-dir.y, 0.0, 1.0), 2.0) * 0.6; /* rebote da mesa */
+  return col;
+}
+float ggx(vec3 n, vec3 h, float rug){
+  float a = rug * rug, a2 = a * a;
+  float ndh = max(dot(n, h), 0.0);
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159 * den * den);
+}
+float smith(vec3 n, vec3 v, vec3 l, float rug){
+  float k = rug * rug * 0.5;
+  float nv = max(dot(n, v), 0.0), nl = max(dot(n, l), 0.0);
+  return (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+}
+
+/* texto impresso: linhas de palavras com respiro, tinta marrom gasta */
+float texto(vec2 uv, float linhas, float seed){
+  if(uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 0.0;
+  float linha = floor(uv.y * linhas);
+  float fy = fract(uv.y * linhas);
+  if(fy > 0.42) return 0.0;
+  float recuo = (linha < 0.5) ? 0.10 : 0.0;
+  if(uv.x < recuo) return 0.0;
+  float seg = floor(uv.x * 8.0);
+  float fx = fract(uv.x * 8.0);
+  float h = hash21(vec2(linha * 3.1 + seed, seg * 7.7));
+  if(h < 0.14) return 0.0;
+  float comp = 0.42 + 0.52 * h;
+  float tinta = smoothstep(0.0, 0.10, fx) * (1.0 - smoothstep(comp - 0.08, comp, fx));
+  tinta *= smoothstep(0.0, 0.10, fy) * (1.0 - smoothstep(0.32, 0.42, fy));
+  return tinta * (0.72 + 0.28 * hash21(vec2(seg, linha + seed)));
+}
+/* gravura em talho-doce: moldura, hachura diagonal, lua e torre */
+float gravura(vec2 uv){
+  vec2 c = uv - 0.5;
+  float moldura = step(abs(abs(c.x) - 0.46), 0.012) + step(abs(abs(c.y) - 0.44), 0.012);
+  if(abs(c.x) > 0.48 || abs(c.y) > 0.46) return 0.0;
+  float hach = smoothstep(0.35, 0.9, sin((uv.x + uv.y) * 190.0) * 0.5 + 0.5) * 0.35;
+  float lua = (1.0-smoothstep(0.0, 0.012, abs(length(uv - vec2(0.72, 0.76)) - 0.11)));
+  float torre = step(abs(uv.x - 0.34), 0.07) * step(uv.y, 0.62) * step(0.14, uv.y);
+  float telhado = step(abs(uv.x - 0.34), (0.80 - uv.y) * 0.55) * step(0.62, uv.y) * step(uv.y, 0.80);
+  float colina = step(uv.y, 0.20 + 0.07 * sin(uv.x * 9.0));
+  float janelaT = step(abs(uv.x - 0.34), 0.018) * step(abs(uv.y - 0.46), 0.05);
+  return clamp(moldura + lua + (torre + telhado + colina) * (0.55 + hach) - janelaT, 0.0, 1.0);
+}
+
+/* feixe volumétrico: caixa inclinada saindo do alto à esquerda, com
+   listras dos caixilhos e poeira em suspensão dentro dele */
+float feixe(vec3 p){
+  vec3 eixo = normalize(vec3(0.60, -0.64, -0.30));
+  vec3 b1 = normalize(cross(eixo, vec3(0.0, 0.0, 1.0)));
+  vec3 b2 = cross(eixo, b1);
+  vec3 q = p - vec3(-0.85, 1.55, 0.55);
+  vec3 l = vec3(dot(q, eixo), dot(q, b1), dot(q, b2));
+  float dentro = (1.0-smoothstep(1.4, 2.3, abs(l.x))) *
+                 (1.0-smoothstep(0.30, 0.78, abs(l.y))) *
+                 (1.0-smoothstep(0.22, 0.62, abs(l.z)));
+  float listras = 0.72 + 0.28 * smoothstep(-0.2, 0.6, sin(l.y * 7.0 + 0.8));
+  float fumaca = 0.75 + 0.45 * fbm(p * 1.6 + vec3(uTempo * 0.015, -uTempo * 0.01, 0.0));
+  return dentro * listras * fumaca;
+}
+
+void main(){
+  vec2 uv = (2.0 * vUv - 1.0) * vec2(uRes.x / uRes.y, 1.0);
+  vec3 frente = normalize(uAlvo - uCam);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 rd = normalize(frente * uFoco + uv.x * direita + uv.y * cima);
+  vec3 ro = uCam;
+
+  float t = 0.0, dist = 0.0;
+  bool acertou = false;
+  for(int i = 0; i < 84; i++){
+    vec3 p = ro + rd * t;
+    dist = cena(p) * 0.82;
+    if(dist < 0.0012 * max(t, 1.0)){ acertou = true; break; }
+    t += dist;
+    if(t > 16.0) break;
+  }
+  /* fundo: penumbra quente, nunca preto chapado nem branco estourado */
+  vec3 cor = mix(vec3(0.055, 0.04, 0.028), vec3(0.13, 0.10, 0.065),
+                 clamp(rd.y * 1.4 + 0.45, 0.0, 1.0));
+  float tMax = acertou ? t : 9.0;
+
+  if(acertou){
+    vec3 p = ro + rd * t;
+    float mat = gMat, kind = gKind, seed = gSeed;
+    vec3 corBase = gCor, local = gLocal, meia = gMeia;
+    vec3 n = normalEm(p);
+    /* restaura o material do ponto (normalEm mexe nos globais) */
+    cena(p);
+    mat = gMat; kind = gKind; seed = gSeed; corBase = gCor; local = gLocal; meia = gMeia;
+
+    vec3 albedo = corBase;
+    float rug = 0.72, metal = 0.0, emissivo = 0.0, relevo = 0.0;
+    vec3 f0 = vec3(0.04);
+    vec3 razao = abs(local) / max(meia, vec3(0.001));
+    float face = (razao.x > razao.y && razao.x > razao.z) ? 0.0 :
+                 (razao.y > razao.z ? 1.0 : 2.0);
+
+    if(mat < 0.5){ /* ---- COURO ---- */
+      float poros = ruido(p * 95.0 + seed);
+      float craquelado = pow(1.0 - abs(fbm(p * 14.0 + seed * 3.0) * 2.0 - 1.0), 6.0);
+      float manchas = fbm(p * 3.2 + seed * 7.0);
+      float desgaste = smoothstep(0.75, 1.0, max(razao.x, max(razao.y, razao.z))) *
+                       (0.4 + 0.6 * ruido(p * 40.0));
+      albedo *= 0.72 + 0.55 * manchas;
+      albedo *= 0.82 + 0.30 * poros;
+      albedo = mix(albedo, albedo * 0.45, craquelado * 0.55);        /* trincas escuras */
+      albedo = mix(albedo, albedo * 1.9 + vec3(0.05, 0.035, 0.015), desgaste * 0.5); /* quina gasta */
+      rug = clamp(0.58 + 0.30 * manchas - 0.16 * desgaste + 0.12 * poros, 0.34, 0.92);
+      relevo = 0.55;
+      bool ouro = false;
+      if(kind < 0.5 && face > 1.5){ /* lombada em pé: filetes e título dourados */
+        float yn = local.y / meia.y;
+        float filete = 0.0;
+        filete += (1.0-smoothstep(0.012, 0.030, abs(yn - 0.66)));
+        filete += (1.0-smoothstep(0.012, 0.030, abs(yn - 0.52)));
+        filete += (1.0-smoothstep(0.012, 0.030, abs(yn + 0.58)));
+        filete += (1.0-smoothstep(0.012, 0.030, abs(yn + 0.72)));
+        filete += (1.0-smoothstep(0.008, 0.020, abs(yn - 0.86)));
+        /* título: letrinhas douradas em coluna, algumas já apagadas */
+        vec2 tuv = vec2(local.x / meia.x * 0.5 + 0.5, (yn + 0.42) / 0.78);
+        float titulo = texto(tuv, 9.0, seed * 13.0) * step(0.0, tuv.y) * step(tuv.y, 1.0);
+        float gasto = smoothstep(0.25, 0.75, fbm(p * 22.0 + seed));
+        ouro = (filete + titulo * 1.2) * gasto > 0.42;
+        albedo *= 1.0 - 0.35 * (1.0-smoothstep(0.0, 0.02, abs(yn - 0.59))); /* sombra do nervo */
+      } else if(kind > 0.5 && kind < 1.5 && face > 0.5 && face < 1.5){
+        /* capa deitada: moldura dourada fina e florão no centro */
+        vec2 cuv = vec2(local.x / meia.x, local.z / meia.z);
+        float mold = (1.0-smoothstep(0.012, 0.035, abs(max(abs(cuv.x), abs(cuv.y)) - 0.80)));
+        float flor = (1.0-smoothstep(0.015, 0.05, abs(abs(cuv.x) + abs(cuv.y) - 0.34)));
+        float gasto = smoothstep(0.3, 0.8, fbm(p * 18.0 + seed));
+        ouro = (mold + flor * 0.9) * gasto > 0.45;
+      } else if(face < 0.5 && kind < 0.5){
+        /* capa lateral: moldura cega prensada no couro */
+        vec2 cuv = vec2(local.z / meia.z, local.y / meia.y);
+        float mold = (1.0-smoothstep(0.015, 0.045, abs(max(abs(cuv.x), abs(cuv.y)) - 0.82)));
+        albedo *= 1.0 - 0.4 * mold;
+        rug += 0.1 * mold;
+      }
+      if(ouro){
+        albedo = vec3(0.83, 0.60, 0.24);
+        metal = 1.0; f0 = F0_OURO;
+        rug = 0.30 + 0.28 * fbm(p * 30.0 + seed); /* ouro gasto, não espelho */
+        relevo = 0.15;
+      }
+      /* topo do livro em pé é papel, não couro */
+      if(kind < 0.5 && face > 0.5 && face < 1.5 && local.y > 0.0) mat = 1.0;
+    }
+    if(mat > 0.5 && mat < 1.5){ /* ---- PAPEL ---- */
+      float fibra = ruido(p * 160.0);
+      float foxing = smoothstep(0.68, 0.85, fbm(p * 9.0 + seed * 5.0));
+      albedo = corBase * (0.86 + 0.22 * fibra);
+      albedo = mix(albedo, vec3(0.55, 0.38, 0.20), foxing * 0.45); /* manchas do tempo */
+      rug = 0.88; relevo = 0.22;
+      if(kind > 1.5 && kind < 2.5 && seed > 52.5){
+        /* folha aberta: esquerda texto corrido, direita gravura + texto */
+        float pagina = local.x < 0.0 ? 0.0 : 1.0;
+        vec2 puv = vec2(abs(local.x) / 1.10, local.z / 0.62 * 0.5 + 0.5);
+        float margem = step(0.10, puv.x) * step(puv.x, 0.92) * step(0.08, puv.y) * step(puv.y, 0.94);
+        float tinta = 0.0;
+        if(pagina < 0.5){
+          tinta = texto(vec2((puv.x - 0.10) / 0.82, (puv.y - 0.08) / 0.86), 21.0, 7.0);
+          tinta += step(abs(puv.x - 0.20), 0.055) * step(abs(puv.y - 0.88), 0.045) * 0.8; /* capitular */
+        } else {
+          vec2 guv = vec2((puv.x - 0.14) / 0.74, (puv.y - 0.52) / 0.40);
+          tinta = gravura(guv) * step(0.0, guv.x) * step(guv.x, 1.0) * step(0.0, guv.y) * step(guv.y, 1.0);
+          tinta += texto(vec2((puv.x - 0.10) / 0.82, (puv.y - 0.08) / 0.36), 9.0, 19.0) * step(puv.y, 0.46);
+        }
+        float vale = (1.0-smoothstep(0.0, 0.16, abs(local.x))); /* sombra da costura */
+        albedo *= 1.0 - 0.38 * vale;
+        albedo = mix(albedo, vec3(0.16, 0.11, 0.07), clamp(tinta, 0.0, 1.0) * margem * 0.88);
+      } else if(kind > 2.5){
+        vec2 puv = vec2(local.x / meia.x * 0.5 + 0.5, local.z / meia.z * 0.5 + 0.5);
+        float tinta = texto(vec2((puv.x - 0.12) / 0.76, (puv.y - 0.10) / 0.80), 17.0, 31.0);
+        albedo = mix(albedo, vec3(0.18, 0.13, 0.09), tinta * 0.8);
+      } else {
+        /* corte do bloco: camadas de folha, uma a uma */
+        float camadas = sin(local.y * 340.0 + fbm(p * 20.0) * 6.0) * 0.5 + 0.5;
+        albedo *= 0.78 + 0.30 * camadas;
+        rug = 0.94;
+      }
+    } else if(mat > 1.5 && mat < 2.5){ /* ---- MADEIRA ---- */
+      float veio = fbm(vec3(p.x * 1.4, p.y * 6.0, p.z * 26.0 + fbm(p * 2.5) * 5.0));
+      float tabua = (1.0-smoothstep(0.0, 0.03, abs(fract(p.z * 1.7 + 0.5) - 0.5) - 0.47));
+      albedo = corBase * (0.55 + 1.05 * veio);
+      albedo *= 1.0 - 0.45 * tabua * step(abs(p.y), 0.05);
+      rug = clamp(0.52 + 0.34 * veio, 0.4, 0.9);
+      relevo = 0.3;
+    } else if(mat > 2.5 && mat < 3.5){ /* ---- PAREDE ---- */
+      float reboco = fbm(p * 6.0);
+      float lambril = (1.0-smoothstep(0.008, 0.025, abs(p.y - 0.95))) +
+                      (1.0-smoothstep(0.008, 0.02, abs(p.y - 0.30)));
+      albedo = corBase * (0.7 + 0.6 * reboco);
+      albedo *= 1.0 - 0.35 * clamp(lambril, 0.0, 1.0);
+      rug = 0.95; relevo = 0.18;
+    } else if(mat > 3.5 && mat < 4.5){ /* ---- VIDRO DA JANELA ---- */
+      float sujeira = fbm(p * 5.0 + 3.0);
+      float ceu = clamp(local.y / meia.y * 0.5 + 0.5, 0.0, 1.0);
+      albedo = mix(vec3(0.95, 0.72, 0.42), vec3(0.75, 0.78, 0.80), ceu);
+      albedo *= 0.75 + 0.45 * sujeira;
+      emissivo = 1.35; rug = 0.4;
+    } else if(mat > 4.5 && mat < 5.5){ /* ---- FITA ---- */
+      float trama = sin(local.z * 220.0) * 0.5 + 0.5;
+      albedo = corBase * (0.8 + 0.35 * trama);
+      rug = 0.46; relevo = 0.2;
+    } else if(mat > 5.5){ /* ---- LÁPIS ---- */
+      albedo = corBase * (0.8 + 0.4 * ruido(p * 60.0));
+      if(local.x > 0.30) albedo = vec3(0.72, 0.55, 0.36); /* madeira apontada */
+      rug = 0.55;
+    }
+
+    /* micro-relevo: normal tremida pelo grão do material, nada liso */
+    vec3 grao = vec3(ruido(p * 85.0 + seed), ruido(p * 85.0 + 31.0 + seed),
+                     ruido(p * 85.0 + 57.0 + seed)) - 0.5;
+    n = normalize(n + grao * relevo * 0.35);
+
+    vec3 v = normalize(ro - p);
+    vec3 l = normalize(LUZ_CHAVE);
+    vec3 h = normalize(v + l);
+    float ndl = max(dot(n, l), 0.0);
+    float ndv = max(dot(n, v), 0.0);
+    float sombraDura = sombra(p + n * 0.012, l);
+    float occ = oclusao(p, n);
+    vec3 fres = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    float espec = ggx(n, h, rug) * smith(n, v, l, rug) / max(4.0 * ndv * ndl, 0.001);
+    vec3 direta = (albedo * (1.0 - metal) / 3.14159 + espec * fres) *
+                  COR_LUZ * 3.4 * ndl * sombraDura;
+    /* preenchimento frio fraco do lado oposto, só para não fechar em preto */
+    vec3 l2 = normalize(vec3(0.65, 0.35, 0.7));
+    direta += albedo * vec3(0.30, 0.36, 0.46) * 0.16 * max(dot(n, l2), 0.0);
+    vec3 refl = reflect(-v, n);
+    vec3 ambienteCor = ambiente(refl, rug);
+    vec3 fresV = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
+    vec3 indireta = albedo * (1.0 - metal) * vec3(0.16, 0.13, 0.10) * occ
+                  + ambienteCor * fresV * (0.25 + 0.75 * occ);
+    /* papel translúcido contra a luz: brilho quente nas bordas da folha */
+    float translucido = (mat > 0.5 && mat < 1.5) ?
+      pow(max(dot(rd, l), 0.0), 3.0) * 0.35 * sombraDura : 0.0;
+    cor = direta + indireta + albedo * emissivo
+        + COR_LUZ * translucido * vec3(0.9, 0.75, 0.5);
+    cor *= occ * 0.55 + 0.45;
+  }
+
+  /* marcha do feixe até a superfície: poeira acende dentro dele */
+  float acumulo = 0.0;
+  float passo = tMax / 20.0;
+  for(int i = 0; i < 20; i++){
+    vec3 pp = ro + rd * (passo * (float(i) + 0.5));
+    acumulo += feixe(pp) * passo;
+  }
+  cor += COR_LUZ * acumulo * 0.16;
+  cor = mix(cor, vec3(0.10, 0.08, 0.055), 1.0 - exp(-0.028 * tMax)); /* névoa da sala */
+
+  /* ACES + gama + vinheta + grão de filme discreto */
+  cor *= EXPOSICAO;
+  cor = clamp((cor * (2.51 * cor + 0.03)) / (cor * (2.43 * cor + 0.59) + 0.14), 0.0, 1.0);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  vec2 qv = vUv;
+  cor *= 1.0 - 0.34 * pow(length(qv * vec2(0.85, 1.0)), 2.6);
+  cor += (hash21(gl_FragCoord.xy + fract(uTempo) * 61.0) - 0.5) * 0.016;
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+
+const POEIRA_VERT = `
+attribute vec3 aBase;
+attribute float aFase;
+uniform float uTempo;
+uniform vec3 uCam;
+uniform vec3 uAlvo;
+uniform float uFoco;
+uniform vec2 uRes;
+varying float vBrilho;
+void main(){
+  vec3 p = aBase;
+  p.x += sin(uTempo * 0.11 + aFase * 17.0) * 0.07;
+  p.y += sin(uTempo * 0.07 + aFase * 23.0) * 0.05 - fract(uTempo * 0.008 + aFase) * 0.12;
+  p.z += cos(uTempo * 0.09 + aFase * 13.0) * 0.06;
+  vec3 frente = normalize(uAlvo - uCam);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 d = p - uCam;
+  float z = dot(d, frente);
+  vec2 tela = vec2(dot(d, direita), dot(d, cima)) * uFoco / max(z, 0.1);
+  tela.x /= uRes.x / uRes.y;
+  gl_Position = vec4(tela, 0.0, 1.0);
+  float cintila = 0.55 + 0.45 * sin(uTempo * (0.6 + aFase) + aFase * 40.0);
+  vBrilho = cintila * smoothstep(0.4, 1.6, z) * (1.0-smoothstep(4.0, 9.0, z));
+  gl_PointSize = clamp((1.1 + aFase * 2.2) * 2.6 / max(z, 0.4), 1.0, 4.5);
+}`;
+const POEIRA_FRAG = `
+precision mediump float;
+varying float vBrilho;
+void main(){
+  vec2 c = gl_PointCoord - 0.5;
+  float a = (1.0-smoothstep(0.05, 0.5, length(c))) * vBrilho * 0.5;
+  gl_FragColor = vec4(vec3(1.0, 0.86, 0.62) * a, a);
+}`;
+
+function programa(vs, fs) {
+  function sh(tipo, fonte) {
+    const s = gl.createShader(tipo);
+    gl.shaderSource(s, fonte);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      console.error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const pr = gl.createProgram();
+  gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(pr);
+  return pr;
+}
+const progCena = programa(VERT, FRAG);
+const progPoeira = programa(POEIRA_VERT, POEIRA_FRAG);
+const bufTri = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, bufTri);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+/* poeira só dentro do feixe: nasce perto da janela e desce devagar */
+const N_POEIRA = 460;
+const poeira = new Float32Array(N_POEIRA * 4);
+let semente = 1234567;
+function aleatorio() { semente = (semente * 16807) % 2147483647; return semente / 2147483647; }
+for (let i = 0; i < N_POEIRA; i++) {
+  const s = aleatorio();
+  const eixo = [0.60, -0.64, -0.30];
+  const px = -2.15 + eixo[0] * s * 3.6 + (aleatorio() - 0.5) * 0.9;
+  const py = 2.85 + eixo[1] * s * 3.6 + (aleatorio() - 0.5) * 0.8;
+  const pz = 1.05 + eixo[2] * s * 3.6 + (aleatorio() - 0.5) * 0.8;
+  poeira.set([px, Math.max(py, 0.15), pz, aleatorio()], i * 4);
+}
+const bufPoeira = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, bufPoeira);
+gl.bufferData(gl.ARRAY_BUFFER, poeira, gl.STATIC_DRAW);
+
+/* câmera: órbita lenta de vaivém para não perder a composição */
+let azimute = -0.16, polar = 1.12, raio = 5.6;
+let azAlvo = azimute, polAlvo = polar, raioAlvo = raio;
+let orbitando = !reduzMovimento, arrastando = false, ultimoX = 0, ultimoY = 0;
+const ALVO = [0.05, 0.72, -0.15];
+
+canvas.addEventListener("pointerdown", (e) => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!arrastando) return;
+  azAlvo = Math.max(-0.85, Math.min(0.85, azAlvo - (e.clientX - ultimoX) * 0.004));
+  polAlvo = Math.max(0.55, Math.min(1.42, polAlvo - (e.clientY - ultimoY) * 0.003));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  raioAlvo = Math.max(3.4, Math.min(8.0, raioAlvo + e.deltaY * 0.004));
+}, { passive: false });
+
+const botao = document.getElementById("pausa");
+function rotuloBotao() { botao.textContent = orbitando ? "Pausar a órbita" : "Retomar a órbita"; }
+botao.addEventListener("click", () => { orbitando = !orbitando; rotuloBotao(); });
+if (reduzMovimento) rotuloBotao();
+
+let escala = Math.min(window.devicePixelRatio || 1, 1.25);
+function redimensiona() {
+  canvas.width = Math.max(2, Math.round(canvas.clientWidth * escala));
+  canvas.height = Math.max(2, Math.round(canvas.clientHeight * escala));
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensiona);
+redimensiona();
+
+function uniforme(pr, nome) { return gl.getUniformLocation(pr, nome); }
+let tempo0 = performance.now(), tempoPausa = 0, ultimoQuadro = performance.now();
+let quadros = 0, somaMs = 0;
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { ultimoQuadro = agora; return; }
+  const dtMs = agora - ultimoQuadro;
+  ultimoQuadro = agora;
+  /* resolução dinâmica: se a máquina sofrer, baixa a escala, não a cena */
+  quadros++; somaMs += dtMs;
+  if (quadros >= 50) {
+    const media = somaMs / quadros;
+    if (media > 34 && escala > 0.55) { escala = Math.max(0.55, escala * 0.8); redimensiona(); }
+    quadros = 0; somaMs = 0;
+  }
+  if (!orbitando || reduzMovimento) tempoPausa += dtMs;
+  const tempo = (agora - tempo0 - tempoPausa) / 1000;
+  const vaivem = orbitando && !arrastando ? Math.sin(tempo * 0.14) * 0.20 : 0;
+  azimute += (azAlvo + vaivem - azimute) * 0.045;
+  polar += (polAlvo - polar) * 0.06;
+  raio += (raioAlvo - raio) * 0.06;
+  const cam = [
+    ALVO[0] + raio * Math.sin(polar) * Math.sin(azimute),
+    ALVO[1] + raio * Math.cos(polar),
+    ALVO[2] + raio * Math.sin(polar) * Math.cos(azimute)
+  ];
+  const foco = 1.9;
+
+  gl.disable(gl.BLEND);
+  gl.useProgram(progCena);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufTri);
+  const aPos = gl.getAttribLocation(progCena, "aPos");
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform2f(uniforme(progCena, "uRes"), canvas.width, canvas.height);
+  gl.uniform1f(uniforme(progCena, "uTempo"), tempo);
+  gl.uniform3fv(uniforme(progCena, "uCam"), cam);
+  gl.uniform3fv(uniforme(progCena, "uAlvo"), ALVO);
+  gl.uniform1f(uniforme(progCena, "uFoco"), foco);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.disableVertexAttribArray(aPos);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(progPoeira);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufPoeira);
+  const aBase = gl.getAttribLocation(progPoeira, "aBase");
+  const aFase = gl.getAttribLocation(progPoeira, "aFase");
+  gl.enableVertexAttribArray(aBase);
+  gl.enableVertexAttribArray(aFase);
+  gl.vertexAttribPointer(aBase, 3, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribPointer(aFase, 1, gl.FLOAT, false, 16, 12);
+  gl.uniform1f(uniforme(progPoeira, "uTempo"), tempo);
+  gl.uniform3fv(uniforme(progPoeira, "uCam"), cam);
+  gl.uniform3fv(uniforme(progPoeira, "uAlvo"), ALVO);
+  gl.uniform1f(uniforme(progPoeira, "uFoco"), foco);
+  gl.uniform2f(uniforme(progPoeira, "uRes"), canvas.width, canvas.height);
+  gl.drawArrays(gl.POINTS, 0, N_POEIRA);
+  gl.disableVertexAttribArray(aBase);
+  gl.disableVertexAttribArray(aFase);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

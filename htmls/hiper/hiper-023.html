@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seda drapeada — cetim champanhe à luz da janela</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #14100d; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3e9d7; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; z-index: 3; max-width: min(340px, calc(100vw - 36px));
+    background: #1b1510; border: 1px solid #57452f; border-radius: 6px;
+    padding: 14px 16px 12px; box-shadow: 0 14px 38px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 21px; font-weight: normal; letter-spacing: .02em; }
+  #hud p { margin: 0 0 11px; font-family: Arial, Helvetica, sans-serif; font-size: 12.5px; line-height: 1.5; color: #cdbb9c; }
+  .linha { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  button {
+    font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #f3e9d7;
+    background: #2c2117; border: 1px solid #6d573c; border-radius: 4px;
+    padding: 7px 10px; cursor: pointer;
+  }
+  button:hover { background: #3a2b1d; }
+  button[aria-pressed="true"] { background: #8a6a3e; border-color: #c9a45f; color: #fff8ea; }
+  label.brilho { display: flex; align-items: center; gap: 7px; margin-top: 11px;
+    font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #cdbb9c; }
+  input[type="range"] { flex: 1; accent-color: #c9a45f; min-width: 90px; }
+  #dica { position: fixed; right: 18px; bottom: 18px; z-index: 3; background: #1b1510;
+    border: 1px solid #57452f; border-radius: 6px; padding: 8px 11px;
+    font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #cdbb9c; }
+  #erro { position: fixed; inset: 0; display: none; place-items: center; z-index: 5;
+    background: #1b1510; color: #f3e9d7; font-family: Arial, Helvetica, sans-serif; padding: 24px; text-align: center; }
+  @media (max-width: 640px) { #dica { display: none; } #hud h1 { font-size: 18px; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Tecido de cetim de seda champanhe drapeado sobre um plinto, com dobras suaves e luz de janela vinda da esquerda"></canvas>
+
+<section id="hud" aria-label="Controlos da cena">
+  <h1>Seda drapeada</h1>
+  <p>Cetim de seda champanhe sobre plinto, face brilhante e verso fosco. O brilho estica ao longo da fibra — anisotropia de verdade, sem verniz de plástico.</p>
+  <div class="linha" role="group" aria-label="Luz da janela">
+    <button type="button" data-luz="manha" aria-pressed="true">Janela de manhã</button>
+    <button type="button" data-luz="tarde" aria-pressed="false">Fim de tarde</button>
+    <button type="button" data-luz="fria" aria-pressed="false">Luz fria</button>
+  </div>
+  <label class="brilho" for="aspereza">Aspereza da fibra
+    <input id="aspereza" type="range" min="65" max="140" value="100">
+  </label>
+</section>
+<div id="dica">arrastar para orbitar · roda para aproximar</div>
+<div id="erro"><p>Este navegador não conseguiu abrir WebGL, por isso a seda não aparece.</p></div>
+
+<script>
+"use strict";
+/* Seda drapeada — WebGL puro, offline, shader PBR anisotrópico próprio.
+   Material: cetim de seda (dielétrico, F0 = 0.04), alphaWarp << alphaWeft,
+   sheen de tecido, translucidez contra a janela, trama e slubs procedurais.
+   Luz: janela com caixilhos (goboJanela), cards de ambiente, sombra PCF
+   do próprio tecido, ACES + gama. Nada de brilho uniforme de plástico. */
+
+var canvas = document.getElementById("cena");
+var gl = canvas.getContext("webgl", { antialias: true, alpha: false }) ||
+         canvas.getContext("experimental-webgl");
+if (!gl) { document.getElementById("erro").style.display = "grid"; throw new Error("sem WebGL"); }
+
+var reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- utilidades ---------- */
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function suave(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+function hash2(x, y) {
+  var n = (x * 374761393 + y * 668265263) | 0;
+  n = Math.imul(n ^ (n >> 13), 1274126177);
+  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+}
+function ruido2(x, y) {
+  var xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  var u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return lerp(lerp(hash2(xi, yi), hash2(xi + 1, yi), u),
+              lerp(hash2(xi, yi + 1), hash2(xi + 1, yi + 1), u), v);
+}
+function fbm2(x, y) {
+  return ruido2(x, y) * 0.55 + ruido2(x * 2.13 + 5.2, y * 2.13 + 1.3) * 0.28 +
+         ruido2(x * 4.41 + 9.1, y * 4.41 + 7.7) * 0.17;
+}
+
+/* ---------- matrizes (coluna-major, como o WebGL espera) ---------- */
+function perspectiva(fov, asp, perto, longe) {
+  var f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / asp; m[5] = f; m[10] = (longe + perto) / (perto - longe);
+  m[11] = -1; m[14] = 2 * longe * perto / (perto - longe);
+  return m;
+}
+function orto(e, d, b, c, perto, longe) {
+  var m = new Float32Array(16);
+  m[0] = 2 / (d - e); m[5] = 2 / (c - b); m[10] = -2 / (longe - perto);
+  m[12] = -(d + e) / (d - e); m[13] = -(c + b) / (c - b);
+  m[14] = -(longe + perto) / (longe - perto); m[15] = 1;
+  return m;
+}
+function olhar(olho, alvo, cima) {
+  var zx = olho[0] - alvo[0], zy = olho[1] - alvo[1], zz = olho[2] - alvo[2];
+  var zl = Math.hypot(zx, zy, zz); zx /= zl; zy /= zl; zz /= zl;
+  var xx = cima[1] * zz - cima[2] * zy, xy = cima[2] * zx - cima[0] * zz,
+      xz = cima[0] * zy - cima[1] * zx;
+  var xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+  var yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  var m = new Float32Array(16);
+  m[0] = xx; m[1] = yx; m[2] = zx; m[4] = xy; m[5] = yy; m[6] = zy;
+  m[8] = xz; m[9] = yz; m[10] = zz;
+  m[12] = -(xx * olho[0] + xy * olho[1] + xz * olho[2]);
+  m[13] = -(yx * olho[0] + yy * olho[1] + yz * olho[2]);
+  m[14] = -(zx * olho[0] + zy * olho[1] + zz * olho[2]); m[15] = 1;
+  return m;
+}
+function multiplicar(a, b) {
+  var m = new Float32Array(16), i, j, k, s;
+  for (j = 0; j < 4; j++) for (i = 0; i < 4; i++) {
+    s = 0; for (k = 0; k < 4; k++) s += a[k * 4 + i] * b[j * 4 + k];
+    m[j * 4 + i] = s;
+  }
+  return m;
+}
+
+/* ---------- forma do drapeado ----------
+   Lençol de seda sobre plinto retangular de cantos redondos (meias-medidas
+   1.28 x 0.88, topo a 1.18). A altura cai com a distância assinada ao
+   retângulo; nas encostas nascem dobras radiais com harmónica (vale mais
+   fechado que a crista), no chão o tecido acumula em ondinhas (pooling). */
+function posicaoTecido(x, z) {
+  var bx = 1.28, bz = 0.88, raio = 0.34;
+  var qx = Math.abs(x) - (bx - raio), qz = Math.abs(z) - (bz - raio);
+  var d = Math.hypot(Math.max(qx, 0), Math.max(qz, 0)) +
+          Math.min(Math.max(qx, qz), 0) - raio;
+  var t = clamp(d / 1.12, 0, 1);
+  var y = 1.18 * Math.pow(1 - suave(t), 1.12);
+  var encosta = Math.sin(Math.PI * t) * (d > -0.05 ? 1 : 0.15);
+  var theta = Math.atan2(z / bz, x / bx);
+  var fase = theta * 19 + (fbm2(x * 0.8 + 9, z * 0.8) - 0.5) * 3.4 + d * 1.5;
+  var dobra = (Math.sin(fase) + 0.38 * Math.sin(fase * 3 + 1.3)) / 1.38;
+  y += dobra * 0.088 * encosta;
+  y += Math.sin(theta * 47 + fbm2(x * 3, z * 3) * 5) * 0.013 * encosta;
+  var comp = Math.hypot(x, z) || 1, empurra = dobra * 0.055 * encosta;
+  var px = x + x / comp * empurra, pz = z + z / comp * empurra;
+
+  var topo = clamp(-d / 0.4, 0, 1);
+  y += (fbm2(x * 1.35 + 2, z * 1.35) - 0.5) * 0.075 * topo;
+  var linha = x * 0.62 + z * 0.78 + 0.28;                 /* vinco diagonal */
+  y += Math.exp(-linha * linha / 0.016) * 0.055 * topo;
+  var linha2 = linha - 0.62;
+  y += Math.exp(-linha2 * linha2 / 0.03) * 0.028 * topo;
+  y -= Math.exp(-((x + 0.5) * (x + 0.5) + (z - 0.2) * (z - 0.2)) / 0.5) * 0.04 * topo;
+
+  var acumula = clamp((d - 0.72) / 0.95, 0, 1);           /* pooling no chão */
+  y += Math.max(0, Math.sin(d * 10.5 - theta * 4 + fbm2(x * 1.6, z * 1.6) * 3.2)) *
+       0.036 * acumula * (1 - acumula * 0.35);
+  y += Math.sin(theta * 34 + d * 6) * 0.011 * acumula;
+  y = Math.max(y, 0.014 + acumula * 0.008);
+
+  var vale = clamp(0.5 - 0.5 * dobra, 0, 1);
+  var ao = clamp(1 - 0.4 * vale * encosta - 0.22 * acumula *
+                 clamp(0.5 - 0.5 * Math.sin(d * 10.5 - theta * 4), 0, 1), 0.42, 1);
+  return { p: [px, y, pz], ao: ao };
+}
+
+/* malha do tecido: grelha densa, normais e tangente (urdidura) por
+   diferenças finitas; a bainha elíptica roda -12 graus e é recortada
+   no fragmento, com bainha cosida desenhada no shader. */
+function malhaTecido() {
+  var NX = 220, NZ = 165, i, j;
+  var grelha = [], pos = [], nor = [], tan = [], uv = [], idx = [];
+  var cosR = Math.cos(-0.21), sinR = Math.sin(-0.21);
+  for (j = 0; j <= NZ; j++) for (i = 0; i <= NX; i++) {
+    var x = -3.25 + 6.5 * i / NX, z = -2.5 + 5.0 * j / NZ;
+    grelha.push(posicaoTecido(x, z));
+  }
+  function ponto(i, j) {
+    i = clamp(i, 0, NX); j = clamp(j, 0, NZ);
+    return grelha[j * (NX + 1) + i].p;
+  }
+  for (j = 0; j <= NZ; j++) for (i = 0; i <= NX; i++) {
+    var c = grelha[j * (NX + 1) + i];
+    var ex = ponto(i + 1, j), wx = ponto(i - 1, j);
+    var ez = ponto(i, j + 1), wz = ponto(i, j - 1);
+    var ux = [ex[0] - wx[0], ex[1] - wx[1], ex[2] - wx[2]];
+    var uz = [ez[0] - wz[0], ez[1] - wz[1], ez[2] - wz[2]];
+    var nx = uz[1] * ux[2] - uz[2] * ux[1],
+        ny = uz[2] * ux[0] - uz[0] * ux[2],
+        nz = uz[0] * ux[1] - uz[1] * ux[0];
+    var nl = Math.hypot(nx, ny, nz) || 1;
+    if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    var tl = Math.hypot(ux[0], ux[1], ux[2]) || 1;
+    var x2 = -3.25 + 6.5 * i / NX, z2 = -2.5 + 5.0 * j / NZ;
+    pos.push(c.p[0], c.p[1], c.p[2]);
+    nor.push(nx / nl, ny / nl, nz / nl);
+    tan.push(ux[0] / tl, ux[1] / tl, ux[2] / tl, c.ao);
+    var lx = (x2 + 0.25) * cosR - (z2 + 0.1) * sinR;
+    var lz = (x2 + 0.25) * sinR + (z2 + 0.1) * cosR;
+    uv.push(i / NX, j / NZ, lx / 3.05, lz / 2.28);
+  }
+  for (j = 0; j < NZ; j++) for (i = 0; i < NX; i++) {
+    var a = j * (NX + 1) + i, b = a + 1, c2 = a + NX + 1, d2 = c2 + 1;
+    idx.push(a, c2, b, b, c2, d2);
+  }
+  return { pos: pos, nor: nor, tan: tan, uv: uv, idx: idx };
+}
+
+/* ciclorama de estúdio: chão que curva para a parede sem costura */
+function malhaFundo() {
+  var perfil = [], s, i, j;
+  for (s = 0; s <= 8; s++) perfil.push([8 - 11 * s / 8, 0]);       /* z, y */
+  for (s = 1; s <= 14; s++) {
+    var a = s / 14 * Math.PI / 2;
+    perfil.push([-3.0 - 1.7 * Math.sin(a), 1.7 - 1.7 * Math.cos(a)]);
+  }
+  for (s = 1; s <= 6; s++) perfil.push([-4.7, 1.7 + 5.6 * s / 6]);
+  var NX = 28, pos = [], nor = [], tan = [], uv = [], idx = [];
+  for (j = 0; j < perfil.length; j++) for (i = 0; i <= NX; i++) {
+    var x = -14 + 28 * i / NX, z = perfil[j][0], y = perfil[j][1];
+    var ant = perfil[Math.max(0, j - 1)], seg = perfil[Math.min(perfil.length - 1, j + 1)];
+    var dz = seg[0] - ant[0], dy = seg[1] - ant[1], l = Math.hypot(dz, dy) || 1;
+    pos.push(x, y, z);
+    nor.push(0, -dz / l, dy / l);
+    tan.push(1, 0, 0, 1);
+    uv.push(x * 0.14, (z + y) * 0.14, 9, 9);
+  }
+  for (j = 0; j < perfil.length - 1; j++) for (i = 0; i < NX; i++) {
+    var a2 = j * (NX + 1) + i, b = a2 + 1, c = a2 + NX + 1, d = c + 1;
+    idx.push(a2, b, c, b, d, c);
+  }
+  return { pos: pos, nor: nor, tan: tan, uv: uv, idx: idx };
+}
+
+/* ---------- shaders ---------- */
+var VERT = [
+  "attribute vec3 aPos; attribute vec3 aNormal;",
+  "attribute vec4 aTangent; attribute vec4 aUv;",
+  "uniform mat4 uMVP; uniform mat4 uLuzMVP;",
+  "varying vec3 vPos; varying vec3 vNormal; varying vec4 vTangent;",
+  "varying vec4 vUv; varying vec4 vSombraPos;",
+  "void main() {",
+  "  vPos = aPos; vNormal = aNormal; vTangent = aTangent; vUv = aUv;",
+  "  vSombraPos = uLuzMVP * vec4(aPos, 1.0);",
+  "  gl_Position = uMVP * vec4(aPos, 1.0);",
+  "}"
+].join("\n");
+
+var VERT_SOMBRA = [
+  "attribute vec3 aPos; attribute vec4 aUv;",
+  "uniform mat4 uLuzMVP; varying vec2 vLocal;",
+  "void main() { vLocal = aUv.zw;",
+  "  gl_Position = uLuzMVP * vec4(aPos, 1.0); }"
+].join("\n");
+
+var FRAG_SOMBRA = [
+  "precision highp float; varying vec2 vLocal;",
+  "vec4 empacota(float v) {",
+  "  vec4 e = fract(vec4(1.0, 255.0, 65025.0, 16581375.0) * v);",
+  "  e -= e.yzww * vec4(1.0/255.0, 1.0/255.0, 1.0/255.0, 0.0);",
+  "  return e; }",
+  "void main() {",
+  "  float r = length(vLocal);",
+  "  float ang = atan(vLocal.y, vLocal.x);",
+  "  float desfia = (fract(sin(floor(ang * 140.0)) * 43758.5) - 0.5) * 0.006;",
+  "  if (r > 1.0 + desfia) discard;",
+  "  gl_FragColor = empacota(gl_FragCoord.z);",
+  "}"
+].join("\n");
+
+var FRAG = [
+  "precision highp float;",
+  "varying vec3 vPos; varying vec3 vNormal; varying vec4 vTangent;",
+  "varying vec4 vUv; varying vec4 vSombraPos;",
+  "uniform vec3 uCamPos; uniform vec3 uLightPos; uniform vec3 uLightColor;",
+  "uniform vec3 uEnvTint; uniform float uExposure; uniform float uTime;",
+  "uniform float uMode; uniform float uRoughnessScale; uniform vec2 uRes;",
+  "uniform sampler2D uShadowMap;",
+  "",
+  "float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }",
+  "float ruido(vec2 p) {",
+  "  vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);",
+  "  return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),",
+  "             mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y); }",
+  "float fbm(vec2 p) {",
+  "  return ruido(p) * 0.55 + ruido(p * 2.13 + 5.2) * 0.28 +",
+  "         ruido(p * 4.41 + 9.1) * 0.17; }",
+  "",
+  "/* ambiente procedural com cards: janela quente à esquerda (borda",
+  "   definida no reflexo), faixa fria à direita, tecto suave */",
+  "vec3 envCards(vec3 dir, float aspereza) {",
+  "  vec3 ceu = vec3(0.34, 0.36, 0.40), chao = vec3(0.10, 0.085, 0.07);",
+  "  vec3 cor = mix(chao, ceu, smoothstep(-0.55, 0.75, dir.y));",
+  "  vec3 janela = normalize(uLightPos);",
+  "  float dj = max(dot(dir, janela), 0.0);",
+  "  float card = pow(dj, mix(26.0, 3.0, aspereza)) * mix(2.6, 0.55, aspereza)",
+  "             + pow(dj, 3.0) * 0.30;",
+  "  cor += uLightColor * card * 0.55;",
+  "  float faixa = pow(max(dot(dir, normalize(vec3(0.82, 0.22, -0.25))), 0.0),",
+  "                    mix(34.0, 5.0, aspereza));",
+  "  cor += vec3(0.45, 0.55, 0.72) * faixa * mix(0.7, 0.16, aspereza);",
+  "  cor += vec3(0.9, 0.85, 0.78) * pow(max(dir.y, 0.0), 6.0) * 0.16;",
+  "  return cor * uEnvTint;",
+  "}",
+  "",
+  "/* luz que atravessa a janela: retângulo com caixilhos projectado",
+  "   na direcção da luz; fora dele sobra só o derrame do dia */",
+  "float goboJanela(vec3 p, vec3 L) {",
+  "  vec3 dir = normalize(cross(vec3(0.0, 1.0, 0.0), L));",
+  "  vec3 cima = cross(L, dir);",
+  "  vec2 q = vec2(dot(p, dir), dot(p, cima));",
+  "  vec2 centro = vec2(0.35, 1.05), meia = vec2(2.75, 2.35);",
+  "  vec2 dentro = (1.0 - smoothstep(meia - vec2(0.55), meia, abs(q - centro)));",
+  "  float rect = dentro.x * dentro.y;",
+  "  float barraV = min(min(abs(q.x + 0.55), abs(q.x - 0.35)), abs(q.x - 1.25));",
+  "  float barraH = abs(q.y - 1.05);",
+  "  float caixilho = smoothstep(0.045, 0.13, min(barraV, barraH));",
+  "  return mix(0.20, 0.30 + 0.70 * caixilho, rect);",
+  "}",
+  "",
+  "float desempacota(vec4 e) {",
+  "  return dot(e, vec4(1.0, 1.0/255.0, 1.0/65025.0, 1.0/16581375.0)); }",
+  "float sombraPCF(float inclinacao) {",
+  "  vec3 proj = vSombraPos.xyz / vSombraPos.w * 0.5 + 0.5;",
+  "  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 ||",
+  "      proj.z > 1.0) return 1.0;",
+  "  float vies = 0.0016 + 0.004 * inclinacao;",
+  "  float soma = 0.0; float texel = 1.0 / 1024.0;",
+  "  for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++) {",
+  "    float prof = desempacota(texture2D(uShadowMap,",
+  "                   proj.xy + vec2(float(i), float(j)) * texel * 1.6));",
+  "    soma += (proj.z - vies <= prof) ? 1.0 : 0.0;",
+  "  }",
+  "  return soma / 9.0;",
+  "}",
+  "",
+  "/* GGX anisotrópico: alphaWarp ao longo da fibra, alphaWeft através",
+  "   dela — o highlight estica em faixa, como no cetim a sério */",
+  "float ggxAniso(vec3 N, vec3 T, vec3 B, vec3 H, float aT, float aB) {",
+  "  float ht = dot(H, T), hb = dot(H, B), hn = max(dot(H, N), 0.0);",
+  "  float d = (ht * ht) / (aT * aT) + (hb * hb) / (aB * aB) + hn * hn;",
+  "  return 1.0 / (3.14159 * aT * aB * d * d);",
+  "}",
+  "float smithAniso(vec3 N, vec3 T, vec3 B, vec3 V, vec3 L,",
+  "                 float aT, float aB) {",
+  "  float lv = smithLambda(N, T, B, V, aT, aB);",
+  "  float ll = smithLambda(N, T, B, L, aT, aB);",
+  "  return 1.0 / (1.0 + lv + ll);",
+  "}",
+  "vec3 aces(vec3 x) {",
+  "  return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14),",
+  "               0.0, 1.0); }",
+  "",
+  "void main() {",
+  "  vec3 V = normalize(uCamPos - vPos);",
+  "  vec3 L = normalize(uLightPos);",
+  "  vec3 H = normalize(V + L);",
+  "  float distCam = length(uCamPos - vPos);",
+  "  vec3 albedo; float aT; float aB; float F0; float ao = vTangent.w;",
+  "  vec3 N = normalize(vNormal);",
+  "  vec3 T = normalize(vTangent.xyz - N * dot(N, vTangent.xyz));",
+  "  float sheenForca = 0.0; vec3 sheenCor = vec3(0.0);",
+  "  float translucidez = 0.0;",
+  "",
+  "  if (uMode < 0.5) {",
+  "    /* ---- cetim de seda ---- */",
+  "    float r = length(vUv.zw);",
+  "    float ang = atan(vUv.w, vUv.z);",
+  "    float desfia = (hash(vec2(floor(ang * 140.0), 7.0)) - 0.5) * 0.006;",
+  "    if (r > 1.0 + desfia) discard;",
+  "    bool verso = !gl_FrontFacing;",
+  "    if (verso) N = -N;",
+  "    vec3 B0 = normalize(cross(N, T));",
+  "    /* trama: fios de urdidura e trama cruzados, some ao longe */",
+  "    float tramaFade = (1.0 - smoothstep(5.0, 11.0, distCam));",
+  "    N = normalize(N + (T * sin(vUv.y * 5650.0) +",
+  "                       B0 * sin(vUv.x * 5650.0)) * 0.028 * tramaFade);",
+  "    /* fibras e slubs: riscas longas ao longo da urdidura */",
+  "    float fibra = ruido(vec2(vUv.x * 22.0, vUv.y * 620.0));",
+  "    float slub = smoothstep(0.72, 0.96, ruido(vec2(vUv.y * 165.0, 3.7)));",
+  "    float tingimento = fbm(vUv.xy * vec2(5.0, 4.0));",
+  "    albedo = vec3(0.62, 0.50, 0.36);            /* champanhe, linear */",
+  "    albedo *= 0.90 + 0.17 * tingimento;",
+  "    albedo *= 0.96 + 0.07 * fibra - 0.05 * slub;",
+  "    if (verso) albedo = mix(albedo, vec3(0.55, 0.46, 0.35), 0.55);",
+  "    /* bainha cosida: faixa escura e ponto a ponto junto à orla */",
+  "    float bainha = smoothstep(0.962, 0.985, r);",
+  "    albedo *= 1.0 - 0.16 * bainha;",
+  "    float ponto = step(0.45, fract(ang * 72.0));",
+  "    float costura = (1.0 - smoothstep(0.0015, 0.0045, abs(r - 0.972))) * ponto;",
+  "    albedo *= 1.0 - 0.38 * costura;",
+  "    albedo *= 1.0 - 0.25 * smoothstep(0.992, 1.0, r);",
+  "    float aspVar = (fibra - 0.5) * 0.10 + slub * 0.13 +",
+  "                   (tingimento - 0.5) * 0.05;",
+  "    float base = (verso ? 0.55 : 0.34) * uRoughnessScale + aspVar;",
+  "    aT = clamp(base * 0.34, 0.045, 0.6);        /* alphaWarp */",
+  "    aB = clamp(base * 1.28, 0.12, 0.85);        /* alphaWeft */",
+  "    F0 = 0.04;",
+  "    sheenForca = verso ? 0.85 : 0.5;",
+  "    sheenCor = vec3(0.95, 0.82, 0.64);",
+  "    translucidez = verso ? 0.5 : 0.85;",
+  "  } else {",
+  "    /* ---- ciclorama de reboco escuro ---- */",
+  "    float grao = fbm(vPos.xz * 2.6 + vPos.y * 1.7);",
+  "    float mancha = fbm(vPos.xy * 0.35 + 4.0);",
+  "    albedo = vec3(0.105, 0.09, 0.078) * (0.82 + 0.36 * grao) *",
+  "             (0.85 + 0.3 * mancha);",
+  "    float asp = 0.52 + 0.3 * grao;",
+  "    aT = asp * asp; aB = aT; F0 = 0.03;",
+  "    /* sombra de contacto: o tecido pousa, não flutua */",
+  "    vec2 rel = vec2((vPos.x + 0.25) / 3.3, (vPos.z + 0.1) / 2.55);",
+  "    float contacto = exp(-dot(rel, rel) * 1.35);",
+  "    ao *= 1.0 - 0.52 * contacto * (1.0 - smoothstep(0.05, 0.6, vPos.y));",
+  "  }",
+  "",
+  "  vec3 B = normalize(cross(N, T));",
+  "  float NdotL = dot(N, L);",
+  "  float NdotV = max(dot(N, V), 0.0);",
+  "  float gobo = goboJanela(vPos, L);",
+  "  float sombra = sombraPCF(1.0 - clamp(NdotL, 0.0, 1.0));",
+  "  vec3 luzDireta = uLightColor * gobo * sombra;",
+  "",
+  "  /* difuso com wrap: a seda espalha a luz para lá do terminador */",
+  "  float wrap = (uMode < 0.5) ? 0.45 : 0.08;",
+  "  float difuso = pow(clamp((NdotL + wrap) / (1.0 + wrap), 0.0, 1.0), 1.4);",
+  "  vec3 cor = albedo * difuso * luzDireta;",
+  "",
+  "  /* especular anisotrópico directo */",
+  "  float D = ggxAniso(N, T, B, H, aT, aB);",
+  "  float G = smithAniso(N, T, B, V, L, aT, aB);",
+  "  float fres = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);",
+  "  float espec = D * G * fres /",
+  "                max(4.0 * NdotV * max(NdotL, 0.0), 0.001);",
+  "  cor += luzDireta * espec * max(NdotL, 0.0) *",
+  "         ((uMode < 0.5) ? vec3(1.0, 0.94, 0.85) : vec3(1.0));",
+  "",
+  "  /* sheen de tecido: halo retrorreflectido nas bordas das dobras */",
+  "  if (sheenForca > 0.0) {",
+  "    float sinH = sqrt(max(1.0 - dot(N, H) * dot(N, H), 0.0));",
+  "    float sheen = pow(sinH, 3.0) * clamp(NdotL, 0.0, 1.0) * sheenForca;",
+  "    cor += sheenCor * sheen * luzDireta * 0.35;",
+  "    cor += sheenCor * pow(1.0 - NdotV, 3.0) *",
+  "           envCards(N, 0.9) * 0.30 * sheenForca;",
+  "  }",
+  "",
+  "  /* translucidez: a janela atravessa a seda fina das cristas */",
+  "  if (translucidez > 0.0) {",
+  "    float contra = pow(max(dot(V, -L), 0.0), 5.0);",
+  "    float fina = 0.35 + 0.65 * pow(1.0 - abs(NdotL), 2.0);",
+  "    cor += albedo * uLightColor * gobo * contra * fina *",
+  "           translucidez * 0.55;",
+  "  }",
+  "",
+  "  /* ambiente: difuso dos cards + reflexo especular com borda */",
+  "  cor += albedo * envCards(N, 1.0) * 0.85;",
+  "  vec3 R = reflect(-V, N);",
+  "  float fresV = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);",
+  "  float aspEnv = clamp(sqrt(aT * aB) * 1.6, 0.05, 1.0);",
+  "  cor += envCards(R, aspEnv) * fresV * ((uMode < 0.5) ? 1.5 : 0.8);",
+  "",
+  "  cor *= ao;",
+  "  cor = aces(cor * uExposure);",
+  "  cor = pow(cor, vec3(1.0 / 2.2));",
+  "  vec2 q = gl_FragCoord.xy / uRes - 0.5;",
+  "  cor *= 1.0 - 0.34 * dot(q, q) * 1.6;                 /* vinheta */",
+  "  cor += (hash(gl_FragCoord.xy + fract(uTime) * 91.0) - 0.5) * 0.012;",
+  "  gl_FragColor = vec4(cor, 1.0);",
+  "}"
+].join("\n");
+
+function compila(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function programa(vs, fs) {
+  var p = gl.createProgram();
+  gl.attachShader(p, compila(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compila(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error(gl.getProgramInfoLog(p));
+  var loc = {}, i, n;
+  n = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (i = 0; i < n; i++) { var a = gl.getActiveAttrib(p, i); loc[a.name] = gl.getAttribLocation(p, a.name); }
+  n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (i = 0; i < n; i++) { var u = gl.getActiveUniform(p, i); loc[u.name] = gl.getUniformLocation(p, u.name); }
+  return { prog: p, loc: loc };
+}
+
+/* GLSL exige declaração antes do uso: monta-se o fragmento com a
+   função auxiliar primeiro, sem mexer no resto do shader. */
+var FRAG_FINAL = FRAG.replace(
+  "float smithAniso",
+  "float smithLambda(vec3 N, vec3 T, vec3 B, vec3 W, float aT, float aB) {\n" +
+  "  float wn = max(dot(W, N), 0.001);\n" +
+  "  float a2 = (aT * dot(W, T)) * (aT * dot(W, T)) +\n" +
+  "             (aB * dot(W, B)) * (aB * dot(W, B));\n" +
+  "  return 0.5 * (-1.0 + sqrt(1.0 + a2 / (wn * wn)));\n" +
+  "}\nfloat smithAniso");
+
+var progCena = programa(VERT, FRAG_FINAL);
+var progSombra = programa(VERT_SOMBRA, FRAG_SOMBRA);
+
+function sobeMalha(malha) {
+  function buffer(dados, alvo) {
+    var b = gl.createBuffer();
+    gl.bindBuffer(alvo, b);
+    gl.bufferData(alvo, dados, gl.STATIC_DRAW);
+    return b;
+  }
+  return {
+    pos: buffer(new Float32Array(malha.pos), gl.ARRAY_BUFFER),
+    nor: buffer(new Float32Array(malha.nor), gl.ARRAY_BUFFER),
+    tan: buffer(new Float32Array(malha.tan), gl.ARRAY_BUFFER),
+    uv: buffer(new Float32Array(malha.uv), gl.ARRAY_BUFFER),
+    idx: buffer(new Uint16Array(malha.idx), gl.ELEMENT_ARRAY_BUFFER),
+    total: malha.idx.length
+  };
+}
+var tecido = sobeMalha(malhaTecido());
+var fundo = sobeMalha(malhaFundo());
+
+/* mapa de sombras 1024 com profundidade empacotada em RGBA */
+var sombraTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, sombraTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, 1024, 0, gl.RGBA,
+              gl.UNSIGNED_BYTE, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+var sombraFBO = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, sombraFBO);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+                        gl.TEXTURE_2D, sombraTex, 0);
+var sombraProf = gl.createRenderbuffer();
+gl.bindRenderbuffer(gl.RENDERBUFFER, sombraProf);
+gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 1024, 1024);
+gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT,
+                           gl.RENDERBUFFER, sombraProf);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+/* ---------- luz da janela: presets que deslizam uns para os outros ---------- */
+var PRESETS = {
+  manha: { pos: [-4.6, 4.4, 3.0], cor: [3.1, 2.65, 2.05],
+           env: [0.85, 0.88, 0.95], exposicao: 1.12 },
+  tarde: { pos: [-5.4, 1.9, 1.1], cor: [3.4, 1.75, 0.95],
+           env: [0.8, 0.72, 0.68], exposicao: 1.05 },
+  fria:  { pos: [-3.8, 5.2, 3.6], cor: [1.9, 2.25, 2.9],
+           env: [0.78, 0.86, 1.0], exposicao: 1.08 }
+};
+function copiaPreset(p) {
+  return { pos: p.pos.slice(), cor: p.cor.slice(), env: p.env.slice(),
+           exposicao: p.exposicao };
+}
+var luzAtual = copiaPreset(PRESETS.manha);
+var luzAlvo = copiaPreset(PRESETS.manha);
+var botoes = document.querySelectorAll("[data-luz]");
+botoes.forEach(function (b) {
+  b.addEventListener("click", function () {
+    luzAlvo = copiaPreset(PRESETS[b.getAttribute("data-luz")]);
+    botoes.forEach(function (o) { o.setAttribute("aria-pressed", "false"); });
+    b.setAttribute("aria-pressed", "true");
+    if (reduzMovimento) luzAtual = copiaPreset(luzAlvo);
+  });
+});
+var aspereza = 1.0;
+document.getElementById("aspereza").addEventListener("input", function (e) {
+  aspereza = e.target.value / 100;
+});
+
+/* ---------- câmara: órbita lenta, arrastar, roda, pinça ---------- */
+var azimute = 0.32, elevacao = 0.44, raio = 7.4;
+var velAz = 0, velEl = 0, ultimoToque = -10, arrastando = false;
+var ponteiros = new Map(), distPinca = 0;
+canvas.addEventListener("pointerdown", function (e) {
+  canvas.setPointerCapture(e.pointerId);
+  ponteiros.set(e.pointerId, [e.clientX, e.clientY]);
+  arrastando = true; velAz = velEl = 0;
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!ponteiros.has(e.pointerId)) return;
+  var ant = ponteiros.get(e.pointerId);
+  ponteiros.set(e.pointerId, [e.clientX, e.clientY]);
+  if (ponteiros.size === 1) {
+    var dAz = -(e.clientX - ant[0]) * 0.005;
+    var dEl = (e.clientY - ant[1]) * 0.004;
+    azimute = clamp(azimute + dAz, -1.15, 1.15);
+    elevacao = clamp(elevacao + dEl, 0.12, 1.15);
+    velAz = dAz; velEl = dEl;
+  } else if (ponteiros.size === 2) {
+    var pts = Array.from(ponteiros.values());
+    var d = Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]);
+    if (distPinca > 0) raio = clamp(raio * distPinca / d, 4.2, 11);
+    distPinca = d;
+  }
+  ultimoToque = performance.now() / 1000;
+});
+function solta(e) {
+  ponteiros.delete(e.pointerId);
+  if (ponteiros.size < 2) distPinca = 0;
+  if (ponteiros.size === 0) arrastando = false;
+  ultimoToque = performance.now() / 1000;
+}
+canvas.addEventListener("pointerup", solta);
+canvas.addEventListener("pointercancel", solta);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  raio = clamp(raio * (1 + Math.sign(e.deltaY) * 0.08), 4.2, 11);
+  ultimoToque = performance.now() / 1000;
+}, { passive: false });
+
+function redimensiona() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(canvas.clientWidth * dpr);
+  canvas.height = Math.round(canvas.clientHeight * dpr);
+}
+window.addEventListener("resize", redimensiona);
+redimensiona();
+
+function ligaAtributos(prog, malha) {
+  var L = prog.loc;
+  function liga(nome, buf, tam) {
+    if (L[nome] === undefined || L[nome] < 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(L[nome]);
+    gl.vertexAttribPointer(L[nome], tam, gl.FLOAT, false, 0, 0);
+  }
+  liga("aPos", malha.pos, 3);
+  liga("aNormal", malha.nor, 3);
+  liga("aTangent", malha.tan, 4);
+  liga("aUv", malha.uv, 4);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, malha.idx);
+}
+
+var inicio = performance.now();
+function desenha(agoraMs) {
+  requestAnimationFrame(desenha);
+  if (document.hidden) return;
+  var agora = (agoraMs - inicio) / 1000;
+  var relogio = performance.now() / 1000;
+
+  if (!arrastando && (Math.abs(velAz) > 0.0002 || Math.abs(velEl) > 0.0002)) {
+    azimute = clamp(azimute + velAz, -1.15, 1.15);
+    elevacao = clamp(elevacao + velEl, 0.12, 1.15);
+    velAz *= 0.92; velEl *= 0.92;
+  }
+  var deriva = (!reduzMovimento && !arrastando && relogio - ultimoToque > 3.5)
+    ? Math.sin(agora * 0.09) * 0.42 : 0;
+  var az = azimute + deriva;
+
+  var k = reduzMovimento ? 1 : 0.045;
+  ["pos", "cor", "env"].forEach(function (campo) {
+    for (var i = 0; i < 3; i++)
+      luzAtual[campo][i] = lerp(luzAtual[campo][i], luzAlvo[campo][i], k);
+  });
+  luzAtual.exposicao = lerp(luzAtual.exposicao, luzAlvo.exposicao, k);
+
+  var alvo = [0, 0.72, 0];
+  var olho = [
+    alvo[0] + raio * Math.cos(elevacao) * Math.sin(az),
+    alvo[1] + raio * Math.sin(elevacao),
+    alvo[2] + raio * Math.cos(elevacao) * Math.cos(az)
+  ];
+  var vista = olhar(olho, alvo, [0, 1, 0]);
+  var proj = perspectiva(0.66, canvas.width / canvas.height, 0.1, 60);
+  var mvp = multiplicar(proj, vista);
+
+  var luzOlho = [luzAtual.pos[0] * 2.4, luzAtual.pos[1] * 2.4,
+                 luzAtual.pos[2] * 2.4];
+  var luzMVP = multiplicar(orto(-5.2, 5.2, -5.2, 5.2, 1, 30),
+                           olhar(luzOlho, [0, 0.4, 0], [0, 1, 0]));
+
+  /* passagem de sombra: só o tecido projecta */
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sombraFBO);
+  gl.viewport(0, 0, 1024, 1024);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(1, 1, 1, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(progSombra.prog);
+  gl.uniformMatrix4fv(progSombra.loc.uLuzMVP, false, luzMVP);
+  ligaAtributos(progSombra, tecido);
+  gl.drawElements(gl.TRIANGLES, tecido.total, gl.UNSIGNED_SHORT, 0);
+
+  /* passagem principal */
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.055, 0.043, 0.035, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(progCena.prog);
+  var L = progCena.loc;
+  gl.uniformMatrix4fv(L.uMVP, false, mvp);
+  gl.uniformMatrix4fv(L.uLuzMVP, false, luzMVP);
+  gl.uniform3fv(L.uCamPos, olho);
+  gl.uniform3fv(L.uLightPos, luzAtual.pos);
+  gl.uniform3fv(L.uLightColor, luzAtual.cor);
+  gl.uniform3fv(L.uEnvTint, luzAtual.env);
+  gl.uniform1f(L.uExposure, luzAtual.exposicao);
+  gl.uniform1f(L.uTime, reduzMovimento ? 0 : agora);
+  gl.uniform1f(L.uRoughnessScale, aspereza);
+  gl.uniform2f(L.uRes, canvas.width, canvas.height);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sombraTex);
+  gl.uniform1i(L.uShadowMap, 0);
+
+  gl.disable(gl.CULL_FACE);
+  gl.uniform1f(L.uMode, 1);
+  ligaAtributos(progCena, fundo);
+  gl.drawElements(gl.TRIANGLES, fundo.total, gl.UNSIGNED_SHORT, 0);
+
+  gl.uniform1f(L.uMode, 0);
+  ligaAtributos(progCena, tecido);
+  gl.drawElements(gl.TRIANGLES, tecido.total, gl.UNSIGNED_SHORT, 0);
+}
+requestAnimationFrame(desenha);
+</script>
+</body>
+</html>

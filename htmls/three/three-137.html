@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clareira na neblina — veado entre pinheiros</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #10281f; color: #f2ecdc;
+    display: flex; flex-direction: column; min-height: 100dvh;
+  }
+  header {
+    background: #14352a; padding: 14px 20px 12px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px;
+    border-bottom: 3px solid #d9a441;
+  }
+  header h1 { margin: 0; font-size: clamp(20px, 3.4vw, 30px); letter-spacing: .01em; }
+  header p { margin: 0; font-size: 14px; color: #cfe0d2; }
+  main { flex: 1; display: flex; min-height: 0; }
+  canvas {
+    flex: 1; display: block; width: 100%; min-height: 320px;
+    touch-action: none; cursor: grab; background: #d8e4d2;
+  }
+  canvas:active { cursor: grabbing; }
+  canvas:focus-visible, button:focus-visible {
+    outline: 3px solid #d9a441; outline-offset: 2px;
+  }
+  footer {
+    background: #14352a; padding: 12px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    border-top: 3px solid #d9a441;
+  }
+  button {
+    font: inherit; font-size: 15px; font-weight: 600;
+    background: #d9a441; color: #241a05; border: 0; border-radius: 10px;
+    padding: 10px 16px; cursor: pointer;
+  }
+  button:hover { background: #e8b856; }
+  button.secundario { background: #24503f; color: #f2ecdc; }
+  button.secundario:hover { background: #2e6350; }
+  #estado { font-size: 14px; color: #cfe0d2; }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Clareira na neblina</h1>
+  <p>Arraste para olhar em volta do veado. Setas do teclado também giram.</p>
+</header>
+<main>
+  <canvas id="cena" tabindex="0" role="img"
+    aria-label="Cena 3D em WebGL: um veado de galhada numa clareira de pinheiros altos com neblina clara ao amanhecer"></canvas>
+</main>
+<footer>
+  <button id="btnNeblina" type="button">Neblina densa</button>
+  <button id="btnChamar" type="button" class="secundario">Chamar o veado</button>
+  <span id="estado" aria-live="polite">O veado pasta tranquilo entre os pinheiros.</span>
+</footer>
+<script>
+"use strict";
+/* Floresta de pinheiros com neblina e um veado, WebGL puro.
+   Os pinheiros usam instâncias: uma malha só,
+   desenhada muitas vezes com deslocamento/escala/tom por instância. */
+const canvas = document.getElementById("cena");
+const btnNeblina = document.getElementById("btnNeblina");
+const btnChamar = document.getElementById("btnChamar");
+const estado = document.getElementById("estado");
+const gl = canvas.getContext("webgl2", { antialias: true });
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let azimute = 0.32;            // ângulo horizontal da câmera (rad)
+let elevacao = 0.10;           // ângulo vertical da câmera (rad)
+let distanciaCamera = 11;      // recalculada no resize conforme o aspecto
+let densidadeNeblina = 0.042;  // neblina atual (suavizada)
+let alvoNeblina = 0.042;       // neblina pedida pelo botão
+let neblinaDensa = false;
+let giroCabeca = -0.30;        // rotação Y da cabeça do veado
+let chamandoAte = 0;           // instante (ms) até quando ele olha pra câmera
+let arrastando = false;
+let ultimoX = 0, ultimoY = 0;
+let tempoAnterior = performance.now();
+let tempoCena = 0;             // relógio da animação (s), congela sem movimento
+
+/* ---------- matrizes 4x4 (column-major, como o WebGL espera) ---------- */
+function identidade() { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]); }
+function multiplicar(a, b) {
+  const r = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[k * 4 + l] * b[c * 4 + k];
+    r[c * 4 + l] = s;
+  }
+  return r;
+}
+function compor() {
+  let r = identidade();
+  for (const m of arguments) r = multiplicar(r, m);
+  return r;
+}
+function translacao(x, y, z) { const m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function escalaMatriz(x, y, z) { const m = identidade(); m[0] = x; m[5] = y; m[10] = z; return m; }
+function rotacaoX(a) { const c = Math.cos(a), s = Math.sin(a);
+  return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); }
+function rotacaoY(a) { const c = Math.cos(a), s = Math.sin(a);
+  return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); }
+function rotacaoZ(a) { const c = Math.cos(a), s = Math.sin(a);
+  return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]); }
+function matrizPerspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / aspecto; m[5] = f;
+  m[10] = (longe + perto) / (perto - longe); m[11] = -1;
+  m[14] = 2 * longe * perto / (perto - longe);
+  return m;
+}
+function matrizOlhar(olho, alvo) {
+  const z = normalizar([olho[0]-alvo[0], olho[1]-alvo[1], olho[2]-alvo[2]]);
+  const x = normalizar(cruzar([0, 1, 0], z));
+  const y = cruzar(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,  x[1], y[1], z[1], 0,  x[2], y[2], z[2], 0,
+    -dot(x, olho), -dot(y, olho), -dot(z, olho), 1]);
+}
+function cruzar(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function dot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function normalizar(v) { const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0]/l, v[1]/l, v[2]/l]; }
+function aplicarPonto(m, p) {
+  return [m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12],
+          m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13],
+          m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]];
+}
+
+/* ---------- construção de malhas (triângulos soltos, flat shading) ---------- */
+function novaLista() { return { pos: [], nor: [], cor: [] }; }
+function corHex(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+function adicionarTriangulo(lista, a, b, c, cor) {
+  const u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]];
+  const v = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+  const n = normalizar(cruzar(u, v));
+  for (const p of [a, b, c]) { lista.pos.push(p[0], p[1], p[2]); lista.nor.push(n[0], n[1], n[2]); }
+  for (let i = 0; i < 3; i++) lista.cor.push(cor[0], cor[1], cor[2]);
+}
+function adicionarCaixa(lista, larg, alt, prof, cor, matriz) {
+  const x = larg/2, y = alt/2, z = prof/2;
+  const v = [[-x,-y,-z],[x,-y,-z],[x,y,-z],[-x,y,-z],[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]]
+    .map(p => aplicarPonto(matriz, p));
+  const faces = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],
+                 [2,3,7],[2,7,6],[1,2,6],[1,6,5],[3,0,4],[3,4,7]];
+  for (const f of faces) adicionarTriangulo(lista, v[f[0]], v[f[1]], v[f[2]], cor);
+}
+function adicionarCilindro(lista, rTopo, rBase, altura, segmentos, cor, matriz) {
+  for (let i = 0; i < segmentos; i++) {
+    const a0 = i / segmentos * Math.PI * 2, a1 = (i + 1) / segmentos * Math.PI * 2;
+    const b0 = aplicarPonto(matriz, [Math.cos(a0)*rBase, 0, Math.sin(a0)*rBase]);
+    const b1 = aplicarPonto(matriz, [Math.cos(a1)*rBase, 0, Math.sin(a1)*rBase]);
+    const t0 = aplicarPonto(matriz, [Math.cos(a0)*rTopo, altura, Math.sin(a0)*rTopo]);
+    const t1 = aplicarPonto(matriz, [Math.cos(a1)*rTopo, altura, Math.sin(a1)*rTopo]);
+    adicionarTriangulo(lista, b0, b1, t1, cor);
+    adicionarTriangulo(lista, b0, t1, t0, cor);
+    const centroBase = aplicarPonto(matriz, [0, 0, 0]);
+    const centroTopo = aplicarPonto(matriz, [0, altura, 0]);
+    adicionarTriangulo(lista, centroBase, b1, b0, cor);
+    if (rTopo > 0.001) adicionarTriangulo(lista, centroTopo, t0, t1, cor);
+  }
+}
+function adicionarCilindroEntre(lista, a, b, rBase, rTopo, segmentos, cor) {
+  const eixoY = [b[0]-a[0], b[1]-a[1], b[2]-a[2]];
+  const ref = Math.abs(normalizar(eixoY)[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const eixoX = normalizar(cruzar(ref, eixoY));
+  const eixoZ = normalizar(cruzar(eixoX, eixoY));
+  const matriz = new Float32Array([
+    eixoX[0], eixoX[1], eixoX[2], 0,
+    eixoY[0], eixoY[1], eixoY[2], 0,
+    eixoZ[0], eixoZ[1], eixoZ[2], 0,
+    a[0], a[1], a[2], 1]);
+  adicionarCilindro(lista, rTopo, rBase, 1, segmentos, cor, matriz);
+}
+function adicionarEsfera(lista, rx, ry, rz, segmentos, aneis, cor, matriz) {
+  const ponto = (i, j) => {
+    const teta = i / segmentos * Math.PI * 2, phi = j / aneis * Math.PI;
+    return aplicarPonto(matriz, [
+      Math.sin(phi) * Math.cos(teta) * rx,
+      Math.cos(phi) * ry,
+      Math.sin(phi) * Math.sin(teta) * rz]);
+  };
+  for (let i = 0; i < segmentos; i++) for (let j = 0; j < aneis; j++) {
+    const a = ponto(i, j), b = ponto(i + 1, j), c = ponto(i + 1, j + 1), d = ponto(i, j + 1);
+    adicionarTriangulo(lista, a, b, c, cor);
+    adicionarTriangulo(lista, a, c, d, cor);
+  }
+}
+function adicionarDisco(lista, raio, segmentos, corCentro, corBorda, matriz) {
+  const centro = aplicarPonto(matriz, [0, 0, 0]);
+  for (let i = 0; i < segmentos; i++) {
+    const a0 = i / segmentos * Math.PI * 2, a1 = (i + 1) / segmentos * Math.PI * 2;
+    const p0 = aplicarPonto(matriz, [Math.cos(a0)*raio, 0, Math.sin(a0)*raio]);
+    const p1 = aplicarPonto(matriz, [Math.cos(a1)*raio, 0, Math.sin(a1)*raio]);
+    const u = [p0[0]-centro[0], 0, p0[2]-centro[2]];
+    const v = [p1[0]-centro[0], 0, p1[2]-centro[2]];
+    const n = normalizar(cruzar(u, v));
+    lista.pos.push(centro[0], centro[1], centro[2], p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+    for (let k = 0; k < 3; k++) lista.nor.push(n[0], n[1], n[2]);
+    lista.cor.push(corCentro[0], corCentro[1], corCentro[2],
+                   corBorda[0], corBorda[1], corBorda[2],
+                   corBorda[0], corBorda[1], corBorda[2]);
+  }
+}
+
+/* ---------- cena: pinheiro (instanciado), chão, pedras, veado ---------- */
+function montarPinheiro() {
+  const l = novaLista();
+  adicionarCilindro(l, 0.13, 0.20, 1.1, 7, corHex("#5b4028"), translacao(0, 0, 0));
+  adicionarCilindro(l, 0.02, 1.35, 2.3, 9, corHex("#175c38"), translacao(0, 0.9, 0));
+  adicionarCilindro(l, 0.02, 1.05, 2.0, 9, corHex("#1f6f42"), translacao(0, 2.1, 0));
+  adicionarCilindro(l, 0.01, 0.72, 1.7, 8, corHex("#2a8452"), translacao(0, 3.2, 0));
+  return l;
+}
+function montarChao() {
+  const l = novaLista();
+  adicionarDisco(l, 34, 40, corHex("#86a860"), corHex("#3d6248"), translacao(0, 0, 0));
+  adicionarDisco(l, 3.4, 28, corHex("#9db873"), corHex("#86a860"), translacao(0, 0.02, 0));
+  return l;
+}
+function montarPedras() {
+  const l = novaLista();
+  const pedras = [[-2.6, 1.9, 0.42], [2.9, 1.4, 0.34], [-3.4, -1.2, 0.55],
+                  [3.6, -2.0, 0.48], [1.8, 3.1, 0.28]];
+  for (const [x, z, r] of pedras)
+    adicionarEsfera(l, r, r * 0.55, r * 0.8, 8, 5, corHex("#8b958c"),
+      compor(translacao(x, r * 0.28, z), rotacaoY(x * 1.7)));
+  return l;
+}
+function montarCorpoVeado() {
+  const l = novaLista();
+  const pelo = corHex("#a0663a"), peloClaro = corHex("#c98d54"), creme = corHex("#ecd9b8");
+  adicionarEsfera(l, 1.02, 0.53, 0.47, 12, 8, pelo, translacao(0, 1.52, 0));
+  adicionarEsfera(l, 0.82, 0.42, 0.40, 12, 8, creme, translacao(0.02, 1.34, 0));
+  adicionarEsfera(l, 0.52, 0.50, 0.46, 10, 8, pelo, translacao(-0.72, 1.56, 0));
+  adicionarCilindroEntre(l, [0.72, 1.62, 0], [1.28, 2.38, 0], 0.34, 0.24, 9, pelo);
+  adicionarEsfera(l, 0.30, 0.34, 0.28, 10, 7, peloClaro, translacao(0.88, 1.86, 0));
+  return l;
+}
+function montarPernasVeado() {
+  const l = novaLista();
+  const pelo = corHex("#96603a"), casco = corHex("#3a2a1c");
+  for (const [x, z] of [[0.66, 0.27], [0.66, -0.27], [-0.68, 0.28], [-0.68, -0.28]]) {
+    adicionarCilindroEntre(l, [x, 1.30, z], [x + (x > 0 ? 0.03 : -0.03), 0.10, z], 0.13, 0.075, 8, pelo);
+    adicionarCaixa(l, 0.20, 0.11, 0.16, casco,
+      translacao(x + (x > 0 ? 0.06 : -0.02), 0.055, z));
+  }
+  return l;
+}
+function montarCabecaVeado() {
+  /* origem no topo do pescoço; focinho apontando para +x */
+  const l = novaLista();
+  const pelo = corHex("#a0663a"), peloClaro = corHex("#c98d54");
+  const creme = corHex("#ecd9b8"), escuro = corHex("#2b1d12"), galho = corHex("#d9c39a");
+  adicionarEsfera(l, 0.36, 0.32, 0.27, 11, 8, pelo, translacao(0.10, 0.16, 0));
+  adicionarCilindroEntre(l, [0.30, 0.10, 0], [0.72, -0.02, 0], 0.20, 0.13, 9, peloClaro);
+  adicionarEsfera(l, 0.11, 0.10, 0.11, 8, 6, escuro, translacao(0.76, -0.01, 0));
+  adicionarEsfera(l, 0.16, 0.10, 0.14, 9, 6, creme, translacao(0.48, -0.10, 0));
+  for (const lado of [1, -1]) {
+    adicionarEsfera(l, 0.055, 0.055, 0.055, 7, 5, escuro,
+      translacao(0.30, 0.26, lado * 0.23));
+    adicionarCilindro(l, 0.01, 0.13, 0.42, 7, peloClaro,
+      compor(translacao(-0.08, 0.34, lado * 0.26), rotacaoX(lado * 0.85), rotacaoZ(0.35),
+             escalaMatriz(1, 1, 0.45)));
+    /* galhada: tronco subindo para trás + três pontas */
+    const base = [-0.02, 0.42, lado * 0.15];
+    const meio = [-0.30, 0.95, lado * 0.34];
+    const topo = [-0.52, 1.42, lado * 0.44];
+    adicionarCilindroEntre(l, base, meio, 0.055, 0.045, 6, galho);
+    adicionarCilindroEntre(l, meio, topo, 0.045, 0.02, 6, galho);
+    adicionarCilindroEntre(l, [-0.14, 0.68, lado * 0.24], [0.10, 1.02, lado * 0.30], 0.035, 0.015, 6, galho);
+    adicionarCilindroEntre(l, meio, [-0.08, 1.34, lado * 0.40], 0.032, 0.014, 6, galho);
+    adicionarCilindroEntre(l, [-0.42, 1.20, lado * 0.40], [-0.24, 1.58, lado * 0.46], 0.028, 0.012, 6, galho);
+  }
+  return l;
+}
+function montarCaudaVeado() {
+  const l = novaLista();
+  adicionarCilindro(l, 0.02, 0.13, 0.55, 7, corHex("#ecd9b8"),
+    compor(rotacaoZ(2.55), translacao(0, 0, 0)));
+  return l;
+}
+
+function montarArbusto() {
+  const l = novaLista();
+  adicionarEsfera(l, 0.55, 0.38, 0.48, 9, 6, corHex("#26573c"), translacao(0, 0.34, 0));
+  adicionarEsfera(l, 0.38, 0.30, 0.34, 8, 6, corHex("#2e6b47"), translacao(0.42, 0.28, 0.14));
+  adicionarEsfera(l, 0.34, 0.26, 0.30, 8, 6, corHex("#1f4d33"), translacao(-0.40, 0.26, -0.10));
+  return l;
+}
+function montarCapim() {
+  const l = novaLista();
+  for (const [dx, dz, inclina] of [[0, 0, 0.10], [0.09, 0.05, -0.16], [-0.08, 0.06, 0.22]])
+    adicionarCilindro(l, 0.005, 0.04, 0.34, 5, corHex("#7fae5e"),
+      compor(translacao(dx, 0, dz), rotacaoZ(inclina)));
+  return l;
+}
+/* posições dos pinheiros: anel ao redor da clareira, com abertura na frente */
+function gerarInstanciasPinheiros() {
+  let semente = 137137;
+  const aleatorio = () => { semente = (semente * 16807) % 2147483647; return semente / 2147483647; };
+  const dados = [];
+  let tentativas = 0;
+  while (dados.length < 120 && tentativas < 900) {
+    tentativas++;
+    const angulo = aleatorio() * Math.PI * 2;
+    const raio = 9.5 + Math.pow(aleatorio(), 1.35) * 16;
+    const x = Math.cos(angulo) * raio, z = Math.sin(angulo) * raio;
+    if (z > 2 && Math.abs(x) < 9) continue; /* não tampa a câmera */
+    const escala = 0.78 + aleatorio() * 0.62 + raio * 0.010;
+    dados.push(x, 0, z, escala, aleatorio() * 2 - 1);
+  }
+  return new Float32Array(dados);
+}
+
+function gerarInstanciasArbustos() {
+  let semente = 4242;
+  const aleatorio = () => { semente = (semente * 16807) % 2147483647; return semente / 2147483647; };
+  const dados = [];
+  let tentativas = 0;
+  while (dados.length < 16 * 5 && tentativas < 300) {
+    tentativas++;
+    const angulo = aleatorio() * Math.PI * 2;
+    const raio = 5.6 + aleatorio() * 4.0;
+    const x = Math.cos(angulo) * raio, z = Math.sin(angulo) * raio;
+    if (z > 1 && Math.abs(x) < 5) continue;
+    dados.push(x, 0, z, 0.65 + aleatorio() * 0.65, aleatorio() * 2 - 1);
+  }
+  return new Float32Array(dados);
+}
+function gerarInstanciasCapim() {
+  let semente = 991;
+  const aleatorio = () => { semente = (semente * 16807) % 2147483647; return semente / 2147483647; };
+  const dados = [];
+  for (let i = 0; i < 52; i++) {
+    const angulo = aleatorio() * Math.PI * 2;
+    const raio = 1.9 + Math.pow(aleatorio(), 0.7) * 5.5;
+    dados.push(Math.cos(angulo) * raio, 0, Math.sin(angulo) * raio,
+      0.8 + aleatorio() * 1.1, aleatorio() * 2 - 1);
+  }
+  return new Float32Array(dados);
+}
+
+/* ---------- programa WebGL ---------- */
+const fonteVertice = `
+  attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aCor;
+  attribute vec3 aDesloc; attribute float aEscala; attribute float aTom;
+  uniform mat4 uProjecao; uniform mat4 uVista; uniform mat4 uModelo;
+  uniform vec3 uDeslize;
+  varying vec3 vCor; varying vec3 vNormal; varying float vDist; varying float vTom;
+  void main() {
+    vec3 p = aPos * aEscala + aDesloc + uDeslize;
+    vec4 mundo = uModelo * vec4(p, 1.0);
+    vec4 vista = uVista * mundo;
+    gl_Position = uProjecao * vista;
+    vDist = -vista.z;
+    vNormal = mat3(uModelo) * aNormal;
+    vCor = aCor; vTom = aTom;
+  }`;
+const fonteFragmento = `
+  precision mediump float;
+  varying vec3 vCor; varying vec3 vNormal; varying float vDist; varying float vTom;
+  uniform float uNeblina; uniform vec3 uCorNeblina; uniform float uOpacidade;
+  void main() {
+    vec3 n = normalize(vNormal);
+    float difusa = max(dot(n, normalize(vec3(-0.45, 0.85, 0.55))), 0.0);
+    vec3 base = vCor * (0.93 + 0.15 * vTom);
+    vec3 cor = base * (0.54 + 0.60 * difusa) + base * 0.10 * max(n.y, 0.0);
+    float f = 1.0 - exp(-pow(vDist * uNeblina, 2.0));
+    cor = mix(cor, uCorNeblina, clamp(f, 0.0, 1.0));
+    gl_FragColor = vec4(cor, uOpacidade);
+  }`;
+function compilarShader(tipo, fonte) {
+  const sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte); gl.compileShader(sh);
+  return sh;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, fonteVertice));
+gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, fonteFragmento));
+gl.linkProgram(programa); gl.useProgram(programa);
+const loc = {};
+for (const nome of ["aPos", "aNormal", "aCor", "aDesloc", "aEscala", "aTom"])
+  loc[nome] = gl.getAttribLocation(programa, nome);
+for (const nome of ["uProjecao", "uVista", "uModelo", "uDeslize", "uNeblina", "uCorNeblina", "uOpacidade"])
+  loc[nome] = gl.getUniformLocation(programa, nome);
+
+function criarBuffer(dados) {
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, dados, gl.STATIC_DRAW);
+  return buf;
+}
+function finalizarMalha(lista) {
+  return {
+    pos: criarBuffer(new Float32Array(lista.pos)),
+    nor: criarBuffer(new Float32Array(lista.nor)),
+    cor: criarBuffer(new Float32Array(lista.cor)),
+    total: lista.pos.length / 3
+  };
+}
+const malhaPinheiro = finalizarMalha(montarPinheiro());
+const malhaChao = finalizarMalha(montarChao());
+const malhaPedras = finalizarMalha(montarPedras());
+const malhaArbusto = finalizarMalha(montarArbusto());
+const malhaCapim = finalizarMalha(montarCapim());
+const malhaCorpo = finalizarMalha(montarCorpoVeado());
+const malhaPernas = finalizarMalha(montarPernasVeado());
+const malhaCabeca = finalizarMalha(montarCabecaVeado());
+const malhaCauda = finalizarMalha(montarCaudaVeado());
+const instanciasPinheiros = gerarInstanciasPinheiros();
+const instanciasArbustos = gerarInstanciasArbustos();
+const instanciasCapim = gerarInstanciasCapim();
+const instanciaUnica = new Float32Array([0, 0, 0, 1, 0]);
+const bufferPinheiros = criarBuffer(instanciasPinheiros);
+const bufferArbustos = criarBuffer(instanciasArbustos);
+const bufferCapim = criarBuffer(instanciasCapim);
+const bufferUnica = criarBuffer(instanciaUnica);
+
+function desenharMalha(malha, modelo, bufferInstancias, quantidade, opacidade, deslize) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.pos);
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.nor);
+  gl.enableVertexAttribArray(loc.aNormal); gl.vertexAttribPointer(loc.aNormal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.cor);
+  gl.enableVertexAttribArray(loc.aCor); gl.vertexAttribPointer(loc.aCor, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferInstancias);
+  gl.enableVertexAttribArray(loc.aDesloc);
+  gl.vertexAttribPointer(loc.aDesloc, 3, gl.FLOAT, false, 20, 0);
+  gl.vertexAttribDivisor(loc.aDesloc, 1);
+  gl.enableVertexAttribArray(loc.aEscala);
+  gl.vertexAttribPointer(loc.aEscala, 1, gl.FLOAT, false, 20, 12);
+  gl.vertexAttribDivisor(loc.aEscala, 1);
+  gl.enableVertexAttribArray(loc.aTom);
+  gl.vertexAttribPointer(loc.aTom, 1, gl.FLOAT, false, 20, 16);
+  gl.vertexAttribDivisor(loc.aTom, 1);
+  gl.uniformMatrix4fv(loc.uModelo, false, modelo);
+  gl.uniform1f(loc.uOpacidade, opacidade);
+  gl.uniform3fv(loc.uDeslize, deslize);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, malha.total, quantidade);
+}
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const larg = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const alt = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== larg || canvas.height !== alt) { canvas.width = larg; canvas.height = alt; }
+  const aspecto = larg / alt;
+  distanciaCamera = aspecto < 0.8 ? 13.8 : aspecto < 1.25 ? 11.4 : 9.8;
+  gl.viewport(0, 0, larg, alt);
+}
+
+function quadro(agora) {
+  if (document.hidden) return; /* pausa de verdade; visibilitychange retoma */
+  const dt = Math.min((agora - tempoAnterior) / 1000, 0.05);
+  tempoAnterior = agora;
+  if (!reduzMovimento) tempoCena += dt;
+  densidadeNeblina += (alvoNeblina - densidadeNeblina) * Math.min(1, dt * 2.2);
+
+  const chamando = agora < chamandoAte;
+  const alvoGiro = chamando ? -0.92 : -0.30 + Math.sin(tempoCena * 0.45) * 0.16;
+  giroCabeca += (alvoGiro - giroCabeca) * Math.min(1, dt * 3.2);
+  const aceno = Math.sin(tempoCena * 0.9) * 0.045;
+  const respiracao = 1 + Math.sin(tempoCena * 1.6) * 0.012;
+  const balancoCauda = Math.sin(tempoCena * (chamando ? 7 : 2.2)) * 0.22;
+
+  redimensionar();
+  const aspecto = canvas.width / canvas.height;
+  const olho = [
+    Math.sin(azimute) * Math.cos(elevacao) * distanciaCamera,
+    1.7 + Math.sin(elevacao) * distanciaCamera,
+    Math.cos(azimute) * Math.cos(elevacao) * distanciaCamera];
+  gl.uniformMatrix4fv(loc.uProjecao, false, matrizPerspectiva(0.74, aspecto, 0.1, 90));
+  gl.uniformMatrix4fv(loc.uVista, false, matrizOlhar(olho, [0, 1.85, 0]));
+  gl.uniform1f(loc.uNeblina, densidadeNeblina);
+  gl.uniform3fv(loc.uCorNeblina, corHex("#d8e4d2"));
+
+  gl.clearColor(0.85, 0.89, 0.82, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+
+  const semDeslize = [0, 0, 0];
+  desenharMalha(malhaChao, identidade(), bufferUnica, 1, 1, semDeslize);
+  desenharMalha(malhaPinheiro, identidade(), bufferPinheiros,
+    instanciasPinheiros.length / 5, 1, semDeslize);
+  desenharMalha(malhaArbusto, identidade(), bufferArbustos,
+    instanciasArbustos.length / 5, 1, semDeslize);
+  desenharMalha(malhaCapim, identidade(), bufferCapim,
+    instanciasCapim.length / 5, 1, semDeslize);
+  desenharMalha(malhaPedras, identidade(), bufferUnica, 1, 1, semDeslize);
+  desenharMalha(malhaPernas, identidade(), bufferUnica, 1, 1, semDeslize);
+  desenharMalha(malhaCorpo, compor(translacao(0, 0, 0), escalaMatriz(1, respiracao, 1)),
+    bufferUnica, 1, 1, semDeslize);
+  desenharMalha(malhaCauda,
+    compor(translacao(-1.02, 1.86, 0), rotacaoY(balancoCauda)),
+    bufferUnica, 1, 1, semDeslize);
+  desenharMalha(malhaCabeca,
+    compor(translacao(1.28, 2.38, 0), rotacaoY(giroCabeca), rotacaoZ(aceno)),
+    bufferUnica, 1, 1, semDeslize);
+
+
+  requestAnimationFrame(quadro);
+}
+
+/* ---------- controles ---------- */
+canvas.addEventListener("pointerdown", (e) => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!arrastando) return;
+  azimute = Math.max(-0.85, Math.min(0.85, azimute - (e.clientX - ultimoX) * 0.005));
+  elevacao = Math.max(-0.04, Math.min(0.38, elevacao + (e.clientY - ultimoY) * 0.003));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") azimute = Math.max(-0.85, azimute - 0.09);
+  else if (e.key === "ArrowRight") azimute = Math.min(0.85, azimute + 0.09);
+  else if (e.key === "ArrowUp") elevacao = Math.min(0.38, elevacao + 0.05);
+  else if (e.key === "ArrowDown") elevacao = Math.max(-0.04, elevacao - 0.05);
+  else return;
+  e.preventDefault();
+});
+btnNeblina.addEventListener("click", () => {
+  neblinaDensa = !neblinaDensa;
+  alvoNeblina = neblinaDensa ? 0.078 : 0.042;
+  btnNeblina.textContent = neblinaDensa ? "Neblina leve" : "Neblina densa";
+  estado.textContent = neblinaDensa
+    ? "A neblina fechou: os pinheiros do fundo somem na névoa."
+    : "A neblina abriu: dá pra ver a floresta inteira de novo.";
+});
+btnChamar.addEventListener("click", () => {
+  chamandoAte = performance.now() + 3600;
+  estado.textContent = "Você chamou — o veado levantou a cabeça e olhou pra você.";
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    tempoAnterior = performance.now();
+    requestAnimationFrame(quadro);
+  }
+});
+window.addEventListener("resize", redimensionar);
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

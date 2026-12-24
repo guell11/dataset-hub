@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Esfera de neve derretendo — luz baixa</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #10151d; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #eef2f7; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  .hud {
+    position: fixed; top: 18px; left: 18px; z-index: 2; max-width: min(340px, calc(100vw - 36px));
+    background: #0c1017; border: 1px solid #39465c; border-left: 5px solid #e8a34c;
+    padding: 14px 16px 12px; pointer-events: none;
+  }
+  .hud h1 { font-size: 21px; line-height: 1.15; font-weight: normal; letter-spacing: .01em; }
+  .hud p { margin-top: 7px; font-family: Verdana, Geneva, sans-serif; font-size: 11.5px; line-height: 1.55; color: #b9c6d8; }
+  .hud strong { color: #f4c47e; font-weight: normal; }
+  .dica {
+    position: fixed; right: 18px; bottom: 16px; z-index: 2; max-width: calc(100vw - 36px);
+    background: #0c1017; border: 1px solid #39465c; padding: 8px 11px;
+    font-family: Verdana, Geneva, sans-serif; font-size: 11px; color: #b9c6d8; pointer-events: none;
+  }
+  .erro {
+    position: fixed; inset: auto 18px 64px 18px; z-index: 3; display: none;
+    background: #2a1214; border: 1px solid #8a4a4a; padding: 12px 14px;
+    font-family: Verdana, Geneva, sans-serif; font-size: 12.5px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    .hud { top: 10px; left: 10px; padding: 10px 12px; }
+    .hud h1 { font-size: 17px; }
+    .hud p { font-size: 10.5px; }
+    .dica { right: 10px; bottom: 10px; font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Esfera de neve derretendo sobre uma pedra, com cristais cintilando e água escorrendo em luz baixa"></canvas>
+<header class="hud" id="hud">
+  <h1>Neve derretendo na pedra</h1>
+  <p>Esfera de neve <strong>subsuperfície fingida</strong>, cristais com cintilação por glint,
+     regos de água escorrendo e granito molhado em <strong>luz baixa lateral</strong>.</p>
+</header>
+<p class="dica" id="dica">arraste para orbitar · role para aproximar</p>
+<p class="erro" id="erro">Seu navegador não liberou WebGL, então a cena não pôde ser desenhada.</p>
+
+<script>
+"use strict";
+/* Cena hiper-realista em WebGL puro, sem biblioteca nem recurso externo.
+   Neve: wrap lighting + translucidez de borda fingem a subsuperfície;
+   a cintilação vem de glint por célula de cristal, não de brilho liso.
+   Pedra e poça recebem a sombra dura da esfera por interseção analítica
+   raio-esfera no fragment shader. Ambiente procedural com cards de borda. */
+
+const EXPOSICAO_ACES = 1.12;
+const AZIMUTE_INICIAL = 0.58;
+const ELEVACAO_INICIAL = 0.34;
+const DISTANCIA_INICIAL = 7.4;
+const VELOCIDADE_ORBITA = 0.030;
+const CENTRO_ESFERA = [0, 1.02, 0];
+const RAIO_ESFERA = 1.18;
+const ROUGH_NEVE_MIN = 0.52;
+const ROUGH_NEVE_MAX = 0.86;
+const ROUGH_PEDRA_SECA = 0.82;
+const ROUGH_PEDRA_MOLHADA = 0.34;
+const ROUGH_AGUA = 0.07;
+
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl2", { antialias: true }) ||
+           canvas.getContext("webgl", { antialias: true });
+if (!gl) {
+  document.getElementById("erro").style.display = "block";
+  throw new Error("WebGL indisponível");
+}
+if (gl.getParameter(gl.VERSION).indexOf("WebGL 1") === 0) {
+  gl.getExtension("OES_element_index_uint");
+}
+
+const VERT = `
+attribute vec3 aPos;
+attribute vec3 aNor;
+attribute vec2 aUv;
+uniform mat4 uProj;
+uniform mat4 uVista;
+uniform vec3 uDesloc;
+uniform vec3 uEscala;
+uniform float uFundo;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUv;
+void main() {
+  vec3 p = aPos * uEscala + uDesloc;
+  vMundo = p;
+  vNormal = normalize(aNor / max(uEscala, vec3(0.001)));
+  vUv = aUv;
+  if (uFundo > 0.5) {
+    vUv = aUv * 0.5;
+    vMundo = vec3(0.0);
+    gl_Position = vec4(aPos.xy, 0.9999, 1.0);
+  } else {
+    gl_Position = uProj * uVista * vec4(p, 1.0);
+  }
+}`;
+
+const FRAG = `
+precision highp float;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUv;
+uniform float uTempo;
+uniform int uModo;            /* 0 fundo, 1 neve, 2 pedra, 3 agua, 4 gota, 5 chao */
+uniform vec3 uCameraPos;
+uniform vec3 uCamDireita;
+uniform vec3 uCamCima;
+uniform vec3 uCamFrente;
+uniform float uTanFov;
+uniform float uAspecto;
+uniform vec2 uResolucao;
+
+const vec3 DIR_SOL = vec3(-0.720, 0.335, -0.445);   /* para a luz, baixa */
+const vec3 COR_SOL = vec3(1.00, 0.58, 0.30) * 3.1;
+const vec3 COR_CEU = vec3(0.36, 0.47, 0.66);
+const vec3 CENTRO_ESFERA = vec3(0.0, 1.02, 0.0);
+const float RAIO_ESFERA = 1.18;
+const float EXPOSICAO_ACES = ${EXPOSICAO_ACES.toFixed(2)};
+
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+vec3 hash33(vec3 p) {
+  return vec3(hash13(p), hash13(p + 17.17), hash13(p + 43.71));
+}
+float ruido3(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash13(i),                 b = hash13(i + vec3(1,0,0));
+  float c = hash13(i + vec3(0,1,0)),  d = hash13(i + vec3(1,1,0));
+  float e = hash13(i + vec3(0,0,1)),  g = hash13(i + vec3(1,0,1));
+  float h = hash13(i + vec3(0,1,1)),  k = hash13(i + vec3(1,1,1));
+  return mix(mix(mix(a,b,f.x), mix(c,d,f.x), f.y),
+             mix(mix(e,g,f.x), mix(h,k,f.x), f.y), f.z);
+}
+float fbm3(vec3 p) {
+  float s = 0.0, amp = 0.55;
+  for (int i = 0; i < 4; i++) {
+    s += amp * ruido3(p);
+    p = p * 2.03 + vec3(11.3, 7.1, 5.7);
+    amp *= 0.5;
+  }
+  return s;
+}
+/* Distância à borda de célula: rachadura fina na pedra, grão na neve. */
+float bordaVoronoi(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  float f1 = 8.0, f2 = 8.0;
+  for (int x = -1; x <= 1; x++)
+  for (int y = -1; y <= 1; y++)
+  for (int z = -1; z <= 1; z++) {
+    vec3 g = vec3(float(x), float(y), float(z));
+    vec3 o = hash33(i + g);
+    float d = length(g + o - f);
+    if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }
+  }
+  return f2 - f1;
+}
+
+/* Card retangular de borda definida; roughness alarga a suavidade. */
+float card(vec3 dir, vec3 centro, vec3 direita, vec3 cima,
+           vec2 meia, float borrao) {
+  float w = dot(dir, centro);
+  if (w < 0.05) return 0.0;
+  vec2 q = vec2(dot(dir, direita), dot(dir, cima)) / w;
+  vec2 d = abs(q) - meia;
+  float fora = max(d.x, d.y);
+  return 1.0 - smoothstep(-borrao, borrao, fora);
+}
+/* Ambiente procedural: céu frio escuro + cards com borda para o reflexo
+   ter desenho, em vez de gradiente lavado sem contraste. */
+vec3 ambiente(vec3 dir, float rough) {
+  float borrao = 0.015 + rough * rough * 0.85;
+  float alt = clamp(dir.y, -1.0, 1.0);
+  vec3 ceu = mix(vec3(0.055, 0.075, 0.115), vec3(0.16, 0.23, 0.36),
+                 smoothstep(-0.05, 0.65, alt));
+  ceu = mix(vec3(0.030, 0.032, 0.040), ceu, smoothstep(-0.55, -0.02, alt));
+  /* clarão quente rente ao horizonte, do lado do sol baixo */
+  float clar = pow(max(dot(normalize(vec3(dir.x, 0.0, dir.z)),
+                           normalize(vec3(DIR_SOL.x, 0.0, DIR_SOL.z))), 0.0), 5.0)
+             * exp(-abs(alt - 0.10) * 5.5);
+  ceu += vec3(0.85, 0.38, 0.14) * clar * 0.55;
+  vec3 dirSol = normalize(DIR_SOL);
+  vec3 dirSolH = normalize(vec3(DIR_SOL.x, 0.0, DIR_SOL.z));
+  vec3 direitaSol = normalize(cross(vec3(0.0, 1.0, 0.0), dirSol));
+  vec3 cimaSol = cross(dirSol, direitaSol);
+  /* janela quente grande à esquerda, faixa fria à direita, teto suave */
+  ceu += vec3(1.00, 0.55, 0.26) * 2.6 *
+         card(dir, dirSol, direitaSol, cimaSol, vec2(0.42, 0.30), borrao);
+  vec3 dirFrio = normalize(vec3(0.78, 0.30, 0.42));
+  vec3 direitaFrio = normalize(cross(vec3(0.0, 1.0, 0.0), dirFrio));
+  ceu += vec3(0.45, 0.60, 0.85) * 0.85 *
+         card(dir, dirFrio, direitaFrio, cross(dirFrio, direitaFrio),
+              vec2(0.14, 0.55), borrao);
+  ceu += vec3(0.30, 0.40, 0.58) * 0.38 *
+         card(dir, vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0),
+              vec3(0.0, 0.0, 1.0), vec2(0.85, 0.85), borrao + 0.25);
+  /* faixa escura oposta: é o contraste que impede o plástico lavado */
+  ceu *= 1.0 - 0.55 * card(dir, -dirSolH, direitaSol, vec3(0.0, 1.0, 0.0),
+                           vec2(0.55, 0.45), borrao + 0.18);
+  return ceu;
+}
+
+float distribuicaoGGX(vec3 N, vec3 H, float rough) {
+  float a = rough * rough;
+  float a2 = a * a;
+  float ndh = max(dot(N, H), 0.0);
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / max(3.14159265 * den * den, 1e-5);
+}
+float geometriaSmith(vec3 N, vec3 V, vec3 L, float rough) {
+  float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+  float ndv = max(dot(N, V), 0.0), ndl = max(dot(N, L), 0.0);
+  return (ndv / max(ndv * (1.0 - k) + k, 1e-5)) *
+         (ndl / max(ndl * (1.0 - k) + k, 1e-5));
+}
+vec3 fresnelSchlick(float cosT, vec3 F0) {
+  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+
+/* Sombra dura analítica da esfera sobre pedra, poça e chão.
+   Penumbra curta: a luz é baixa e a borda tem que ler como sombra,
+   não como mancha difusa. */
+float sombraEsfera(vec3 p) {
+  vec3 L = normalize(DIR_SOL);
+  vec3 oc = CENTRO_ESFERA - p;
+  float tca = dot(oc, L);
+  if (tca < 0.0) return 1.0;
+  float d2 = dot(oc, oc) - tca * tca;
+  float r = RAIO_ESFERA * 0.985;
+  float borda = sqrt(max(d2, 0.0)) - r;
+  float penumbra = 0.018 + tca * 0.012;
+  return mix(0.06, 1.0, smoothstep(-penumbra, penumbra, borda));
+}
+float contatoBase(vec3 p) {
+  float d = length(p.xz);
+  return mix(0.32, 1.0, smoothstep(0.75, 1.85, d));
+}
+
+/* Perturbação de normal por gradiente de ruído (grão, veio, ondulação). */
+vec3 perturbar(vec3 N, vec3 p, float escala, float forca) {
+  float e = 0.035;
+  float c = ruido3(p * escala) + 0.5 * ruido3(p * escala * 2.7);
+  vec3 grad = vec3(
+    ruido3((p + vec3(e, 0.0, 0.0)) * escala) - c,
+    ruido3((p + vec3(0.0, e, 0.0)) * escala) - c,
+    ruido3((p + vec3(0.0, 0.0, e)) * escala) - c) / e;
+  grad -= N * dot(grad, N);
+  return normalize(N - grad * forca);
+}
+
+/* PBR direto + ambiente. wrap > 0 amacia o terminador (neve, gelo);
+   sss acende a borda contra a luz fingindo espalhamento interno. */
+vec3 iluminar(vec3 albedo, float rough, vec3 F0, vec3 N, vec3 V,
+              float sombra, float wrap, vec3 corSss, float forcaSss) {
+  vec3 L = normalize(DIR_SOL);
+  vec3 H = normalize(L + V);
+  float ndlCru = dot(N, L);
+  float ndl = clamp((ndlCru + wrap) / (1.0 + wrap), 0.0, 1.0);
+  vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+  float D = distribuicaoGGX(N, H, rough);
+  float G = geometriaSmith(N, V, L, rough);
+  vec3 espec = D * G * F / max(4.0 * max(dot(N, V), 0.0) *
+                                max(ndlCru, 0.0), 0.001);
+  espec *= step(0.0, ndlCru);
+  vec3 kd = (1.0 - F) * (1.0 - wrap * 0.35);
+  vec3 direto = (kd * albedo / 3.14159265 + espec) * COR_SOL * ndl * sombra;
+  /* translucidez: luz atravessando a borda fina da neve */
+  float atravessa = pow(clamp(dot(V, -L) * 0.5 + 0.5, 0.0, 1.0), 3.5);
+  float bordaFina = pow(1.0 - max(dot(N, V), 0.0), 1.6);
+  direto += corSss * atravessa * (0.25 + 0.75 * bordaFina) *
+            forcaSss * sombra;
+  /* ambiente: difuso hemisférico frio + reflexo dos cards pelo roughness */
+  vec3 refl = reflect(-V, N);
+  vec3 Famb = fresnelSchlick(max(dot(N, V), 0.0), F0);
+  vec3 ambDif = albedo * mix(vec3(0.035, 0.040, 0.052),
+                             COR_CEU * 0.34, N.y * 0.5 + 0.5);
+  vec3 ambEsp = ambiente(refl, rough) * Famb *
+                (1.0 - rough * 0.72) * 1.35;
+  return direto + ambDif + ambEsp;
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               0.0, 1.0);
+}
+vec3 finalizar(vec3 cor, vec2 tela) {
+  cor = aces(cor * EXPOSICAO_ACES);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  float vin = (1.0 - smoothstep(0.35, 1.25, length(tela - 0.5) * 1.6));
+  return cor * mix(0.72, 1.0, vin);
+}
+
+void main() {
+  vec3 V = normalize(uCameraPos - vMundo);
+  vec3 N = normalize(vNormal);
+  vec3 cor = vec3(0.0);
+
+  if (uModo == 0) {
+    /* fundo fotográfico simples: céu escuro, clarão baixo, silhueta longe */
+    vec2 ndc = vUv * 2.0 - 1.0;
+    vec3 dir = normalize(uCamFrente + uCamDireita * ndc.x * uTanFov * uAspecto
+                                   + uCamCima * ndc.y * uTanFov);
+    cor = ambiente(dir, 0.55) * 0.85;
+    float morro = (1.0 - smoothstep(-0.05, 0.02, dir.y +
+                    0.05 * ruido3(vec3(dir.x * 6.0, 0.0, dir.z * 6.0))));
+    cor = mix(cor, vec3(0.018, 0.024, 0.034), morro * 0.85);
+    gl_FragColor = vec4(finalizar(cor, vUv), 1.0);
+    return;
+  }
+
+  if (uModo == 1) {
+    /* ---- NEVE: grão, sombra azul, SSS fingido, glint de cristal ---- */
+    float grao = fbm3(vMundo * 26.0);
+    float graoFino = ruido3(vMundo * 95.0);
+    float derretido = (1.0 - smoothstep(0.05, 0.55, vMundo.y)) *
+                      smoothstep(0.35, 0.75, fbm3(vMundo * 3.2 + 4.0));
+    vec3 Nn = perturbar(N, vMundo, 17.0, 0.055);
+    Nn = perturbar(Nn, vMundo, 64.0, 0.020 * (1.0 - derretido * 0.7));
+    /* albedo nunca branco puro: sombra puxa azul, parte molhada escurece */
+    vec3 albedo = mix(vec3(0.78, 0.84, 0.95), vec3(0.94, 0.96, 1.00),
+                      grao * 0.65 + graoFino * 0.35);
+    albedo = mix(albedo, vec3(0.52, 0.62, 0.78), derretido * 0.55);
+    float rough = mix(${ROUGH_NEVE_MIN.toFixed(2)}, ${ROUGH_NEVE_MAX.toFixed(2)},
+                      clamp(grao * 0.8 + graoFino * 0.35, 0.0, 1.0));
+    rough = mix(rough, 0.24, derretido * 0.75);   /* filme de água na base */
+    float sombra = 0.55 + 0.45 * smoothstep(-0.4, 0.55, N.y);
+    cor = iluminar(albedo, rough, vec3(0.028), Nn, V, sombra, 0.62,
+                   vec3(0.55, 0.72, 1.00) * 0.85, 0.85);
+    /* cintilação: cada célula é um cristal com normal própria; só acende
+       quando o meio-vetor alinha — é isso que pisca ao orbitar. */
+    vec3 L = normalize(DIR_SOL);
+    vec3 H = normalize(L + V);
+    for (int escala = 0; escala < 2; escala++) {
+      float s = escala == 0 ? 34.0 : 83.0;
+      vec3 celula = floor(vMundo * s);
+      vec3 aleat = hash33(celula + float(escala) * 91.7);
+      vec3 nCristal = normalize(Nn + (aleat - 0.5) * 1.15);
+      float alinh = max(dot(nCristal, H), 0.0);
+      float glint = pow(alinh, escala == 0 ? 340.0 : 720.0);
+      float raro = step(0.72, aleat.x) * step(0.35, dot(Nn, L));
+      cor += vec3(1.00, 0.82, 0.58) * glint * raro *
+             (escala == 0 ? 5.5 : 8.0) * (1.0 - derretido * 0.6);
+    }
+    /* gotinhas presas na pele derretendo: pontos especulares densos */
+    float gotinha = smoothstep(0.86, 0.98, ruido3(vMundo * 130.0 + 7.0));
+    cor += vec3(1.0, 0.75, 0.48) * gotinha * derretido *
+           pow(max(dot(reflect(-L, Nn), V), 0.0), 60.0) * 1.6;
+  } else if (uModo == 2) {
+    /* ---- PEDRA: granito molhado, veio, rachadura, mancha de umidade ---- */
+    float veio = fbm3(vMundo * vec3(2.6, 5.5, 2.6));
+    float salpico = ruido3(vMundo * 72.0);
+    float rachadura = (1.0 - smoothstep(0.012, 0.055, bordaVoronoi(vMundo * 2.15)));
+    float umidade = (1.0 - smoothstep(0.85, 2.15, length(vMundo.xz))) *
+                    smoothstep(-0.55, 0.05, vMundo.y);
+    umidade = clamp(umidade + 0.45 * smoothstep(0.55, 0.85,
+                    fbm3(vMundo * 1.7 + 9.0)), 0.0, 1.0);
+    vec3 Np = perturbar(N, vMundo, 9.0, 0.10);
+    Np = perturbar(Np, vMundo, 46.0, 0.035 * (1.0 - umidade * 0.65));
+    vec3 albedo = mix(vec3(0.115, 0.118, 0.128), vec3(0.30, 0.30, 0.31),
+                      veio);
+    albedo = mix(albedo, vec3(0.52, 0.50, 0.46),
+                 smoothstep(0.78, 0.92, salpico) * 0.7);   /* quartzo */
+    albedo = mix(albedo, vec3(0.045, 0.048, 0.055), rachadura * 0.85);
+    albedo *= 1.0 - umidade * 0.48;                        /* molhado escurece */
+    float rough = mix(${ROUGH_PEDRA_SECA.toFixed(2)},
+                      ${ROUGH_PEDRA_MOLHADA.toFixed(2)}, umidade);
+    rough += (salpico - 0.5) * 0.16;
+    float sombra = sombraEsfera(vMundo) * contatoBase(vMundo);
+    cor = iluminar(albedo, clamp(rough, 0.16, 0.95), vec3(0.035),
+                   Np, V, sombra, 0.04, vec3(0.0), 0.0);
+    /* musgo frio só na lateral sombreada, longe da poça */
+    float musgo = smoothstep(0.62, 0.85, fbm3(vMundo * 4.5 + 21.0)) *
+                  (1.0 - smoothstep(-0.45, 0.25, vMundo.y)) *
+                  (1.0 - smoothstep(-0.5, 0.1, dot(N, normalize(DIR_SOL))));
+    cor = mix(cor, cor * vec3(0.55, 0.85, 0.55) + vec3(0.004, 0.016, 0.004),
+              musgo * 0.55);
+  } else if (uModo == 3 || uModo == 4) {
+    /* ---- ÁGUA: poça, regos escorrendo e gotas. F0 de dielétrico,
+       reflexo dos cards com borda, ondulação animada fina. ---- */
+    vec3 Na = N;
+    float fluxo = 0.0;
+    if (uModo == 3 && vUv.x > -0.5 && vUv.x < 1.5 && vUv.y > 2.0) {
+      /* rego: uv.y é o comprimento do caminho; estrias descem com o tempo */
+      fluxo = ruido3(vec3(vUv.x * 9.0, vUv.y * 7.0 - uTempo * 1.9, 3.0));
+      float estria = sin((vUv.y * 22.0 - uTempo * 6.5) +
+                         fluxo * 5.0) * 0.5 + 0.5;
+      Na = normalize(N + vec3(estria - 0.5, 0.0, fluxo - 0.5) * 0.10);
+    } else {
+      /* poça: anéis de impacto das gotas + ondulação miúda */
+      float r = length(vMundo.xz);
+      float anel = sin(r * 34.0 - uTempo * 3.4) *
+                   exp(-r * 1.15) * 0.5;
+      float onda = fbm3(vec3(vMundo.xz * 7.0, uTempo * 0.35));
+      Na = normalize(N + vec3(onda - 0.5 + anel * 0.25, 0.0,
+                              fbm3(vec3(vMundo.zx * 7.0 + 5.0,
+                                        uTempo * 0.3)) - 0.5) * 0.075);
+    }
+    float sombra = sombraEsfera(vMundo) * contatoBase(vMundo);
+    if (uModo == 4) sombra = 0.85;
+    cor = iluminar(vec3(0.012, 0.020, 0.030), ${ROUGH_AGUA.toFixed(2)},
+                   vec3(0.02), Na, V, sombra, 0.0, vec3(0.0), 0.0);
+    /* fio de luz correndo no rego: highlight estreito que desce */
+    cor += vec3(1.00, 0.62, 0.32) * fluxo * fluxo * 0.55 *
+           pow(max(dot(reflect(-normalize(DIR_SOL), Na), V), 0.0), 24.0);
+  } else {
+    /* ---- CHÃO: terra escura molhada, reflexo fraco, sombra longa ---- */
+    float grao = fbm3(vMundo * 3.4);
+    float umidade = smoothstep(0.35, 0.8, fbm3(vMundo * 0.9 + 14.0));
+    vec3 Nc = perturbar(N, vMundo, 6.0, 0.06);
+    vec3 albedo = mix(vec3(0.030, 0.032, 0.038), vec3(0.075, 0.072, 0.068),
+                      grao) * (1.0 - umidade * 0.4);
+    float rough = mix(0.78, 0.30, umidade);
+    float sombra = sombraEsfera(vMundo);
+    cor = iluminar(albedo, rough, vec3(0.03), Nc, V, sombra, 0.03,
+                   vec3(0.0), 0.0);
+    float longe = smoothstep(9.0, 26.0, length(vMundo.xz));
+    cor = mix(cor, vec3(0.020, 0.028, 0.042), longe * 0.8);
+  }
+
+  gl_FragColor = vec4(finalizar(cor, gl_FragCoord.xy / uResolucao), 1.0);
+}`;
+
+/* ---------- ruído JS para deformar a geometria (mesma família do shader) */
+function hashJS(x, y, z) {
+  let n = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+function ruidoJS(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  let xf = x - xi, yf = y - yi, zf = z - zi;
+  xf = xf * xf * (3 - 2 * xf); yf = yf * yf * (3 - 2 * yf);
+  zf = zf * zf * (3 - 2 * zf);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  return lerp(
+    lerp(lerp(hashJS(xi, yi, zi), hashJS(xi + 1, yi, zi), xf),
+         lerp(hashJS(xi, yi + 1, zi), hashJS(xi + 1, yi + 1, zi), xf), yf),
+    lerp(lerp(hashJS(xi, yi, zi + 1), hashJS(xi + 1, yi, zi + 1), xf),
+         lerp(hashJS(xi, yi + 1, zi + 1), hashJS(xi + 1, yi + 1, zi + 1), xf), yf),
+    zf);
+}
+function fbmJS(x, y, z) {
+  return 0.55 * ruidoJS(x, y, z) + 0.28 * ruidoJS(x * 2.1, y * 2.1, z * 2.1) +
+         0.17 * ruidoJS(x * 4.3, y * 4.3, z * 4.3);
+}
+
+/* ---------- construtor de malha indexada com normais suaves ---------- */
+class Malha {
+  constructor() { this.pos = []; this.uv = []; this.idx = []; }
+  vertice(x, y, z, u, v) {
+    this.pos.push(x, y, z); this.uv.push(u, v);
+    return this.pos.length / 3 - 1;
+  }
+  tri(a, b, c) { this.idx.push(a, b, c); }
+  quad(a, b, c, d) { this.tri(a, b, c); this.tri(a, c, d); }
+  /* esfera deformável: centro, raio, escala por eixo e função de ajuste */
+  esfera(cx, cy, cz, raio, esc, segU, segV, ajustar) {
+    const base = this.pos.length / 3;
+    for (let j = 0; j <= segV; j++) {
+      const phi = (j / segV) * Math.PI;
+      for (let i = 0; i <= segU; i++) {
+        const theta = (i / segU) * Math.PI * 2;
+        let dx = Math.sin(phi) * Math.cos(theta);
+        let dy = Math.cos(phi);
+        let dz = Math.sin(phi) * Math.sin(theta);
+        let r = raio;
+        if (ajustar) r = ajustar(dx, dy, dz, theta, r);
+        this.vertice(cx + dx * r * esc[0], cy + dy * r * esc[1],
+                     cz + dz * r * esc[2], i / segU, j / segV);
+      }
+    }
+    for (let j = 0; j < segV; j++) {
+      for (let i = 0; i < segU; i++) {
+        const a = base + j * (segU + 1) + i, b = a + 1;
+        const c = a + segU + 1, d = c + 1;
+        this.quad(a, c, b, d);
+      }
+    }
+  }
+  finalizar() {
+    const n = this.pos.length / 3;
+    const nor = new Float32Array(n * 3);
+    for (let t = 0; t < this.idx.length; t += 3) {
+      const [a, b, c] = [this.idx[t], this.idx[t + 1], this.idx[t + 2]];
+      const ax = this.pos[a * 3], ay = this.pos[a * 3 + 1], az = this.pos[a * 3 + 2];
+      const ux = this.pos[b * 3] - ax, uy = this.pos[b * 3 + 1] - ay,
+            uz = this.pos[b * 3 + 2] - az;
+      const vx = this.pos[c * 3] - ax, vy = this.pos[c * 3 + 1] - ay,
+            vz = this.pos[c * 3 + 2] - az;
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz,
+            nz = ux * vy - uy * vx;
+      for (const k of [a, b, c]) {
+        nor[k * 3] += nx; nor[k * 3 + 1] += ny; nor[k * 3 + 2] += nz;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const l = Math.hypot(nor[i * 3], nor[i * 3 + 1], nor[i * 3 + 2]) || 1;
+      nor[i * 3] /= l; nor[i * 3 + 1] /= l; nor[i * 3 + 2] /= l;
+    }
+    const buf = (alvo, dados) => {
+      const b = gl.createBuffer();
+      gl.bindBuffer(alvo, b);
+      gl.bufferData(alvo, dados, gl.STATIC_DRAW);
+      return b;
+    };
+    return {
+      pos: buf(gl.ARRAY_BUFFER, new Float32Array(this.pos)),
+      nor: buf(gl.ARRAY_BUFFER, nor),
+      uv: buf(gl.ARRAY_BUFFER, new Float32Array(this.uv)),
+      idx: buf(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(this.idx)),
+      qtd: this.idx.length
+    };
+  }
+}
+
+/* ---------- neve: esfera amolecida, base espalhada, lóbulos escorrendo -- */
+const malhaNeve = new Malha();
+malhaNeve.esfera(CENTRO_ESFERA[0], CENTRO_ESFERA[1], CENTRO_ESFERA[2],
+  RAIO_ESFERA, [1, 0.96, 1], 110, 78, (dx, dy, dz, theta, r) => {
+    let rr = r * (1 + (fbmJS(dx * 2.4 + 5, dy * 2.4, dz * 2.4) - 0.5) * 0.075);
+    rr *= 1 + (fbmJS(dx * 7, dy * 7 + 3, dz * 7) - 0.5) * 0.028;
+    /* equador cede e a base espalha: neve que já perdeu a forma de bola */
+    if (dy < 0.05) rr *= 1 + (0.05 - dy) * 0.16;
+    /* lóbulos derretendo descem mais em alguns ângulos que em outros */
+    const lobulo = Math.max(0, fbmJS(Math.cos(theta) * 2.2 + 9,
+                                     Math.sin(theta) * 2.2, 1.7) - 0.52);
+    if (dy < -0.45) rr *= 1 + lobulo * (-dy - 0.45) * 0.55;
+    return rr;
+  });
+/* montinhos de neve caída em volta da base, achatados */
+for (let i = 0; i < 9; i++) {
+  const ang = (i / 9) * Math.PI * 2 + hashJS(i, 3, 7) * 0.6;
+  const dist = 1.12 + hashJS(i, 8, 1) * 0.55;
+  const raio = 0.20 + hashJS(i, 5, 2) * 0.24;
+  malhaNeve.esfera(Math.cos(ang) * dist, 0.015, Math.sin(ang) * dist,
+    raio, [1, 0.34, 1], 26, 18, (dx, dy, dz, t, r) =>
+      r * (1 + (fbmJS(dx * 3 + i, dy * 3, dz * 3) - 0.5) * 0.22));
+}
+
+/* ---------- pedra: tampo irregular, borda arredondada, lateral bruta --- */
+const malhaPedra = new Malha();
+{
+  const SEG = 150;
+  const perfil = [ /* [fator do raio, y] do centro do tampo até embaixo */
+    [0.00, 0.012], [0.30, 0.010], [0.55, 0.006], [0.78, 0.000],
+    [0.93, -0.030], [1.00, -0.115], [1.015, -0.30], [0.99, -0.55],
+    [0.94, -0.80], [0.88, -0.96], [0.00, -0.97]
+  ];
+  const raioPedra = (theta) =>
+    2.68 * (1 + (fbmJS(Math.cos(theta) * 1.8 + 4, Math.sin(theta) * 1.8, 0.6)
+                 - 0.5) * 0.16);
+  const aneis = [];
+  for (let p = 0; p < perfil.length; p++) {
+    const [fator, yBase] = perfil[p];
+    const anel = [];
+    for (let i = 0; i <= SEG; i++) {
+      const theta = (i / SEG) * Math.PI * 2;
+      const r = raioPedra(theta) * fator *
+        (1 + (fbmJS(Math.cos(theta) * 5, p * 1.3, Math.sin(theta) * 5) - 0.5)
+             * (p > 4 ? 0.05 : 0.012));
+      const x = Math.cos(theta) * r, z = Math.sin(theta) * r;
+      let y = yBase + (fbmJS(x * 1.6, p * 0.8, z * 1.6) - 0.5) *
+              (p > 4 ? 0.07 : 0.022);
+      if (fator < 0.6) y = Math.min(y, 0.014); /* centro plano sob a neve */
+      anel.push(malhaPedra.vertice(x, y, z, i / SEG, p));
+    }
+    aneis.push(anel);
+  }
+  for (let p = 0; p < aneis.length - 1; p++) {
+    for (let i = 0; i < SEG; i++) {
+      malhaPedra.quad(aneis[p][i], aneis[p + 1][i],
+                      aneis[p][i + 1], aneis[p + 1][i + 1]);
+    }
+  }
+}
+
+/* ---------- água: poça irregular, regos que descem, gotas presas ------ */
+const malhaAgua = new Malha();
+{
+  const SEG = 130, ANEIS = 9;
+  const aneis = [];
+  for (let a = 0; a <= ANEIS; a++) {
+    const f = a / ANEIS;
+    const anel = [];
+    for (let i = 0; i <= SEG; i++) {
+      const theta = (i / SEG) * Math.PI * 2;
+      const borda = 1.92 * (1 + (fbmJS(Math.cos(theta) * 2.3 + 12,
+                                       Math.sin(theta) * 2.3, 2.2) - 0.5) * 0.34);
+      const r = borda * Math.pow(f, 0.85);
+      anel.push(malhaAgua.vertice(Math.cos(theta) * r, 0.020 - f * 0.004,
+                                  Math.sin(theta) * r, f, theta / 6.28318));
+    }
+    aneis.push(anel);
+  }
+  for (let a = 0; a < ANEIS; a++) {
+    for (let i = 0; i < SEG; i++) {
+      malhaAgua.quad(aneis[a][i], aneis[a][i + 1],
+                     aneis[a + 1][i], aneis[a + 1][i + 1]);
+    }
+  }
+}
+/* rego: fita brilhante que sai da base, cruza o tampo e desce a lateral.
+   uv.x atravessa a fita (0..1), uv.y > 2 marca rego e mede o caminho. */
+function rego(angulo, largura, desvio) {
+  const passos = 46;
+  const esquerda = [], direita = [];
+  let comprimento = 2.0;
+  let anterior = null;
+  for (let s = 0; s <= passos; s++) {
+    const t = s / passos;
+    let r, y;
+    if (t < 0.62) {           /* sobre o tampo, da base até a borda */
+      const k = t / 0.62;
+      r = 0.95 + k * 1.78;
+      y = 0.026 - k * 0.045;
+    } else {                  /* descendo a lateral da pedra */
+      const k = (t - 0.62) / 0.38;
+      r = 2.73 - k * 0.16 + Math.sin(k * Math.PI) * 0.045;
+      y = -0.02 - k * 0.88;
+    }
+    const ang = angulo + Math.sin(t * 5.2 + desvio) * 0.055 * (1 - t * 0.4);
+    const cx = Math.cos(ang) * r, cz = Math.sin(ang) * r;
+    if (anterior) {
+      comprimento += Math.hypot(cx - anterior[0], y - anterior[1],
+                                cz - anterior[2]);
+    }
+    anterior = [cx, y, cz];
+    const larg = largura * (0.65 + 0.55 * Math.sin(Math.min(t * 1.15, 1) *
+                                                    Math.PI * 0.5)) *
+                 (1 - Math.max(0, t - 0.9) * 4.0);
+    const px = -Math.sin(ang), pz = Math.cos(ang);
+    esquerda.push(malhaAgua.vertice(cx + px * larg, y + 0.004,
+                                    cz + pz * larg, 0, comprimento));
+    direita.push(malhaAgua.vertice(cx - px * larg, y + 0.004,
+                                   cz - pz * larg, 1, comprimento));
+  }
+  for (let s = 0; s < passos; s++) {
+    malhaAgua.quad(esquerda[s], direita[s], esquerda[s + 1], direita[s + 1]);
+  }
+}
+rego(0.85, 0.085, 1.3);
+rego(2.45, 0.062, 4.1);
+rego(4.35, 0.075, 2.6);
+rego(5.75, 0.050, 0.4);
+/* gotas presas na parte baixa da esfera, prestes a cair */
+for (let i = 0; i < 26; i++) {
+  const theta = hashJS(i, 21, 4) * Math.PI * 2;
+  const phi = 1.85 + hashJS(i, 9, 13) * 0.85;
+  const rr = RAIO_ESFERA * 1.005;
+  const x = Math.sin(phi) * Math.cos(theta) * rr;
+  const y = CENTRO_ESFERA[1] + Math.cos(phi) * rr * 0.96;
+  const z = Math.sin(phi) * Math.sin(theta) * rr;
+  const gota = 0.020 + hashJS(i, 6, 6) * 0.026;
+  malhaAgua.esfera(x, y, z, gota, [0.85, 1.25, 0.85], 12, 10, null);
+}
+
+/* ---------- chão escuro e gota que cai ---------- */
+const malhaChao = new Malha();
+{
+  const SEG = 72, ANEIS = 6, aneis = [];
+  for (let a = 0; a <= ANEIS; a++) {
+    const r = Math.pow(a / ANEIS, 1.6) * 30;
+    const anel = [];
+    for (let i = 0; i <= SEG; i++) {
+      const theta = (i / SEG) * Math.PI * 2;
+      anel.push(malhaChao.vertice(Math.cos(theta) * r, -0.965,
+                                  Math.sin(theta) * r, i / SEG, a));
+    }
+    aneis.push(anel);
+  }
+  for (let a = 0; a < ANEIS; a++) {
+    for (let i = 0; i < SEG; i++) {
+      malhaChao.quad(aneis[a][i], aneis[a][i + 1],
+                     aneis[a + 1][i], aneis[a + 1][i + 1]);
+    }
+  }
+}
+const malhaGota = new Malha();
+malhaGota.esfera(0, 0, 0, 1, [1, 1, 1], 18, 14, null);
+const malhaFundo = new Malha();
+malhaFundo.vertice(-1, -1, 0, 0, 0);
+malhaFundo.vertice(3, -1, 0, 2, 0);
+malhaFundo.vertice(-1, 3, 0, 0, 2);
+malhaFundo.tri(0, 1, 2);
+
+const geoNeve = malhaNeve.finalizar();
+const geoPedra = malhaPedra.finalizar();
+const geoAgua = malhaAgua.finalizar();
+const geoChao = malhaChao.finalizar();
+const geoGota = malhaGota.finalizar();
+const geoFundo = malhaFundo.finalizar();
+
+/* ---------- programa, câmera e laço ---------- */
+function compilar(tipo, fonte) {
+  const sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+const atr = (n) => gl.getAttribLocation(prog, n);
+const uni = (n) => gl.getUniformLocation(prog, n);
+const A_POS = atr("aPos"), A_NOR = atr("aNor"), A_UV = atr("aUv");
+const U = {};
+for (const n of ["uProj", "uVista", "uDesloc", "uEscala", "uFundo", "uTempo",
+                 "uModo", "uCameraPos", "uCamDireita", "uCamCima",
+                 "uCamFrente", "uTanFov", "uAspecto", "uResolucao"]) {
+  U[n] = uni(n);
+}
+function desenhar(geo, modo, desloc, escala) {
+  gl.uniform1i(U.uModo, modo);
+  gl.uniform1f(U.uFundo, modo === 0 ? 1 : 0);
+  gl.uniform3fv(U.uDesloc, desloc || [0, 0, 0]);
+  gl.uniform3fv(U.uEscala, escala || [1, 1, 1]);
+  const ligar = (loc, buf, tam) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+  };
+  ligar(A_POS, geo.pos, 3); ligar(A_NOR, geo.nor, 3); ligar(A_UV, geo.uv, 2);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, geo.idx);
+  gl.drawElements(gl.TRIANGLES, geo.qtd, gl.UNSIGNED_INT, 0);
+}
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return new Float32Array([
+    f / aspecto, 0, 0, 0, 0, f, 0, 0,
+    0, 0, (longe + perto) * nf, -1, 0, 0, 2 * longe * perto * nf, 0]);
+}
+function vista(olho, alvo) {
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cruz = (a, b) => [a[1] * b[2] - a[2] * b[1],
+                          a[2] * b[0] - a[0] * b[2],
+                          a[0] * b[1] - a[1] * b[0]];
+  const norm = (a) => { const l = Math.hypot(...a) || 1;
+                        return a.map((v) => v / l); };
+  const frente = norm(sub(alvo, olho));
+  const direita = norm(cruz(frente, [0, 1, 0]));
+  const cima = cruz(direita, frente);
+  const m = new Float32Array([
+    direita[0], cima[0], -frente[0], 0,
+    direita[1], cima[1], -frente[1], 0,
+    direita[2], cima[2], -frente[2], 0,
+    -direita[0] * olho[0] - direita[1] * olho[1] - direita[2] * olho[2],
+    -cima[0] * olho[0] - cima[1] * olho[1] - cima[2] * olho[2],
+    frente[0] * olho[0] + frente[1] * olho[1] + frente[2] * olho[2], 1]);
+  return { m, frente, direita, cima };
+}
+
+let azimute = AZIMUTE_INICIAL, elevacao = ELEVACAO_INICIAL;
+let distancia = DISTANCIA_INICIAL;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+let tempoCena = 0, tempoAnterior = performance.now(), rafId = 0;
+const movimentoReduzido =
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+canvas.addEventListener("pointerdown", (e) => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!arrastando) return;
+  azimute -= (e.clientX - ultimoX) * 0.0052;
+  elevacao = Math.max(0.06, Math.min(1.15,
+             elevacao + (e.clientY - ultimoY) * 0.0042));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+const soltar = () => { arrastando = false; };
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  distancia = Math.max(4.2, Math.min(11.5,
+              distancia * (1 + Math.sign(e.deltaY) * 0.08)));
+}, { passive: false });
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+function quadro(agora) {
+  rafId = requestAnimationFrame(quadro);
+  const dt = Math.min((agora - tempoAnterior) / 1000, 0.05);
+  tempoAnterior = agora;
+  if (!arrastando && !movimentoReduzido) {
+    azimute += VELOCIDADE_ORBITA * dt;
+    tempoCena += dt;
+  } else if (!movimentoReduzido) {
+    tempoCena += dt;
+  }
+  const alvo = [0, 0.55, 0];
+  const olho = [
+    alvo[0] + Math.sin(azimute) * Math.cos(elevacao) * distancia,
+    alvo[1] + Math.sin(elevacao) * distancia,
+    alvo[2] + Math.cos(azimute) * Math.cos(elevacao) * distancia];
+  const fov = 0.72;
+  const aspecto = canvas.width / canvas.height;
+  const cam = vista(olho, alvo);
+  gl.uniformMatrix4fv(U.uProj, false, perspectiva(fov, aspecto, 0.1, 80));
+  gl.uniformMatrix4fv(U.uVista, false, cam.m);
+  gl.uniform1f(U.uTempo, tempoCena);
+  gl.uniform3fv(U.uCameraPos, olho);
+  gl.uniform3fv(U.uCamDireita, cam.direita);
+  gl.uniform3fv(U.uCamCima, cam.cima);
+  gl.uniform3fv(U.uCamFrente, cam.frente);
+  gl.uniform1f(U.uTanFov, Math.tan(fov / 2));
+  gl.uniform1f(U.uAspecto, aspecto);
+  gl.uniform2f(U.uResolucao, canvas.width, canvas.height);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(0.04, 0.05, 0.08, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  desenhar(geoFundo, 0);
+  desenhar(geoChao, 5);
+  desenhar(geoPedra, 2);
+  desenhar(geoAgua, 3);
+  desenhar(geoNeve, 1);
+  /* gota que incha na borda, solta, cai e some na poça, em ciclo */
+  const ciclo = (tempoCena % 3.4) / 3.4;
+  const angGota = 0.85;
+  const gx = Math.cos(angGota) * 1.06, gz = Math.sin(angGota) * 1.06;
+  if (ciclo < 0.55) {
+    const k = ciclo / 0.55, r = 0.012 + k * 0.030;
+    desenhar(geoGota, 4, [gx, 0.30 - k * 0.05, gz], [r, r * (1 + k * 0.7), r]);
+  } else if (ciclo < 0.78) {
+    const k = (ciclo - 0.55) / 0.23;
+    desenhar(geoGota, 4, [gx, 0.25 - k * k * 0.22, gz],
+             [0.036, 0.052, 0.036]);
+  }
+}
+rafId = requestAnimationFrame(quadro);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    cancelAnimationFrame(rafId);
+  } else {
+    tempoAnterior = performance.now();
+    rafId = requestAnimationFrame(quadro);
+  }
+});
+</script>
+</body>
+</html>

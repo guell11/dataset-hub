@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pedras de rio molhadas — hiper-realismo WebGL</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#101a16;
+    font-family:Georgia,"Times New Roman",serif;color:#eef3ec}
+  #cena{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #cena:active{cursor:grabbing}
+  #hud{position:fixed;left:18px;bottom:18px;max-width:330px;background:#0d1512;
+    border:1px solid #3d5548;border-radius:6px;padding:14px 16px 12px;
+    box-shadow:0 10px 34px rgba(0,0,0,.55)}
+  #hud h1{margin:0 0 4px;font-size:19px;font-weight:normal;letter-spacing:.02em}
+  #hud p{margin:0 0 10px;font-size:12.5px;line-height:1.45;color:#b9c9bc}
+  #hud label{display:flex;align-items:center;gap:8px;font-size:12px;color:#cfe0d2;margin:7px 0}
+  #hud label span{flex:0 0 74px}
+  #hud input[type=range]{flex:1;accent-color:#7fb069;height:18px}
+  #hud .linha{display:flex;gap:8px;margin-top:10px}
+  #hud button{background:#1d2f26;color:#eef3ec;border:1px solid #4a6a58;border-radius:4px;
+    padding:6px 12px;font-family:inherit;font-size:12.5px;cursor:pointer}
+  #hud button:hover{background:#294336}
+  #hud button:focus-visible,#hud input:focus-visible{outline:2px solid #d9c27a;outline-offset:2px}
+  #dica{position:fixed;right:18px;top:16px;background:#0d1512;border:1px solid #3d5548;
+    border-radius:6px;padding:8px 12px;font-size:12px;color:#b9c9bc}
+  #erro{position:fixed;inset:auto 18px 18px auto;max-width:420px;background:#2a100d;color:#ffd9d2;
+    border:1px solid #8a463c;border-radius:6px;padding:12px 14px;font-size:13px;display:none}
+  @media (max-width:640px){
+    #hud{left:10px;right:10px;bottom:10px;max-width:none;padding:11px 13px}
+    #hud h1{font-size:16px}#hud p{display:none}
+    #dica{display:none}
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Cena 3D de pedras de rio molhadas com água corrente rasa, reflexos de luz no fundo e musgo"></canvas>
+<div id="dica">arrasta pra orbitar &middot; roda do rato aproxima</div>
+<section id="hud" aria-label="Controlos da cena">
+  <h1>Pedras de rio, água rasa</h1>
+  <p>Granito molhado com banda escura na linha de água, caustic a dançar no fundo,
+     musgo nas costas das pedras e espuma fina onde a corrente bate.</p>
+  <label><span>corrente</span><input id="corrente" type="range" min="0" max="200" value="100"></label>
+  <label><span>sol</span><input id="sol" type="range" min="-70" max="70" value="28"></label>
+  <div class="linha">
+    <button id="pausa" type="button">pausar órbita</button>
+    <button id="repor" type="button">repor vista</button>
+  </div>
+</section>
+<div id="erro" role="alert"></div>
+<script>
+"use strict";
+/* Pedras de rio molhadas — WebGL puro, sem biblioteca nem recurso externo.
+   Cena inteira por raymarching SDF num fragment shader: pedras elipsóides
+   roladas, leito de cascalho, galho caído, lâmina de água com fresnel e
+   caustic procedural. PBR próprio (GGX + Smith + Schlick), ambiente
+   procedural com clareira brilhante e copa escura, ACES + gama. */
+var canvas = document.getElementById("cena");
+var erro = document.getElementById("erro");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+         canvas.getContext("experimental-webgl");
+if (!gl) {
+  erro.style.display = "block";
+  erro.textContent = "Este navegador não deu contexto WebGL, por isso a cena não arranca.";
+  throw new Error("sem webgl");
+}
+
+var VERT = [
+  "attribute vec2 pos;",
+  "void main(){ gl_Position = vec4(pos, 0.0, 1.0); }"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"uniform vec2  uRes;",
+"uniform float uTempo;",
+"uniform vec3  uOlho;",
+"uniform vec3  uAlvo;",
+"uniform float uCorrente;",
+"uniform float uSolAz;",
+"",
+"const float AGUA_Y = 0.30;",
+"",
+"float hash13(vec3 p){ p = fract(p*0.1031); p += dot(p, p.zyx+31.32);",
+"  return fract((p.x+p.y)*p.z); }",
+"float hash12(vec2 p){ vec3 q = vec3(p.xyx)*0.1031; q += dot(q, q.yzx+33.33);",
+"  return fract((q.x+q.y)*q.z); }",
+"float ruido3(vec3 p){",
+"  vec3 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);",
+"  return mix(mix(mix(hash13(i),            hash13(i+vec3(1,0,0)), f.x),",
+"                 mix(hash13(i+vec3(0,1,0)),hash13(i+vec3(1,1,0)), f.x), f.y),",
+"             mix(mix(hash13(i+vec3(0,0,1)),hash13(i+vec3(1,0,1)), f.x),",
+"                 mix(hash13(i+vec3(0,1,1)),hash13(i+vec3(1,1,1)), f.x), f.y), f.z); }",
+"float fbm3(vec3 p){ float a=0.5, s=0.0;",
+"  for(int i=0;i<3;i++){ s += a*ruido3(p); p = p*2.03 + vec3(11.3,7.1,5.7); a *= 0.5; }",
+"  return s; }",
+"float ruido2(vec2 p){",
+"  vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);",
+"  return mix(mix(hash12(i), hash12(i+vec2(1,0)), f.x),",
+"             mix(hash12(i+vec2(0,1)), hash12(i+vec2(1,1)), f.x), f.y); }",
+"float fbm2(vec2 p){ float a=0.5, s=0.0;",
+"  for(int i=0;i<4;i++){ s += a*ruido2(p); p = p*2.11 + vec2(9.2,4.7); a *= 0.5; }",
+"  return s; }",
+"",
+"/* ---------- SDF: pedras roladas, leito, galho ---------- */",
+"float sdElipsoide(vec3 p, vec3 r){",
+"  float k0 = length(p/r); float k1 = length(p/(r*r));",
+"  return k0*(k0-1.0)/max(k1, 1e-5); }",
+"float sdCapsula(vec3 p, vec3 a, vec3 b, float r){",
+"  vec3 pa = p-a, ba = b-a;",
+"  float h = clamp(dot(pa,ba)/dot(ba,ba), 0.0, 1.0);",
+"  return length(pa-ba*h)-r; }",
+"void junta(inout vec2 m, float d, float id){ if(d < m.x) m = vec2(d, id); }",
+"",
+"vec2 mapa(vec3 p){",
+"  /* leito: plano com ondulação larga de areia e cascalho */",
+"  float leito = p.y + 0.30 - 0.07*sin(p.x*0.9+sin(p.z*1.3)) - 0.05*cos(p.z*1.1+p.x*0.4) - 0.02*ruido2(p.xz*2.6);",
+"  vec2 m = vec2(leito*0.72, 0.0);",
+"  /* pedras grandes: centro, raios achatados, id para tintura própria */",
+"  junta(m, sdElipsoide(p-vec3(-0.55,0.16, 0.10), vec3(1.18,0.62,0.86)), 1.0);",
+"  junta(m, sdElipsoide(p-vec3( 1.05,0.05, 0.55), vec3(0.88,0.52,0.70)), 2.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.35,0.02,-1.05), vec3(0.95,0.48,0.72)), 3.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.85,0.02,-0.85), vec3(0.80,0.46,0.64)), 4.0);",
+"  junta(m, sdElipsoide(p-vec3( 2.15,0.10,-0.55), vec3(0.92,0.55,0.74)), 5.0);",
+"  junta(m, sdElipsoide(p-vec3(-2.35,0.14, 0.85), vec3(0.86,0.50,0.68)), 6.0);",
+"  junta(m, sdElipsoide(p-vec3( 1.75,-0.02, 1.45), vec3(0.70,0.40,0.56)), 7.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.15,-0.04, 1.55), vec3(0.66,0.38,0.54)), 8.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.15,0.30,-0.15), vec3(0.52,0.34,0.44)), 9.0);",
+"  junta(m, sdElipsoide(p-vec3(-3.30,0.05,-0.20), vec3(0.95,0.52,0.78)), 10.0);",
+"  junta(m, sdElipsoide(p-vec3( 3.35,0.02, 0.75), vec3(0.90,0.48,0.72)), 11.0);",
+"  junta(m, sdElipsoide(p-vec3(-0.35,-0.02,-2.15), vec3(0.98,0.46,0.70)), 12.0);",
+"  junta(m, sdElipsoide(p-vec3( 2.60,-0.04,-1.85), vec3(0.84,0.44,0.66)), 13.0);",
+"  junta(m, sdElipsoide(p-vec3(-2.80,-0.02,-2.00), vec3(0.88,0.45,0.68)), 14.0);",
+"  /* seixos médios encostados às grandes, sombra de contacto entre eles */",
+"  junta(m, sdElipsoide(p-vec3( 0.72,0.06, 0.02), vec3(0.34,0.24,0.28)), 21.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.55,0.10, 0.28), vec3(0.38,0.26,0.30)), 22.0);",
+"  junta(m, sdElipsoide(p-vec3( 1.62,0.02,-0.28), vec3(0.30,0.20,0.26)), 23.0);",
+"  junta(m, sdElipsoide(p-vec3(-0.10,0.00, 0.95), vec3(0.36,0.22,0.28)), 24.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.95,-0.02,-0.62), vec3(0.28,0.18,0.24)), 25.0);",
+"  junta(m, sdElipsoide(p-vec3(-2.05,0.04, 1.55), vec3(0.40,0.24,0.32)), 26.0);",
+"  junta(m, sdElipsoide(p-vec3( 2.55,0.06, 0.30), vec3(0.36,0.24,0.30)), 27.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.02,0.02,-1.45), vec3(0.34,0.22,0.28)), 28.0);",
+"  /* cascalho miúdo semi-enterrado no leito */",
+"  junta(m, sdElipsoide(p-vec3( 0.30,-0.16, 1.70), vec3(0.22,0.13,0.18)), 31.0);",
+"  junta(m, sdElipsoide(p-vec3(-0.75,-0.15, 0.85), vec3(0.20,0.12,0.16)), 32.0);",
+"  junta(m, sdElipsoide(p-vec3( 1.35,-0.16, 1.05), vec3(0.24,0.13,0.19)), 33.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.95,-0.14,-0.15), vec3(0.21,0.12,0.17)), 34.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.55,-0.15,-1.65), vec3(0.23,0.13,0.18)), 35.0);",
+"  junta(m, sdElipsoide(p-vec3( 2.05,-0.15, 1.95), vec3(0.20,0.11,0.16)), 36.0);",
+"  junta(m, sdElipsoide(p-vec3(-2.90,-0.14, 1.35), vec3(0.24,0.13,0.19)), 37.0);",
+"  junta(m, sdElipsoide(p-vec3(-0.45,-0.16, 2.25), vec3(0.22,0.12,0.17)), 38.0);",
+"  /* galho caído atravessado atrás, metade dentro de água */",
+"  junta(m, sdCapsula(p, vec3(-3.1,0.52,-1.55), vec3(0.4,0.66,-2.05), 0.085), 99.0);",
+"  junta(m, sdCapsula(p, vec3(-1.4,0.60,-1.82), vec3(-0.7,0.86,-2.30), 0.045), 99.0);",
+"  return m;",
+"}",
+"",
+"vec2 mapaLeve(vec3 p){",
+"  float leito = p.y + 0.30 - 0.07*sin(p.x*0.9+sin(p.z*1.3)) - 0.05*cos(p.z*1.1+p.x*0.4);",
+"  vec2 m = vec2(leito*0.72, 0.0);",
+"  junta(m, sdElipsoide(p-vec3(-0.55,0.16, 0.10), vec3(1.18,0.62,0.86)), 1.0);",
+"  junta(m, sdElipsoide(p-vec3( 1.05,0.05, 0.55), vec3(0.88,0.52,0.70)), 2.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.35,0.02,-1.05), vec3(0.95,0.48,0.72)), 3.0);",
+"  junta(m, sdElipsoide(p-vec3(-1.85,0.02,-0.85), vec3(0.80,0.46,0.64)), 4.0);",
+"  junta(m, sdElipsoide(p-vec3( 2.15,0.10,-0.55), vec3(0.92,0.55,0.74)), 5.0);",
+"  junta(m, sdElipsoide(p-vec3(-2.35,0.14, 0.85), vec3(0.86,0.50,0.68)), 6.0);",
+"  junta(m, sdElipsoide(p-vec3( 0.15,0.30,-0.15), vec3(0.52,0.34,0.44)), 9.0);",
+"  return m;",
+"}",
+"",
+"vec3 normalMapa(vec3 p){",
+"  float e = 0.0016;",
+"  vec2 k = vec2(1.0,-1.0);",
+"  return normalize(k.xyy*mapa(p+k.xyy*e).x + k.yyx*mapa(p+k.yyx*e).x +",
+"                   k.yxy*mapa(p+k.yxy*e).x + k.xxx*mapa(p+k.xxx*e).x); }",
+"",
+"float sombraSuave(vec3 ro, vec3 rd, float tmax){",
+"  float res = 1.0, t = 0.03;",
+"  for(int i=0;i<20;i++){",
+"    float h = mapaLeve(ro+rd*t).x;",
+"    if(h < 0.0015) return 0.0;",
+"    res = min(res, 14.0*h/t);",
+"    t += clamp(h, 0.02, 0.28);",
+"    if(t > tmax) break;",
+"  }",
+"  return clamp(res, 0.0, 1.0); }",
+"",
+"float oclusao(vec3 p, vec3 n){",
+"  float occ = 0.0, esc = 1.0;",
+"  for(int i=0;i<5;i++){",
+"    float h = 0.02 + 0.09*float(i);",
+"    occ += (h - mapaLeve(p+n*h).x)*esc;",
+"    esc *= 0.72;",
+"  }",
+"  return clamp(1.0 - 2.4*occ, 0.0, 1.0); }",
+"",
+"/* ---------- céu, copa e sol procedurais ---------- */",
+"vec3 direcaoSol(){",
+"  float az = uSolAz;",
+"  return normalize(vec3(sin(az)*0.85, 0.78, cos(az)*0.55 - 0.35)); }",
+"vec3 ambiente(vec3 d){",
+"  vec3 sol = direcaoSol();",
+"  float altura = clamp(d.y, -1.0, 1.0);",
+"  vec3 ceu = mix(vec3(0.62,0.72,0.74), vec3(0.30,0.48,0.66), smoothstep(0.0,0.75,altura));",
+"  /* clareira: cartão brilhante com borda, para o reflexo ter desenho */",
+"  float clareira = pow(max(dot(normalize(vec3(d.x,0.0,d.z)),",
+"                             normalize(vec3(sol.x,0.0,sol.z))), 0.0), 3.0);",
+"  ceu += vec3(1.15,1.05,0.82)*clareira*smoothstep(-0.05,0.55,altura);",
+"  /* copa escura das árvores no horizonte, recortada por ruído angular */",
+"  float ang = atan(d.z, d.x);",
+"  float copa = (1.0-smoothstep(0.10,0.34,altura + 0.16*fbm2(vec2(ang*3.1, 1.7))));",
+"  vec3 mata = mix(vec3(0.045,0.085,0.05), vec3(0.11,0.17,0.09),",
+"                  fbm2(vec2(ang*9.0, altura*14.0)));",
+"  vec3 cor = mix(ceu, mata, copa);",
+"  /* chão da mata em baixo, quase preto-esverdeado: contraste a sério */",
+"  cor = mix(cor, vec3(0.05,0.07,0.045), (1.0-smoothstep(-0.45,-0.02,altura)));",
+"  float disco = smoothstep(0.9993,0.9997,dot(d,sol));",
+"  cor += vec3(9.0,7.6,5.4)*disco;",
+"  cor += vec3(0.85,0.72,0.45)*pow(max(dot(d,sol),0.0),24.0)*0.55;",
+"  return cor;",
+"}",
+"",
+"/* ---------- caustic: rede de luz focada pela superfície ---------- */",
+"float caustic(vec2 uv, float t){",
+"  vec2 p = mod(uv*6.28318, 6.28318) - 250.0;",
+"  vec2 i = p; float c = 1.0; float inten = 0.005;",
+"  for(int n=0;n<4;n++){",
+"    float tt = t*(1.0 - (3.5/float(n+1)));",
+"    i = p + vec2(cos(tt-i.x)+sin(tt+i.y), sin(tt-i.y)+cos(tt+i.x));",
+"    c += 1.0/max(length(vec2(p.x/(sin(i.x+tt)/inten),",
+"                             p.y/(cos(i.y+tt)/inten))), 1e-4);",
+"  }",
+"  c /= 4.0; c = 1.17 - pow(c, 1.4);",
+"  return pow(abs(c), 7.0); }",
+"",
+"/* ---------- PBR próprio: GGX, Smith, Schlick ---------- */",
+"float D_GGX(float ndh, float rug){",
+"  float a = rug*rug, a2 = a*a;",
+"  float d = ndh*ndh*(a2-1.0)+1.0;",
+"  return a2/max(3.14159*d*d, 1e-6); }",
+"float G_Smith(float ndv, float ndl, float rug){",
+"  float k = (rug+1.0)*(rug+1.0)/8.0;",
+"  return (ndv/max(ndv*(1.0-k)+k,1e-5))*(ndl/max(ndl*(1.0-k)+k,1e-5)); }",
+"vec3 F_Schlick(float cosT, vec3 f0){",
+"  return f0 + (1.0-f0)*pow(clamp(1.0-cosT,0.0,1.0), 5.0); }",
+"",
+"vec3 iluminar(vec3 p, vec3 n, vec3 v, vec3 albedo, float rug, vec3 f0,",
+"              float sombra, float ao, float wrap){",
+"  vec3 sol = direcaoSol();",
+"  vec3 corSol = vec3(3.4,3.0,2.35);",
+"  vec3 h = normalize(v+sol);",
+"  float ndl = dot(n,sol);",
+"  float dif = clamp((ndl+wrap)/(1.0+wrap), 0.0, 1.0);",
+"  float ndv = max(dot(n,v), 0.0);",
+"  float ndh = max(dot(n,h), 0.0);",
+"  float vdh = max(dot(v,h), 0.0);",
+"  vec3 F = F_Schlick(vdh, f0);",
+"  float D = D_GGX(ndh, rug);",
+"  float G = G_Smith(ndv, max(ndl,0.0), rug);",
+"  vec3 espec = D*G*F/max(4.0*ndv*max(ndl,0.0), 1e-4);",
+"  vec3 kd = (1.0-F);",
+"  vec3 direto = (kd*albedo/3.14159*dif + espec*max(ndl,0.0))*corSol*sombra;",
+"  /* ambiente: difuso por hemisfério, especular da clareira/copa */",
+"  vec3 ceuDif = mix(vec3(0.10,0.13,0.10), vec3(0.42,0.52,0.55), n.y*0.5+0.5);",
+"  vec3 refl = reflect(-v, n);",
+"  vec3 envEsp = ambiente(refl);",
+"  envEsp = mix(envEsp, vec3(0.30,0.38,0.36), rug*0.75);",
+"  vec3 fresEnv = F_Schlick(ndv, f0);",
+"  vec3 indireto = (albedo*ceuDif + envEsp*fresEnv*(1.0-rug*0.65))*ao;",
+"  return direto + indireto;",
+"}",
+"",
+"/* ---------- material das pedras, leito e galho ---------- */",
+"vec3 paletaPedra(float id){",
+"  float h = hash13(vec3(id*7.31, id*3.17, 4.2));",
+"  vec3 cinza   = vec3(0.34,0.35,0.36);",
+"  vec3 quente  = vec3(0.42,0.36,0.30);",
+"  vec3 azulada = vec3(0.28,0.32,0.38);",
+"  vec3 ocre    = vec3(0.48,0.40,0.29);",
+"  vec3 c = mix(cinza, quente, smoothstep(0.25,0.55,h));",
+"  c = mix(c, azulada, smoothstep(0.55,0.8,h));",
+"  c = mix(c, ocre, smoothstep(0.85,1.0,h));",
+"  return c;",
+"}",
+"",
+"void material(vec3 p, vec3 n, float id, out vec3 albedo, out float rug,",
+"              out float musgo, out float molhado){",
+"  /* molhado: abaixo da água e banda capilar acima da linha */",
+"  molhado = 1.0 - smoothstep(AGUA_Y+0.015, AGUA_Y+0.17, p.y + 0.03*fbm3(p*5.0));",
+"  musgo = 0.0;",
+"  if(id < 0.5){",
+"    /* leito de cascalho: grão a grão, areia escura entre seixos */",
+"    vec2 cel = floor(p.xz*9.0);",
+"    float gr = hash12(cel);",
+"    vec3 seixo = mix(vec3(0.30,0.29,0.27), vec3(0.50,0.44,0.36), gr);",
+"    seixo = mix(seixo, vec3(0.24,0.28,0.30), step(0.78, gr));",
+"    float areia = smoothstep(0.35,0.75,fbm2(p.xz*3.4));",
+"    albedo = mix(seixo, vec3(0.36,0.31,0.23), areia*0.65);",
+"    albedo *= 0.72 + 0.55*fbm3(p*22.0);",
+"    rug = 0.42;",
+"  } else if(id > 90.0){",
+"    /* casca do galho: estrias ao longo do eixo, escura e húmida */",
+"    float estria = fbm3(vec3(p.x*2.0, p.y*26.0, p.z*26.0));",
+"    albedo = mix(vec3(0.16,0.11,0.07), vec3(0.34,0.25,0.17), estria);",
+"    rug = 0.62;",
+"    musgo = smoothstep(0.55,0.9,n.y)*smoothstep(0.5,0.8,fbm3(p*7.0+3.0))*0.8;",
+"  } else {",
+"    vec3 base = paletaPedra(id);",
+"    /* granito: manchas minerais largas, veios claros finos, picadas */",
+"    float mancha = fbm3(p*2.6 + id);",
+"    base *= 0.68 + 0.62*mancha;",
+"    float veio = 1.0 - abs(2.0*fbm3(p*3.1 + id*2.0)-1.0);",
+"    base = mix(base, vec3(0.62,0.60,0.55), smoothstep(0.93,0.995,veio)*0.55);",
+"    float picada = smoothstep(0.68,0.85,fbm3(p*13.0 + id));",
+"    base *= 1.0 - 0.38*picada;",
+"    /* grão cristalino: quartzo claro e mica escura, célula a célula */",
+"    float grao = hash13(floor(p*46.0));",
+"    base *= 0.82 + 0.36*grao;",
+"    base = mix(base, vec3(0.72,0.70,0.64), step(0.93,grao)*0.7);",
+"    base = mix(base, vec3(0.10,0.10,0.11), step(grao,0.07)*0.65);",
+"    /* líquen pálido nas costas secas */",
+"    float liquen = smoothstep(0.62,0.8,fbm3(p*6.5+id*5.0))",
+"                 * smoothstep(0.35,0.8,n.y) * (1.0-molhado);",
+"    base = mix(base, vec3(0.55,0.60,0.48), liquen*0.55);",
+"    albedo = base;",
+"    rug = 0.58 - 0.18*mancha + 0.14*picada;",
+"    /* musgo: costas viradas ao céu, perto da água, em tufos */",
+"    float tufo = fbm3(p*8.0 + id*3.0);",
+"    float pertoAgua = 1.0 - smoothstep(0.10,0.62,abs(p.y-AGUA_Y-0.10));",
+"    musgo = smoothstep(0.42,0.85,n.y) * smoothstep(0.48,0.72,tufo)",
+"          * (0.35 + 0.65*pertoAgua);",
+"    musgo = clamp(musgo, 0.0, 1.0);",
+"  }",
+"  if(musgo > 0.001){",
+"    float fio = fbm3(p*38.0);",
+"    vec3 verde = mix(vec3(0.05,0.13,0.04), vec3(0.22,0.38,0.10), fio);",
+"    verde = mix(verde, vec3(0.35,0.45,0.14), smoothstep(0.7,0.95,fbm3(p*17.0))*0.5);",
+"    albedo = mix(albedo, verde, musgo*0.92);",
+"    rug = mix(rug, 0.94, musgo);",
+"  }",
+"  /* água escurece a pedra e baixa o roughness: nada de plástico seco */",
+"  albedo *= mix(1.0, 0.42, molhado);",
+"  rug = mix(rug, 0.10 + 0.10*fbm3(p*9.0), molhado*(1.0-musgo*0.7));",
+"}",
+"",
+"vec3 perturbaNormal(vec3 p, vec3 n, float forca){",
+"  float e = 0.035;",
+"  float c  = fbm3(p*14.0);",
+"  vec3 g = vec3(fbm3(p*14.0+vec3(e,0,0))-c,",
+"                fbm3(p*14.0+vec3(0,e,0))-c,",
+"                fbm3(p*14.0+vec3(0,0,e))-c)/e;",
+"  g -= n*dot(g,n);",
+"  return normalize(n - g*forca*0.028); }",
+"",
+"/* ---------- superfície da água ---------- */",
+"vec3 normalAgua(vec2 xz, float t){",
+"  vec2 fluxo = vec2(1.0, 0.28);",
+"  vec2 q = xz*2.7 - fluxo*t*0.85;",
+"  float e = 0.06;",
+"  float c  = fbm2(q) + 0.35*sin(dot(xz,fluxo)*7.0 - t*2.6);",
+"  float dx = fbm2(q+vec2(e,0.0)) + 0.35*sin(dot(xz+vec2(e,0.0),fluxo)*7.0 - t*2.6) - c;",
+"  float dz = fbm2(q+vec2(0.0,e)) + 0.35*sin(dot(xz+vec2(0.0,e),fluxo)*7.0 - t*2.6) - c;",
+"  return normalize(vec3(-dx/e*0.055, 1.0, -dz/e*0.055)); }",
+"",
+"vec3 aces(vec3 x){",
+"  return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }",
+"",
+"void main(){",
+"  vec2 uv = (2.0*gl_FragCoord.xy - uRes)/uRes.y;",
+"  vec3 alvo = uAlvo;",
+"  vec3 frente = normalize(alvo - uOlho);",
+"  vec3 direita = normalize(cross(frente, vec3(0.0,1.0,0.0)));",
+"  vec3 cima = cross(direita, frente);",
+"  vec3 rd = normalize(frente*1.55 + uv.x*direita + uv.y*cima);",
+"  vec3 ro = uOlho;",
+"  float t = uTempo*uCorrente;",
+"",
+"  /* marcha principal */",
+"  float dist = 0.0; float id = -1.0; bool bateu = false;",
+"  for(int i=0;i<84;i++){",
+"    vec3 p = ro + rd*dist;",
+"    vec2 m = mapa(p);",
+"    if(m.x < 0.0009*max(dist,1.0)){ id = m.y; bateu = true; break; }",
+"    dist += m.x*0.82;",
+"    if(dist > 30.0) break;",
+"  }",
+"",
+"  vec3 cor;",
+"  if(!bateu){",
+"    cor = ambiente(rd);",
+"  } else {",
+"    vec3 p = ro + rd*dist;",
+"    vec3 n = normalMapa(p);",
+"    vec3 v = -rd;",
+"    vec3 albedo; float rug; float musgo; float molhado;",
+"    material(p, n, id, albedo, rug, musgo, molhado);",
+"    n = perturbaNormal(p, n, mix(1.0, 0.30, molhado)*(1.0-musgo*0.4));",
+"    vec3 sol = direcaoSol();",
+"    float sombra = sombraSuave(p + n*0.012, sol, 9.0);",
+"    float ao = oclusao(p, n);",
+"    cor = iluminar(p, n, v, albedo, rug, vec3(0.045), sombra, ao,",
+"                   musgo*0.45);",
+"    /* caustic só debaixo de água, mais forte no raso e com sol */",
+"    float fundura = AGUA_Y - p.y;",
+"    if(fundura > 0.0){",
+"      float forca = exp(-fundura*2.1)*sombra",
+"                  * clamp(dot(n,sol)*1.4, 0.0, 1.0);",
+"      vec2 cuv = p.xz*0.85 + vec2(t*0.05, t*0.018);",
+"      float ca = caustic(cuv, t*0.55) + 0.55*caustic(cuv*1.7+4.7, t*0.42);",
+"      cor += vec3(1.0,0.96,0.82)*ca*forca*1.15*(0.35+0.65*albedo);",
+"      /* véu esverdeado da água sobre o que está submerso */",
+"      cor = mix(cor, cor*vec3(0.55,0.85,0.78), clamp(fundura*1.5,0.0,0.55));",
+"    }",
+"    /* névoa de distância curta, só para fechar o fundo da mata */",
+"    float nevoa = 1.0 - exp(-max(dist-7.0,0.0)*0.055);",
+"    cor = mix(cor, vec3(0.16,0.22,0.20), nevoa*0.7);",
+"  }",
+"",
+"  /* lâmina de água: cruza o raio antes da pedra, mistura por fresnel */",
+"  if(abs(rd.y) > 1e-4){",
+"    float tw = (AGUA_Y - ro.y)/rd.y;",
+"    if(tw > 0.0 && (!bateu || tw < dist)){",
+"      vec3 pw = ro + rd*tw;",
+"      vec3 nw = normalAgua(pw.xz, t);",
+"      vec3 v = -rd;",
+"      float cosT = max(dot(v,nw), 0.0);",
+"      vec3 F = F_Schlick(cosT, vec3(0.02));",
+"      vec3 refl = ambiente(reflect(rd, nw));",
+"      /* brilho do sol partido nas ondinhas da corrente */",
+"      vec3 sol = direcaoSol();",
+"      vec3 h = normalize(v+sol);",
+"      float brilho = D_GGX(max(dot(nw,h),0.0), 0.07)*max(dot(nw,sol),0.0);",
+"      refl += vec3(1.0,0.92,0.74)*brilho*0.55;",
+"      /* absorção: quanto mais fundo o que se vê, mais verde-azul */",
+"      float caminho = bateu ? max(dist-tw, 0.0) : 2.5;",
+"      vec3 absorve = exp(-caminho*vec3(0.85,0.38,0.30));",
+"      vec3 transmitido = cor*absorve + vec3(0.015,0.05,0.045)*(1.0-absorve.g);",
+"      vec3 agua = mix(transmitido, refl, clamp(F.x*1.6,0.0,1.0));",
+"      /* espuma fina encostada às pedras e riscas a jusante */",
+"      float perto = mapa(vec3(pw.x, AGUA_Y-0.02, pw.z)).x;",
+"      float faixa = (1.0-smoothstep(0.015,0.20,abs(perto)));",
+"      float risca = fbm2(vec2(pw.x*1.4 - t*0.9, pw.z*7.0));",
+"      float espuma = faixa*smoothstep(0.42,0.78,risca + faixa*0.35);",
+"      espuma += smoothstep(0.80,0.97,fbm2(pw.xz*vec2(1.1,5.5)-vec2(t*0.8,0.0)))*0.18;",
+"      agua = mix(agua, vec3(0.92,0.96,0.94), clamp(espuma,0.0,0.85));",
+"      /* margem da lâmina some na distância, sem corte duro */",
+"      float longe = 1.0 - exp(-max(tw-6.0,0.0)*0.06);",
+"      cor = mix(agua, cor, longe*0.55);",
+"    }",
+"  }",
+"",
+"  cor *= 1.18;",
+"  cor = aces(cor);",
+"  cor = pow(cor, vec3(1.0/2.2));",
+"  float vin = 1.0 - 0.28*dot(uv*0.62, uv*0.62);",
+"  cor *= clamp(vin, 0.55, 1.0);",
+"  cor += (hash12(gl_FragCoord.xy)-0.5)/255.0;",
+"  gl_FragColor = vec4(cor, 1.0);",
+"}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s) || "shader falhou");
+  }
+  return s;
+}
+var prog;
+try {
+  prog = gl.createProgram();
+  gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(prog) || "link falhou");
+  }
+} catch (e) {
+  erro.style.display = "block";
+  erro.textContent = "A cena não compilou neste aparelho: " + e.message;
+  throw e;
+}
+gl.useProgram(prog);
+
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER,
+  new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+var aPos = gl.getAttribLocation(prog, "pos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+var U = {};
+["uRes","uTempo","uOlho","uAlvo","uCorrente","uSolAz"].forEach(function (n) {
+  U[n] = gl.getUniformLocation(prog, n);
+});
+
+/* câmara orbital: azimute, elevação e raio, com arrasto e roda */
+var VISTA = { az: 0.55, el: 0.52, raio: 6.4 };
+var cam = { az: VISTA.az, el: VISTA.el, raio: VISTA.raio };
+var alvo = [0, 0.32, 0];
+var reduz = window.matchMedia("(prefers-reduced-motion: reduce)");
+var orbitando = !reduz.matches;
+var tempoCena = reduz.matches ? 14.0 : 0.0;
+var corrente = 1.0;
+var solAz = 0.49;
+var visivel = true;
+var escala = 1.0, quadros = 0, tempoQuadros = 0;
+var ultimo = 0;
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+  var w = Math.max(1, Math.round(canvas.clientWidth * dpr * escala));
+  var h = Math.max(1, Math.round(canvas.clientHeight * dpr * escala));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+function desenhar(agora) {
+  requestAnimationFrame(desenhar);
+  if (!visivel) { ultimo = agora; return; }
+  var dt = Math.min((agora - ultimo) / 1000, 0.05);
+  ultimo = agora;
+  if (!reduz.matches) tempoCena += dt;
+  /* resolução dinâmica: se o aparelho sofre, baixa a escala, não a cena */
+  quadros++; tempoQuadros += dt;
+  if (quadros >= 40) {
+    var medio = tempoQuadros / quadros;
+    if (medio > 0.034 && escala > 0.55) escala = Math.max(0.55, escala - 0.15);
+    else if (medio < 0.014 && escala < 1.0) escala = Math.min(1.0, escala + 0.1);
+    quadros = 0; tempoQuadros = 0;
+  }
+  if (orbitando && !reduz.matches && !arrastando) cam.az += dt * 0.045;
+  redimensionar();
+  var ce = Math.cos(cam.el), se = Math.sin(cam.el);
+  var olho = [
+    alvo[0] + cam.raio * ce * Math.sin(cam.az),
+    alvo[1] + cam.raio * se,
+    alvo[2] + cam.raio * ce * Math.cos(cam.az)
+  ];
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uTempo, tempoCena);
+  gl.uniform3f(U.uOlho, olho[0], olho[1], olho[2]);
+  gl.uniform3f(U.uAlvo, alvo[0], alvo[1], alvo[2]);
+  gl.uniform1f(U.uCorrente, corrente);
+  gl.uniform1f(U.uSolAz, solAz);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+requestAnimationFrame(desenhar);
+
+document.addEventListener("visibilitychange", function () {
+  visivel = !document.hidden;
+});
+
+var arrastando = false, px = 0, py = 0, pinch = 0;
+var ponteiros = {};
+canvas.addEventListener("pointerdown", function (e) {
+  ponteiros[e.pointerId] = { x: e.clientX, y: e.clientY };
+  arrastando = true; px = e.clientX; py = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!ponteiros[e.pointerId]) return;
+  ponteiros[e.pointerId] = { x: e.clientX, y: e.clientY };
+  var ids = Object.keys(ponteiros);
+  if (ids.length === 2) {
+    var a = ponteiros[ids[0]], b = ponteiros[ids[1]];
+    var d = Math.hypot(a.x-b.x, a.y-b.y);
+    if (pinch > 0) cam.raio = clamp(cam.raio * pinch / d, 3.4, 11);
+    pinch = d;
+    return;
+  }
+  if (!arrastando) return;
+  cam.az -= (e.clientX - px) * 0.005;
+  cam.el = clamp(cam.el + (e.clientY - py) * 0.004, 0.14, 1.25);
+  px = e.clientX; py = e.clientY;
+});
+function soltar(e) {
+  delete ponteiros[e.pointerId];
+  if (Object.keys(ponteiros).length === 0) { arrastando = false; pinch = 0; }
+}
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  cam.raio = clamp(cam.raio * (1 + Math.sign(e.deltaY) * 0.08), 3.4, 11);
+}, { passive: false });
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft")  cam.az -= 0.08;
+  if (e.key === "ArrowRight") cam.az += 0.08;
+  if (e.key === "ArrowUp")    cam.el = clamp(cam.el + 0.05, 0.14, 1.25);
+  if (e.key === "ArrowDown")  cam.el = clamp(cam.el - 0.05, 0.14, 1.25);
+});
+
+var btnPausa = document.getElementById("pausa");
+function rotuloPausa() {
+  btnPausa.textContent = orbitando ? "pausar órbita" : "retomar órbita";
+}
+btnPausa.addEventListener("click", function () {
+  orbitando = !orbitando; rotuloPausa();
+});
+rotuloPausa();
+document.getElementById("repor").addEventListener("click", function () {
+  cam.az = VISTA.az; cam.el = VISTA.el; cam.raio = VISTA.raio;
+});
+document.getElementById("corrente").addEventListener("input", function (e) {
+  corrente = e.target.value / 100;
+});
+document.getElementById("sol").addEventListener("input", function (e) {
+  solAz = e.target.value * Math.PI / 180;
+});
+if (reduz.addEventListener) {
+  reduz.addEventListener("change", function () {
+    if (reduz.matches) { orbitando = false; rotuloPausa(); }
+  });
+}
+</script>
+</body>
+</html>

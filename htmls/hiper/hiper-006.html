@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copo com gelo — hiper-realismo refeito</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#171310;
+    font-family:Georgia,"Times New Roman",serif}
+  canvas#cena{position:fixed;inset:0;width:100%;height:100%;display:block;
+    touch-action:none;cursor:grab}
+  canvas#cena:active{cursor:grabbing}
+  /* HUD pequeno e sólido: no máximo 232px, nunca metade da cena */
+  header.hud{position:fixed;left:16px;top:16px;width:min(232px,62vw);
+    background:#14100c;color:#f0e6d8;border:1px solid #3a2e22;
+    border-left:3px solid #c98a4b;border-radius:10px;padding:12px 14px 11px}
+  header.hud .selo{margin:0 0 5px;font-family:Verdana,Geneva,sans-serif;
+    font-size:9px;letter-spacing:.22em;color:#c98a4b;text-transform:uppercase}
+  header.hud h1{margin:0 0 6px;font-size:19px;line-height:1.15;font-weight:600}
+  header.hud p{margin:0;font-size:12px;line-height:1.45;color:#cbb99f}
+  .acoes{display:flex;gap:7px;margin-top:10px}
+  .acoes button{flex:1;background:#241a12;color:#f0e6d8;border:1px solid #4a3826;
+    border-radius:6px;padding:6px 4px;font-family:Verdana,Geneva,sans-serif;
+    font-size:10.5px;cursor:pointer}
+  .acoes button:hover{background:#32241a}
+  .acoes button:focus-visible{outline:2px solid #c98a4b;outline-offset:2px}
+  p.dica{position:fixed;right:16px;bottom:14px;margin:0;background:#14100c;
+    color:#cbb99f;border:1px solid #3a2e22;border-radius:6px;padding:6px 10px;
+    font-family:Verdana,Geneva,sans-serif;font-size:10.5px}
+  @media (max-width:560px){p.dica{display:none}header.hud h1{font-size:16px}}
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Copo de vidro com água e gelo sobre mesa de madeira, luz de janela"></canvas>
+<header class="hud">
+  <p class="selo">Hiper-realismo · refeito</p>
+  <h1>Copo com gelo, sem plástico</h1>
+  <p>Gelo transparente que refrata o fundo, condensação em gotas de verdade e madeira com veio e roughness.</p>
+  <div class="acoes">
+    <button id="btnOrbita" type="button">Pausar órbita</button>
+    <button id="btnReset" type="button">Voltar à vista</button>
+  </div>
+</header>
+<p class="dica">arrastar orbita · roda aproxima · a luz vem da janela</p>
+<script>
+"use strict";
+/* =====================================================================
+   Copo com gelo — refação hiper-realista em WebGL puro, arquivo único.
+   Decisões centrais (o que separa gelo de plástico fosco):
+   1. O gelo NÃO é pintado de branco. A cor dele é o fundo (mesa, parede,
+      janela) amostrado ao longo do raio refratado com IOR 1.31 e uma
+      dispersão cromática pequena. Branco só aparece onde o caminho
+      óptico dentro do cubo é longo (núcleo espesso) e ao longo de
+      rachaduras e microbolhas localizadas.
+   2. O vidro do copo é composto em duas camadas analíticas (parede da
+      frente e parede do fundo) sobre a cena marchada, para o gelo
+      continuar visível através dele. A condensação vive na camada da
+      frente como gotas com normal própria — sem pontinho branco solto.
+   3. Madeira de baixo contraste: veio largo deformado, poro alongado e
+      roughness variando. Nada de linha desenhada sobre tábua.
+   4. Janela contida e desfocada ao fundo, sem desenho de prédio.
+      Sem bloom: ACES com exposição contida e sombra de contato dura.
+   ===================================================================== */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false });
+if (!gl) { document.querySelector(".hud p").textContent = "WebGL indisponível neste navegador."; }
+
+const VERT = `
+attribute vec2 posicao;
+void main(){ gl_Position = vec4(posicao, 0.0, 1.0); }`;
+
+const FRAG = `
+precision highp float;
+uniform vec2 uRes;
+uniform float uTempo;
+uniform vec3 uCam;      /* posição da câmera */
+uniform vec3 uAlvo;     /* ponto olhado */
+uniform float uFoco;    /* distância focal em pixels */
+
+/* ---------- constantes de material e cena ---------- */
+const float IOR_GELO = 1.31;
+const float IOR_VIDRO = 1.50;
+const float F0_GELO = 0.028;    /* ((1.31-1)/(1.31+1))^2 */
+const float F0_VIDRO = 0.040;   /* ((1.50-1)/(1.50+1))^2 */
+const float F0_AGUA = 0.020;
+const float NIVEL_AGUA = 1.16;
+const float ALTURA_COPO = 1.60;
+const vec3 DIR_LUZ = normalize(vec3(-0.52, 0.72, -0.46)); /* da janela p/ cena */
+const vec3 COR_LUZ = vec3(1.30, 1.16, 0.96);
+
+/* ---------- ruído determinístico (sem textura externa) ---------- */
+float hash21(vec2 p){
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+float hash31(vec3 p){
+  p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float ruido2(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1, 0)), u.x),
+             mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), u.x), u.y);
+}
+float fbm2(vec2 p){
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 3; i++){ v += a * ruido2(p); p = p * 2.03 + 11.7; a *= 0.5; }
+  return v;
+}
+float ruido3(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  vec3 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(mix(hash31(i), hash31(i + vec3(1,0,0)), u.x),
+        mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), u.x), u.y),
+    mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), u.x),
+        mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), u.x), u.y), u.z);
+}
+float fbm3(vec3 p){
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 3; i++){ v += a * ruido3(p); p = p * 2.11 + 7.3; a *= 0.5; }
+  return v;
+}
+float fresnelSchlick(float cosT, float f0){
+  float m = clamp(1.0 - cosT, 0.0, 1.0);
+  return f0 + (1.0 - f0) * pow(m, 5.0);
+}
+vec3 aces(vec3 x){
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+/* ---------- ambiente para reflexão: céu, rebote e card da janela ---------- */
+vec3 ambiente(vec3 d){
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.16, 0.11, 0.08), vec3(0.42, 0.46, 0.52), pow(h, 1.4));
+  /* card retangular da janela: borda definida p/ o reflexo ter desenho */
+  vec3 dirJanela = normalize(vec3(-0.46, 0.34, -0.82));
+  vec3 eixoX = normalize(cross(vec3(0.0, 1.0, 0.0), dirJanela));
+  vec3 eixoY = cross(dirJanela, eixoX);
+  float frente = dot(d, dirJanela);
+  if (frente > 0.55){
+    vec2 uv = vec2(dot(d, eixoX), dot(d, eixoY)) / frente;
+    vec2 caixa = vec2(0.15, 0.23);
+    vec2 q = abs(uv) - caixa;
+    float dentro = 1.0 - smoothstep(-0.03, 0.05, max(q.x, q.y));
+    float travessa = 1.0 - smoothstep(0.012, 0.03, min(abs(uv.x), abs(uv.y)));
+    cor += vec3(0.95, 0.85, 0.70) * dentro * (1.0 - 0.75 * travessa);
+  }
+  return cor;
+}
+
+/* ---------- madeira: veio largo deformado, poro alongado, junta irregular ---------- */
+vec3 corMadeira(vec3 p, out float rugosidade){
+  float juntaZ = p.z + 0.12 * (fbm2(vec2(p.x * 0.6, 3.1)) - 0.5);
+  float tabua = floor(juntaZ / 0.92);
+  float tomTabua = 0.92 + 0.16 * hash21(vec2(tabua, 7.7));
+  /* anéis de crescimento deformados por fbm: veio largo, contraste baixo */
+  float deform = fbm2(vec2(p.x * 0.55, p.z * 1.6 + tabua * 4.3));
+  float anel = sin((p.z * 2.2 + deform * 5.6 + tabua * 2.9) * 3.14159);
+  float veio = 0.5 + 0.5 * anel;
+  veio = pow(veio, 1.6);
+  /* mancha tonal larga, como madeira de verdade e não papel de parede */
+  float mancha = deform; /* reusa a deformação: mancha larga sem custo extra */
+  vec3 clara = vec3(0.20, 0.118, 0.066);
+  vec3 escura = vec3(0.14, 0.078, 0.042);
+  vec3 cor = mix(clara, escura, veio * 0.16 + mancha * 0.42);
+  cor *= tomTabua;
+  /* poros alongados no sentido do veio: escuros, finos, sem virar listra */
+  float poro = ruido2(vec2(p.x * 5.0, p.z * 150.0 + deform * 22.0));
+  float poroFino = smoothstep(0.72, 0.96, poro);
+  cor *= 1.0 - 0.12 * poroFino;
+  /* junta entre tábuas: linha fina e irregular, não régua */
+  float fJunta = fract(juntaZ / 0.92);
+  float distJunta = min(fJunta, 1.0 - fJunta) * 0.92;
+  float junta = 1.0 - smoothstep(0.004, 0.016, distJunta);
+  cor *= 1.0 - 0.38 * junta;
+  /* desgaste: centro mais gasto reflete mais; veio e poro rugam */
+  float desgaste = ruido2(p.xz * 0.9 + 4.7);
+  rugosidade = clamp(0.48 + 0.30 * veio + 0.22 * poroFino - 0.20 * desgaste, 0.34, 0.92);
+  return cor;
+}
+
+/* sombra de contato dura + projetada + anel molhado + caustic contida */
+vec3 sombrearMesa(vec3 p, vec3 rd){
+  float rug;
+  vec3 albedo = corMadeira(p, rug);
+  vec3 n = vec3(0.0, 1.0, 0.0);
+  float dif = max(dot(n, DIR_LUZ), 0.0);
+  vec3 cor = albedo * (vec3(0.16, 0.145, 0.135) + COR_LUZ * dif * 0.80);
+  vec3 hv = normalize(DIR_LUZ - rd);
+  float esp = pow(max(dot(n, hv), 0.0), mix(140.0, 18.0, rug));
+  cor += COR_LUZ * esp * (1.0 - rug) * 0.35;
+  /* contato: borda estreita colada na base, sem penumbra de borracha */
+  float dBase = length(p.xz * vec2(1.0, 1.12));
+  float contato = (1.0 - smoothstep(0.66, 0.82, dBase)) * smoothstep(0.55, 0.62, dBase);
+  /* projetada alongada para longe da janela (direita e para a câmera) */
+  vec2 q = p.xz - vec2(0.34, 0.30);
+  float dProj = length(vec2(q.x * 0.78 + q.y * 0.35, -q.x * 0.35 + q.y * 1.25));
+  float projetada = 1.0 - smoothstep(0.42, 0.78, dProj);
+  cor *= 1.0 - 0.72 * contato - 0.46 * projetada * (1.0 - contato);
+  /* anel de condensação escorrida ao redor da base: escuro e brilhante */
+  float anelMolhado = smoothstep(0.56, 0.66, dBase) * (1.0 - smoothstep(0.74, 0.98, dBase));
+  cor *= 1.0 - 0.30 * anelMolhado;
+  cor += COR_LUZ * esp * anelMolhado * 0.4;
+  /* caustic da luz atravessando água e gelo: mancha quente, sem bloom */
+  vec2 qc = p.xz - vec2(0.62, 0.48);
+  float dCaustic = length(qc * vec2(1.15, 1.7));
+  float padrao = (dCaustic < 0.45) ? fbm2(p.xz * 9.0 + vec2(uTempo * 0.15, 0.0)) : 0.0;
+  float caustic = (1.0 - smoothstep(0.05, 0.42, dCaustic)) * smoothstep(0.45, 0.85, padrao);
+  cor += vec3(0.55, 0.44, 0.28) * caustic * 0.16;
+  return cor;
+}
+
+/* ---------- parede e janela contida, desfocada, sem desenho de prédio ---------- */
+vec3 corParede(vec3 p){
+  float plaster = ruido2(p.xy * 2.4);
+  vec3 cor = vec3(0.155, 0.135, 0.12) * (0.88 + 0.24 * plaster);
+  /* janela à esquerda, tamanho contido */
+  vec2 centro = vec2(-1.38, 2.08);
+  vec2 meia = vec2(0.66, 0.94);
+  vec2 q = abs(p.xy - centro) - meia;
+  float dJanela = max(q.x, q.y);
+  if (dJanela < 0.30){
+    vec2 uv = (p.xy - centro) / meia; /* -1..1 */
+    /* céu desfocado: gradiente frio em cima, quente no horizonte */
+    vec3 ceu = mix(vec3(0.62, 0.52, 0.40), vec3(0.34, 0.43, 0.55),
+                   smoothstep(-0.7, 0.9, uv.y));
+    /* massa distante fora de foco: curva suave, contraste baixo, sem prédio */
+    float horizonte = -0.18 + 0.22 * sin(uv.x * 2.1 + 0.7) + 0.10 * sin(uv.x * 5.3 + 2.0);
+    float massa = 1.0 - smoothstep(horizonte - 0.22, horizonte + 0.22, uv.y);
+    ceu = mix(ceu, vec3(0.38, 0.44, 0.50), massa * 0.55);
+    ceu *= 1.05; /* luminância contida: lê como luz sem estourar no ACES */
+    float dentro = 1.0 - smoothstep(-0.015, 0.015, dJanela);
+    cor = mix(cor, ceu, dentro);
+    /* moldura e travessas de madeira escura */
+    float moldura = 1.0 - smoothstep(0.070, 0.100, abs(dJanela + 0.050));
+    float travV = (1.0 - smoothstep(0.020, 0.034, abs(p.x - centro.x))) * dentro;
+    float travH = (1.0 - smoothstep(0.020, 0.034, abs(p.y - centro.y))) * dentro;
+    vec3 madeiraEscura = vec3(0.10, 0.07, 0.045);
+    cor = mix(cor, madeiraEscura, clamp(moldura + travV + travH, 0.0, 1.0));
+    /* vazamento de luz na parede ao redor da janela */
+    float vazamento = (1.0 - smoothstep(0.0, 0.85, max(dJanela, 0.0))) * (1.0 - dentro);
+    cor += vec3(0.13, 0.10, 0.07) * vazamento;
+  }
+  /* rodapé escuro e queda de luz nas bordas: contraste de foto */
+  cor *= 0.55 + 0.45 * smoothstep(0.0, 0.55, p.y);
+  cor *= 1.0 - 0.45 * smoothstep(1.2, 3.4, abs(p.x));
+  return cor;
+}
+
+/* fundo analítico amostrado pelo raio refratado: mesa ou parede/janela */
+vec3 fundo(vec3 ro, vec3 rd){
+  float tMesa = (rd.y < -0.001) ? (-ro.y / rd.y) : 1e5;
+  float tParede = (rd.z < -0.001) ? ((-2.6 - ro.z) / rd.z) : 1e5;
+  if (tMesa < tParede && tMesa < 30.0) return sombrearMesa(ro + rd * tMesa, rd);
+  if (tParede < 30.0) return corParede(ro + rd * tParede);
+  return ambiente(rd);
+}
+
+/* ---------- SDFs da cena marchada (mesa, parede, água, gelo, borda) ---------- */
+mat3 rotY(float a){ float c = cos(a), s = sin(a);
+  return mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c); }
+mat3 rotX(float a){ float c = cos(a), s = sin(a);
+  return mat3(1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c); }
+mat3 rotZ(float a){ float c = cos(a), s = sin(a);
+  return mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0); }
+
+/* cubo de gelo: caixa arredondada (borda derretendo), topo afundado,
+   superfície mordida por ruído de baixa amplitude. id 5,6,7 = cubo 0,1,2.
+   Só três cubos, nenhum acima da boca: o de cima flutua no menisco. */
+void paramsGelo(int id, out vec3 centro, out vec3 ang, out float meia, out float fase){
+  if (id == 5){ centro = vec3(-0.17, 0.58, 0.06); ang = vec3(0.35, 0.55, 0.18); meia = 0.215; fase = 0.0; }
+  else if (id == 6){ centro = vec3(0.19, 0.90, -0.10); ang = vec3(-0.22, -0.40, 0.42); meia = 0.205; fase = 2.1; }
+  else { centro = vec3(-0.04, 1.10, 0.15); ang = vec3(0.48, 0.30, -0.35); meia = 0.195; fase = 4.2; }
+  centro.y += sin(uTempo * 0.7 + fase) * 0.008;      /* flutuação discreta */
+  ang.x += sin(uTempo * 0.5 + fase) * 0.012;
+}
+float sdfGelo(vec3 p, int id, out vec3 local){
+  vec3 centro; vec3 ang; float meia; float fase;
+  paramsGelo(id, centro, ang, meia, fase);
+  float dEsfera = length(p - centro) - meia * 1.85;
+  if (dEsfera > 0.02){ local = p - centro; return dEsfera; } /* longe: sem ruído */
+  mat3 r = rotY(ang.y) * rotX(ang.x) * rotZ(ang.z);
+  local = (p - centro) * r; /* inversa = transposta (rotação) */
+  float raio = 0.085;                                 /* canto derretido, sem quina */
+  vec3 q = abs(local) - (meia - raio);
+  float d = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - raio;
+  /* topo afundado onde derreteu mais */
+  float afunda = smoothstep(0.05, meia, local.y) *
+                 (1.0 - smoothstep(0.0, meia * 0.9, length(local.xz)));
+  d += 0.030 * afunda;
+  /* mordida irregular da superfície, amplitude pequena p/ não virar pedra */
+  if (d < 0.06) d += 0.010 * (fbm3(local * 6.0 + fase * 3.0) - 0.5) * 2.0;
+  return d;
+}
+/* espessura real do cubo ao longo do raio refratado: marchar por dentro */
+float espessuraGelo(vec3 p, vec3 dir, int id){
+  float t = 0.01; vec3 loc;
+  for (int i = 0; i < 12; i++){
+    float d = sdfGelo(p + dir * t, id, loc);
+    if (d > 0.001) break;
+    t += max(-d, 0.012);
+    if (t > 0.85) break;
+  }
+  return t;
+}
+
+/* ---------- sombreamento do gelo: transmissão primeiro, branco só no núcleo ---------- */
+vec3 sombrearGelo(vec3 p, vec3 n, vec3 rd, int id){
+  vec3 loc; sdfGelo(p, id, loc);
+  float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+  float fres = fresnelSchlick(cosT, F0_GELO);
+  /* refração com dispersão: três amostras do fundo, IOR levemente distinto */
+  vec3 dirR = refract(rd, n, 1.0 / IOR_GELO);
+  if (dot(dirR, dirR) < 0.001) dirR = reflect(rd, n);
+  float esp = espessuraGelo(p, dirR, id);
+  vec3 origem = p + dirR * (esp + 0.02);
+  vec3 amostraR = fundo(origem, refract(rd, n, 1.0 / (IOR_GELO - 0.008)));
+  vec3 amostraB = fundo(origem, refract(rd, n, 1.0 / (IOR_GELO + 0.008)));
+  vec3 transmitido = vec3(amostraR.r, 0.5 * (amostraR.g + amostraB.g), amostraB.b);
+  /* absorção ciano proporcional ao caminho: borda fina fica cristalina */
+  vec3 absorcao = exp(-vec3(0.55, 0.26, 0.14) * esp);
+  transmitido *= absorcao * 1.12;
+  float lum = dot(transmitido, vec3(0.333));
+  transmitido = mix(transmitido, vec3(lum), 0.42); /* fundo sem saturar o cubo */
+  /* núcleo branco SÓ onde é espesso, modulado por rachadura interna */
+  float rachadura = 1.0 - abs(2.0 * fbm3(loc * 4.6 + float(id) * 7.0) - 1.0);
+  rachadura = smoothstep(0.80, 0.97, rachadura);
+  float nucleo = smoothstep(0.18, 0.48, esp) * (0.30 + 0.70 * rachadura);
+  /* microbolhas: células 3D esparsas dentro do volume, brilho contido */
+  vec3 celula = loc * 11.0;
+  vec3 idCel = floor(celula);
+  float sorteio = hash31(idCel + float(id) * 13.0);
+  vec3 centroBolha = idCel + 0.25 + 0.5 * vec3(hash31(idCel + 1.7),
+                                               hash31(idCel + 4.3),
+                                               hash31(idCel + 8.9));
+  float dBolha = length(celula - centroBolha);
+  float bolha = (1.0 - smoothstep(0.05, 0.16, dBolha)) *
+                step(0.45, sorteio) * smoothstep(0.16, 0.34, esp);
+  /* espalhamento interno com wrap: luz atravessando, não superfície pintada */
+  float wrap = clamp((dot(n, DIR_LUZ) + 0.65) / 1.65, 0.0, 1.0);
+  vec3 espalhado = vec3(0.80, 0.89, 0.95) * (0.20 + 0.60 * wrap);
+  vec3 cor = mix(transmitido, espalhado, clamp(nucleo * 0.74 + bolha * 0.35, 0.0, 0.84));
+  /* superfície molhada derretendo: glint estreito da janela */
+  vec3 hv = normalize(DIR_LUZ - rd);
+  float glint = pow(max(dot(n, hv), 0.0), 220.0);
+  cor += COR_LUZ * glint * 0.9;
+  /* reflexão do ambiente pelo fresnel */
+  cor = mix(cor, ambiente(reflect(rd, n)), clamp(fres * 1.15, 0.0, 0.85));
+  /* parte submersa ganha o tom da água */
+  float submerso = 1.0 - smoothstep(NIVEL_AGUA - 0.03, NIVEL_AGUA + 0.05, p.y);
+  cor = mix(cor, cor * vec3(0.82, 0.96, 1.0) + vec3(0.0, 0.02, 0.03), submerso * 0.55);
+  return cor;
+}
+
+vec3 sombrearAgua(vec3 corAtras, vec3 p, vec3 n, vec3 rd){
+  float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+  float fres = fresnelSchlick(cosT, F0_AGUA);
+  /* de cima a água é quase invisível: só reflexo rasante e o menisco */
+  vec3 cor = mix(corAtras * vec3(0.92, 0.99, 1.02),
+                 ambiente(reflect(rd, n)) * 0.55,
+                 clamp(0.04 + fres * 1.20, 0.0, 0.55));
+  /* anel de luz do menisco onde a normal inclina encostando no vidro */
+  float r = length(p.xz);
+  float anel = smoothstep(0.50, 0.545, r) * (1.0 - smoothstep(0.548, 0.575, r));
+  vec3 hv = normalize(DIR_LUZ - rd);
+  cor += COR_LUZ * pow(max(dot(n, hv), 0.0), 160.0) * 0.5;
+  cor += vec3(0.10, 0.13, 0.15) * anel * (0.35 + 0.65 * max(dot(n, DIR_LUZ), 0.0));
+  return cor;
+}
+
+vec3 sombrearVidroMarchado(vec3 p, vec3 n, vec3 rd){
+  float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+  float fres = fresnelSchlick(cosT, F0_VIDRO);
+  vec3 dirR = refract(rd, n, 1.0 / IOR_VIDRO);
+  if (dot(dirR, dirR) < 0.001) dirR = reflect(rd, n);
+  vec3 transmitido = fundo(p + dirR * 0.06, dirR);
+  /* base espessa puxa verde-azulado; borda fica quase neutra */
+  float base = 1.0 - smoothstep(0.05, 0.22, p.y);
+  transmitido = mix(transmitido, vec3(0.22, 0.32, 0.30), base * 0.30);
+  vec3 cor = mix(transmitido, ambiente(reflect(rd, n)), clamp(fres * 1.05, 0.0, 0.68));
+  vec3 hv = normalize(DIR_LUZ - rd);
+  cor += COR_LUZ * pow(max(dot(n, hv), 0.0), 260.0) * 0.7;
+  return cor;
+}
+
+/* ---------- condensação: gotas com normal, sem glitter ---------- */
+/* devolve quanto a gota cobre o pixel e perturba a normal do vidro.
+   Grade de ~2 mm por célula: gota de 1 a 3 mm, tamanho de foto real. */
+float condensacao(vec3 p, vec3 n, inout vec3 nGota){
+  float angulo = atan(p.z, p.x);
+  float arco = angulo * 0.60;                       /* comprimento de arco aprox. */
+  /* mais densa abaixo da linha da água, névoa fina acima */
+  float densidade = mix(1.0, 0.18, smoothstep(NIVEL_AGUA - 0.05, NIVEL_AGUA + 0.30, p.y));
+  vec2 grade = vec2(arco * 62.0, p.y * 62.0);
+  vec2 idCel = floor(grade);
+  float melhor = 1e5; vec2 melhorCentro = vec2(0.0); float melhorRaio = 0.0;
+  for (int j = -1; j <= 1; j++)
+  for (int i = -1; i <= 1; i++){
+    vec2 cel = idCel + vec2(float(i), float(j));
+    float sorteio = hash21(cel);
+    if (sorteio > 0.32 * densidade + 0.04) continue;   /* nem toda célula tem gota */
+    vec2 centro = cel + 0.2 + 0.6 * vec2(hash21(cel + 3.1), hash21(cel + 7.7));
+    float raio = 0.11 + 0.17 * hash21(cel + 5.3);      /* gotas de tamanhos variados */
+    float d = length(grade - centro) - raio;
+    if (d < melhor){ melhor = d; melhorCentro = centro; melhorRaio = raio; }
+  }
+  float cobertura = 1.0 - smoothstep(-0.03, 0.03, melhor);
+  if (cobertura > 0.001){
+    /* normal da calota: inclina do centro para a borda da gota */
+    vec2 desloc = (grade - melhorCentro) / max(melhorRaio, 0.001);
+    vec3 tangente = normalize(vec3(-sin(angulo), 0.0, cos(angulo)));
+    vec3 vertical = vec3(0.0, 1.0, 0.0);
+    float altura = sqrt(clamp(1.0 - dot(desloc, desloc), 0.0, 1.0));
+    nGota = normalize(n * (0.35 + 0.65 * altura) +
+                      (tangente * desloc.x + vertical * desloc.y) * 0.75);
+  }
+  /* névoa fria fina entre as gotas, sem pontinho branco */
+  float nevoa = ruido2(vec2(arco * 26.0, p.y * 26.0)) * 0.05 * densidade;
+  return clamp(cobertura + nevoa, 0.0, 1.0);
+}
+
+/* camada analítica do vidro (parede da frente ou do fundo) sobre a cena */
+vec3 camadaVidro(vec3 corAtras, vec3 p, vec3 n, vec3 rd, bool frente){
+  float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+  float fres = fresnelSchlick(cosT, F0_VIDRO);
+  vec3 nEfetiva = n;
+  float gota = 0.0;
+  if (frente) gota = condensacao(p, n, nEfetiva);
+  /* gota refrata: amostra o fundo deslocado e escurece um fio, sem brilhar sozinha */
+  vec3 dirR = refract(rd, nEfetiva, 1.0 / IOR_VIDRO);
+  if (dot(dirR, dirR) < 0.001) dirR = rd;
+  vec3 refratado = (gota > 0.03) ? fundo(p + dirR * 0.04, dirR) : corAtras;
+  vec3 base = mix(corAtras, refratado * 0.94, gota * 0.38);
+  float alfa = clamp(fres * 1.10 + gota * 0.05, 0.0, 0.85);
+  vec3 cor = mix(base, ambiente(reflect(rd, nEfetiva)) * 0.85, alfa);
+  /* glint da janela na parede do vidro e no topo das gotas */
+  vec3 hv = normalize(DIR_LUZ - rd);
+  float glint = pow(max(dot(nEfetiva, hv), 0.0), 240.0);
+  cor += COR_LUZ * glint * (0.40 + 0.12 * gota);
+  return cor;
+}
+
+/* interseção analítica com o cilindro afunilado do copo */
+bool intersectaCopo(vec3 ro, vec3 rd, out float tFrente, out float tFundo,
+                    out vec3 nFrente, out vec3 nFundo){
+  /* raio(y) = 0.565 + 0.047*y  (boca um pouco mais larga que a base) */
+  float a = 0.565, b = 0.047;
+  vec2 o = ro.xz, d = rd.xz;
+  float A = dot(d, d) - b * b * rd.y * rd.y;
+  float B = 2.0 * (dot(o, d) - b * rd.y * (a + b * ro.y));
+  float C = dot(o, o) - (a + b * ro.y) * (a + b * ro.y);
+  float disc = B * B - 4.0 * A * C;
+  tFrente = -1.0; tFundo = -1.0; nFrente = vec3(0.0, 0.0, 1.0); nFundo = nFrente;
+  if (disc < 0.0 || abs(A) < 1e-6) return false;
+  float raiz = sqrt(disc);
+  float t0 = (-B - raiz) / (2.0 * A);
+  float t1 = (-B + raiz) / (2.0 * A);
+  if (t0 > t1){ float tmp = t0; t0 = t1; t1 = tmp; }
+  vec3 p0 = ro + rd * t0, p1 = ro + rd * t1;
+  bool ok0 = t0 > 0.01 && p0.y > 0.03 && p0.y < ALTURA_COPO;
+  bool ok1 = t1 > 0.01 && p1.y > 0.03 && p1.y < ALTURA_COPO;
+  if (ok0){
+    tFrente = t0;
+    nFrente = normalize(vec3(p0.x, -b * length(p0.xz), p0.z));
+  }
+  if (ok1){
+    tFundo = t1;
+    nFundo = normalize(vec3(p1.x, -b * length(p1.xz), p1.z));
+  }
+  return ok0 || ok1;
+}
+
+/* normal do gelo pelo gradiente do próprio SDF (só do cubo atingido) */
+vec3 normalGelo(vec3 p, int id){
+  float e = 0.0016; vec3 loc; vec2 k = vec2(1.0, -1.0);
+  return normalize(k.xyy * sdfGelo(p + k.xyy * e, id, loc) +
+                   k.yyx * sdfGelo(p + k.yyx * e, id, loc) +
+                   k.yxy * sdfGelo(p + k.yxy * e, id, loc) +
+                   k.xxx * sdfGelo(p + k.xxx * e, id, loc));
+}
+/* marcha só dentro da esfera envolvente do cubo: leve e preciso */
+float intersectaGelo(vec3 ro, vec3 rd, int id){
+  vec3 centro; vec3 ang; float meia; float fase;
+  paramsGelo(id, centro, ang, meia, fase);
+  float raioEsf = meia * 1.85;
+  vec3 oc = ro - centro;
+  float bq = dot(oc, rd);
+  float cq = dot(oc, oc) - raioEsf * raioEsf;
+  float disc = bq * bq - cq;
+  if (disc < 0.0) return -1.0;
+  float t = max(-bq - sqrt(disc), 0.01);
+  float tFim = -bq + sqrt(disc);
+  vec3 loc;
+  for (int i = 0; i < 20; i++){
+    float d = sdfGelo(ro + rd * t, id, loc);
+    if (d < 0.0008) return t;
+    t += max(d * 0.9, 0.006);
+    if (t > tFim) break;
+  }
+  return -1.0;
+}
+
+void main(){
+  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uFoco;
+  vec3 frente = normalize(uAlvo - uCam);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 rd = normalize(frente + uv.x * direita + uv.y * cima);
+  vec3 ro = uCam;
+
+  /* interseções analíticas: mesa, parede, água, borda e base do copo.
+     Só o gelo é marchado, dentro da esfera de cada cubo. */
+  float t = 1e5; float id = -1.0; float tAgua = -1.0;
+  if (rd.y < -0.001){
+    float tm = -ro.y / rd.y;
+    if (tm > 0.01 && tm < t){ t = tm; id = 1.0; }
+    float ta = (NIVEL_AGUA - ro.y) / rd.y;      /* superfície da água (camada) */
+    vec3 pa = ro + rd * ta;
+    if (ta > 0.01 && length(pa.xz) < 0.552) tAgua = ta;
+    float tb = (ALTURA_COPO - ro.y) / rd.y;     /* anel da borda */
+    vec3 pb = ro + rd * tb;
+    float rb = length(pb.xz);
+    if (tb > 0.01 && tb < t && rb > 0.580 && rb < 0.640){ t = tb; id = 3.0; }
+  }
+  if (rd.z < -0.001){
+    float tp = (-2.6 - ro.z) / rd.z;
+    vec3 pp = ro + rd * tp;
+    if (tp > 0.01 && tp < t && pp.y > 0.0){ t = tp; id = 2.0; }
+  }
+  /* base espessa: lateral cilíndrica curta */
+  {
+    vec2 o = ro.xz, d = rd.xz;
+    float A = dot(d, d), B = 2.0 * dot(o, d), C = dot(o, o) - 0.565 * 0.565;
+    float disc = B * B - 4.0 * A * C;
+    if (disc > 0.0 && A > 1e-6){
+      float tBase = (-B - sqrt(disc)) / (2.0 * A);
+      vec3 pBase = ro + rd * tBase;
+      if (tBase > 0.01 && tBase < t && pBase.y > 0.0 && pBase.y < 0.15){ t = tBase; id = 3.0; }
+    }
+  }
+  for (int i = 0; i < 3; i++){
+    float tg = intersectaGelo(ro, rd, 5 + i);
+    if (tg > 0.0 && tg < t){ t = tg; id = float(5 + i); }
+  }
+
+  vec3 cor;
+  if (id < 0.0){
+    cor = ambiente(rd); t = 14.0;
+  } else {
+    vec3 p = ro + rd * t;
+    if (id < 1.5) cor = sombrearMesa(p, rd);
+    else if (id < 2.5) cor = corParede(p);
+    else if (id < 3.5){
+      vec3 n = (p.y > 1.0) ? vec3(0.0, 1.0, 0.0)
+                           : normalize(vec3(p.x, 0.0, p.z));
+      cor = sombrearVidroMarchado(p, n, rd);
+    }
+    else cor = sombrearGelo(p, normalGelo(p, int(id + 0.5)), rd, int(id + 0.5));
+    /* distância esfria e escurece: profundidade sem névoa lavando */
+    float nevoaDist = 1.0 - exp(-0.028 * t);
+    cor = mix(cor, vec3(0.13, 0.11, 0.10), nevoaDist * 0.55);
+  }
+
+  /* camada da água sobre o gelo submerso, antes do vidro da frente */
+  if (tAgua > 0.0 && tAgua < t){
+    vec3 pa = ro + rd * tAgua;
+    float r = max(length(pa.xz), 0.001);
+    float inclina = 0.38 * smoothstep(0.34, 0.552, r); /* menisco subindo */
+    vec3 n = normalize(vec3(-pa.x / r * inclina, 1.0, -pa.z / r * inclina));
+    cor = sombrearAgua(cor, pa, n, rd);
+  }
+  /* vidro em duas camadas, só onde está na frente do que foi atingido */
+  float tF, tB; vec3 nF, nB;
+  if (intersectaCopo(ro, rd, tF, tB, nF, nB)){
+    if (tB > 0.0 && tB < t) cor = camadaVidro(cor, ro + rd * tB, -nB, rd, false);
+    if (tF > 0.0 && tF < t) cor = camadaVidro(cor, ro + rd * tF, nF, rd, true);
+  }
+
+  /* ACES contido, sem bloom; vinheta fotográfica discreta */
+  cor = aces(cor * 1.06);
+  vec2 q = gl_FragCoord.xy / uRes - 0.5;
+  cor *= 1.0 - 0.32 * dot(q, q) * 1.6;
+  gl_FragColor = vec4(pow(clamp(cor, 0.0, 1.0), vec3(0.4545)), 1.0);
+}`;;
+
+/* ---------- programa, câmera e interação ---------- */
+const AZIMUTE_INICIAL = 0.34, ELEVACAO_INICIAL = 0.34, DISTANCIA_INICIAL = 4.35;
+const VELOCIDADE_ORBITA = 0.045; /* rad/s: órbita lenta de foto de produto */
+let azimute = AZIMUTE_INICIAL, elevacao = ELEVACAO_INICIAL, distancia = DISTANCIA_INICIAL;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+let tempoCena = 1.7, ultimoInstante = performance.now(), rafId = 0;
+const movimentoReduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let orbitando = !movimentoReduzido;
+
+function compilar(tipo, fonte){
+  const sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte); gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(sh));
+  return sh;
+}
+let programa, uni = {};
+if (gl){
+  programa = gl.createProgram();
+  gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  gl.useProgram(programa);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(programa, "posicao");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  for (const nome of ["uRes","uTempo","uCam","uAlvo","uFoco"])
+    uni[nome] = gl.getUniformLocation(programa, nome);
+}
+function redimensionar(){
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.0);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", redimensionar);
+redimensionar();
+
+function desenhar(agora){
+  rafId = requestAnimationFrame(desenhar);
+  const dt = Math.min((agora - ultimoInstante) / 1000, 0.05);
+  ultimoInstante = agora;
+  if (!movimentoReduzido){
+    tempoCena += dt;
+    if (orbitando && !arrastando) azimute += VELOCIDADE_ORBITA * dt;
+  }
+  if (!gl) return;
+  const alvo = [0, 0.86, 0];
+  const cam = [
+    alvo[0] + distancia * Math.cos(elevacao) * Math.sin(azimute),
+    alvo[1] + distancia * Math.sin(elevacao),
+    alvo[2] + distancia * Math.cos(elevacao) * Math.cos(azimute)
+  ];
+  gl.uniform2f(uni.uRes, canvas.width, canvas.height);
+  gl.uniform1f(uni.uTempo, tempoCena);
+  gl.uniform3fv(uni.uCam, cam);
+  gl.uniform3fv(uni.uAlvo, alvo);
+  gl.uniform1f(uni.uFoco, canvas.height * 1.45); /* ~38 graus verticais */
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+rafId = requestAnimationFrame(desenhar);
+
+function ligarArrasto(){
+  canvas.addEventListener("pointerdown", e => {
+    arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!arrastando) return;
+    azimute -= (e.clientX - ultimoX) * 0.005;
+    elevacao = Math.min(1.05, Math.max(0.06, elevacao + (e.clientY - ultimoY) * 0.004));
+    ultimoX = e.clientX; ultimoY = e.clientY;
+  });
+  const soltar = () => { arrastando = false; };
+  canvas.addEventListener("pointerup", soltar);
+  canvas.addEventListener("pointercancel", soltar);
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    distancia = Math.min(7.5, Math.max(3.0, distancia + e.deltaY * 0.0035));
+  }, { passive: false });
+}
+ligarArrasto();
+
+const btnOrbita = document.getElementById("btnOrbita");
+function rotularBotao(){ btnOrbita.textContent = orbitando ? "Pausar órbita" : "Retomar órbita"; }
+btnOrbita.addEventListener("click", () => { orbitando = !orbitando; rotularBotao(); });
+rotularBotao();
+document.getElementById("btnReset").addEventListener("click", () => {
+  azimute = AZIMUTE_INICIAL; elevacao = ELEVACAO_INICIAL; distancia = DISTANCIA_INICIAL;
+});
+document.addEventListener("visibilitychange", () => {
+  ultimoInstante = performance.now(); /* evita salto de tempo ao voltar */
+});
+</script>
+</body>
+</html>

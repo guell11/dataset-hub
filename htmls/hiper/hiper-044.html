@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Âmbar com inseto — luz atravessando a resina</title>
+<style>
+  /* Foto macro de bancada: nódulo de âmbar lapidado sobre nogueira escura,
+     contraluz quente de janela atrás à esquerda. HUD em bloco sólido opaco,
+     encostado no canto, sem competir com o brilho da pedra. */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: #120b06; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+          cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; left: 16px; bottom: 16px; z-index: 2;
+    background: #1a1109; color: #f0dcba;
+    border: 1px solid #46301a; border-left: 4px solid #c97a16;
+    padding: 10px 14px 9px; max-width: min(300px, calc(100vw - 32px));
+    box-shadow: 0 10px 26px rgba(0,0,0,.55);
+  }
+  #hud h1 { font-size: 18px; font-weight: normal; letter-spacing: .02em; line-height: 1.15; }
+  #hud p { font-family: system-ui, sans-serif; font-size: 12px; line-height: 1.45;
+           color: #c4a271; margin-top: 4px; }
+  #hud .dica { color: #8a6f4c; }
+  #fallback {
+    position: fixed; inset: 0; display: none; place-items: center; z-index: 3;
+    background: #1a1109; color: #f0dcba; text-align: center; padding: 24px;
+    font-family: system-ui, sans-serif; font-size: 15px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    #hud { left: 10px; bottom: 10px; padding: 8px 11px; }
+    #hud h1 { font-size: 15px; }
+    #hud p { font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Nódulo de âmbar lapidado com um inseto fossilizado em perfil dentro da resina, sobre madeira escura, com luz quente atravessando a pedra"></canvas>
+<div id="hud">
+  <h1>Âmbar com inseto</h1>
+  <p>Resina fossilizada, crosta fosca, riscos e um inseto preso há milhões de anos. Contraluz de janela sobre nogueira.</p>
+  <p class="dica">Arraste para girar · a luz atravessa a pedra</p>
+</div>
+<div id="fallback"><p>Este navegador não conseguiu abrir o WebGL.<br>O âmbar precisa dele para a luz atravessar a pedra.</p></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Âmbar hiper-realista em WebGL puro, sem biblioteca e sem arquivo externo.
+   A cena inteira é raymarching de SDF num fragment shader:
+
+   - o nódulo é um elipsoide deformado por ruído, cortado por quatro
+     planos de lapidação (facetas de verdade, não bolha lisa), com uma
+     lasca côncava na frente e a base achatada onde encosta no tampo;
+   - a superfície é imperfeita de propósito: crosta fosca oxidada em
+     manchas, picadas, riscos finos e ondulação de pedra polida à mão
+     modulam a roughness local de 0,06 a 0,85 e perturbam a normal —
+     brilho uniforme e liso é o que denuncia gelatina/plástico;
+   - a transmissão mede a espessura real de cada pixel marchando dentro
+     do volume pelo raio refratado (IOR 1,54) e aplica absorção de
+     Beer-Lambert por canal com sigma (0,50 / 1,38 / 3,25): o azul morre
+     primeiro, o coração grosso fica conhaque escuro e a borda fina fica
+     mel claro. Contraste de espessura, nunca laranja uniforme;
+   - dentro moram o inseto em perfil legível (abdômen segmentado que
+     afina para a ponta, tórax, cabeça, olho composto, seis pernas finas
+     dobradas em três pares, antenas longas e uma asa translúcida com
+     nervuras), microbolhas minúsculas em profundidade, detritos escuros
+     e as faixas de fluxo turvo das camadas da resina;
+   - a cáustica no tampo é contida e filamentosa, tingida de âmbar e
+     presa numa elipse ao lado da sombra — luz focada, não rede branca;
+   - madeira de nogueira com veio deformado, poro e junta, roughness
+     próprio sem verniz espelhado, sombra de contato dura sob a pedra;
+   - ambiente procedural com cartão de janela de borda definida para o
+     reflexo, Fresnel de Schlick com F0 0,045, highlight GGX, ACES com
+     exposição contida, gama e dither contra banding.
+
+   Régua: contraste de verdade. Fundo escuro, janela quente sem estourar
+   para branco, sombra dura na base. Nada lavado, nada de névoa.
+   ===================================================================== */
+
+var canvas = document.getElementById("cena");
+var gl = canvas.getContext("webgl", { antialias: false, depth: false, alpha: false })
+      || canvas.getContext("experimental-webgl");
+if (!gl) {
+  document.getElementById("fallback").style.display = "grid";
+  document.getElementById("hud").style.display = "none";
+  throw new Error("WebGL indisponível");
+}
+
+var VERT = [
+  "attribute vec2 aPos;",
+  "void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"uniform vec2  uRes;",
+"uniform float uTime;",
+"uniform float uYaw;",
+"uniform float uPitch;",
+"",
+"/* ---------- ruído e utilidades ---------- */",
+"float hash13(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }",
+"float hash11(float p){ p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }",
+"float noise3(vec3 p){",
+"  vec3 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  return mix(mix(mix(hash13(i),               hash13(i + vec3(1,0,0)), f.x),",
+"                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),",
+"             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),",
+"                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z);",
+"}",
+"float fbm(vec3 p){",
+"  float v = 0.0, a = 0.5;",
+"  for (int i = 0; i < 3; i++){ v += a * noise3(p); p = p * 2.07 + 11.7; a *= 0.5; }",
+"  return v;",
+"}",
+"mat3 rotX(float a){ float c = cos(a), s = sin(a); return mat3(1,0,0, 0,c,s, 0,-s,c); }",
+"mat3 rotY(float a){ float c = cos(a), s = sin(a); return mat3(c,0,-s, 0,1,0, s,0,c); }",
+"mat3 rotZ(float a){ float c = cos(a), s = sin(a); return mat3(c,s,0, -s,c,0, 0,0,1); }",
+"float smin(float a, float b, float k){",
+"  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);",
+"  return mix(b, a, h) - k * h * (1.0 - h);",
+"}",
+"float smax(float a, float b, float k){ return -smin(-a, -b, k); }",
+"float sdEllipsoid(vec3 p, vec3 r){",
+"  float k0 = length(p / r);",
+"  float k1 = length(p / (r * r));",
+"  return k0 * (k0 - 1.0) / max(k1, 1e-5);",
+"}",
+"float sdCapsule(vec3 p, vec3 a, vec3 b, float r){",
+"  vec3 pa = p - a, ba = b - a;",
+"  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);",
+"  return length(pa - ba * h) - r;",
+"}",
+"",
+"/* ---------- o nódulo de âmbar ---------- */",
+"/* Elipsoide deformado + facetas de lapidação + lasca côncava + base plana.",
+"   As facetas quebram a silhueta de feijão: cada plano devolve uma face com",
+"   normal própria, e é nela que o reflexo da janela desenha borda. */",
+"float sdAmbarPrincipal(vec3 p){",
+"  vec3 q = p - vec3(0.0, 0.57, 0.0);",
+"  float deform = (noise3(q * 1.7 + 4.2) - 0.5) * 0.20",
+"               + (noise3(q * 3.9 + 8.0) - 0.5) * 0.07",
+"               + (noise3(q * 8.5 + 2.0) - 0.5) * 0.025;",
+"  float d = sdEllipsoid(q, vec3(1.06, 0.63, 0.79)) + deform;",
+"  d = smax(d, dot(q, normalize(vec3(-0.38, 0.82, 0.42))) - 0.54, 0.045);",
+"  d = smax(d, dot(q, normalize(vec3( 0.82, 0.30, 0.48))) - 0.84, 0.045);",
+"  d = smax(d, dot(q, normalize(vec3(-0.88, 0.12, 0.34))) - 0.95, 0.045);",
+"  d = smax(d, dot(q, normalize(vec3( 0.15, 0.55,-0.82))) - 0.65, 0.045);",
+"  d = smax(d, dot(q, normalize(vec3(-0.25,-0.35, 0.90))) - 0.78, 0.040);",
+"  d = smax(d, -(length(p - vec3(0.92, 0.30, 0.58)) - 0.17), 0.020);",
+"  d = smax(d, 0.02 - p.y, 0.055);",
+"  return d;",
+"}",
+"float sdAmbar(vec3 p){ return sdAmbarPrincipal(p); }",
+"",
+"/* ---------- o inseto, em perfil ---------- */",
+"/* Corpo no plano do perfil (eixo x, pernas no plano xy): é assim que um",
+"   inseto preso lê numa foto de âmbar — abdômen segmentado afinando para",
+"   a ponta, tórax, cabeça com olho, três pares de pernas finas dobradas,",
+"   antenas longas para a frente. As pernas do lado de lá ficam em z",
+"   negativo, mais finas e mais escuras: profundidade, não aranha. */",
+"vec3 insetoLocal(vec3 p){",
+"  vec3 q = p - vec3(-0.04, 0.62, 0.10);",
+"  q = rotZ(0.07) * q;",
+"  q = rotY(-0.10) * q;",
+"  return q;",
+"}",
+"float sdInseto(vec3 p){",
+"  if (length(p - vec3(-0.04, 0.62, 0.10)) > 1.15) return 2.0;",
+"  vec3 q = insetoLocal(p);",
+"  /* abdômen: cinco segmentos que afinam e curvam levemente para baixo */",
+"  float d = sdEllipsoid(q - vec3(-0.10, 0.01, 0.0), vec3(0.150, 0.125, 0.115));",
+"  d = smin(d, sdEllipsoid(q - vec3(-0.26,-0.01, 0.0), vec3(0.135, 0.110, 0.100)), 0.030);",
+"  d = smin(d, sdEllipsoid(q - vec3(-0.41,-0.04, 0.0), vec3(0.115, 0.092, 0.085)), 0.026);",
+"  d = smin(d, sdEllipsoid(q - vec3(-0.54,-0.08, 0.0), vec3(0.090, 0.072, 0.066)), 0.022);",
+"  d = smin(d, sdEllipsoid(q - vec3(-0.65,-0.13, 0.0), vec3(0.060, 0.050, 0.046)), 0.018);",
+"  /* tórax musculoso e cabeça */",
+"  d = smin(d, sdEllipsoid(q - vec3(0.10, 0.03, 0.0), vec3(0.165, 0.150, 0.130)), 0.045);",
+"  d = smin(d, sdEllipsoid(q - vec3(0.33, 0.08, 0.0), vec3(0.110, 0.100, 0.095)), 0.035);",
+"  d = smin(d, length(q - vec3(0.37, 0.12, 0.062)) - 0.052, 0.016);",
+"  d = smin(d, length(q - vec3(0.37, 0.12,-0.062)) - 0.046, 0.016);",
+"  /* pernas do lado de cá (z positivo): coxa, canela longa, tarso */",
+"  float z1 = 0.075;",
+"  d = smin(d, sdCapsule(q, vec3( 0.20,-0.05,z1), vec3( 0.43,-0.12,z1), 0.020), 0.010);",
+"  d = smin(d, sdCapsule(q, vec3( 0.43,-0.12,z1), vec3( 0.57,-0.40,z1), 0.014), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3( 0.57,-0.40,z1), vec3( 0.68,-0.44,z1), 0.006), 0.005);",
+"  d = smin(d, sdCapsule(q, vec3( 0.08,-0.08,z1), vec3( 0.12,-0.26,z1), 0.021), 0.010);",
+"  d = smin(d, sdCapsule(q, vec3( 0.12,-0.26,z1), vec3( 0.03,-0.52,z1), 0.014), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3( 0.03,-0.52,z1), vec3(-0.06,-0.56,z1), 0.006), 0.005);",
+"  d = smin(d, sdCapsule(q, vec3(-0.03,-0.06,z1), vec3(-0.30,-0.18,z1), 0.021), 0.010);",
+"  d = smin(d, sdCapsule(q, vec3(-0.30,-0.18,z1), vec3(-0.55,-0.44,z1), 0.014), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3(-0.55,-0.44,z1), vec3(-0.66,-0.47,z1), 0.006), 0.005);",
+"  /* pernas do lado de lá: deslocadas, mais finas, lidas através da resina */",
+"  float z2 = -0.085;",
+"  d = smin(d, sdCapsule(q, vec3( 0.17,-0.05,z2), vec3( 0.36,-0.16,z2), 0.013), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3( 0.36,-0.16,z2), vec3( 0.46,-0.42,z2), 0.009), 0.006);",
+"  d = smin(d, sdCapsule(q, vec3( 0.05,-0.08,z2), vec3( 0.04,-0.28,z2), 0.013), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3( 0.04,-0.28,z2), vec3(-0.08,-0.50,z2), 0.009), 0.006);",
+"  d = smin(d, sdCapsule(q, vec3(-0.06,-0.06,z2), vec3(-0.34,-0.22,z2), 0.013), 0.008);",
+"  d = smin(d, sdCapsule(q, vec3(-0.34,-0.22,z2), vec3(-0.60,-0.42,z2), 0.009), 0.006);",
+"  /* antenas longas, curvadas em dois trechos, e a tromba curta */",
+"  d = smin(d, sdCapsule(q, vec3(0.41,0.15, 0.035), vec3(0.62,0.31, 0.055), 0.010), 0.006);",
+"  d = smin(d, sdCapsule(q, vec3(0.62,0.31, 0.055), vec3(0.82,0.33, 0.070), 0.007), 0.005);",
+"  d = smin(d, sdCapsule(q, vec3(0.41,0.15,-0.035), vec3(0.58,0.28,-0.055), 0.0065), 0.006);",
+"  d = smin(d, sdCapsule(q, vec3(0.58,0.28,-0.055), vec3(0.74,0.28,-0.070), 0.0045), 0.005);",
+"  d = smin(d, sdCapsule(q, vec3(0.42,0.02, 0.0), vec3(0.54,-0.08, 0.0), 0.009), 0.006);",
+"  return d;",
+"}",
+"/* Asa: lâmina fina e alongada sobre o abdômen, translúcida com nervuras. */",
+"float sdAsa(vec3 p){",
+"  if (length(p - vec3(-0.04, 0.62, 0.10)) > 1.15) return 2.0;",
+"  vec3 q = insetoLocal(p);",
+"  vec3 w = rotZ(0.30) * (q - vec3(-0.20, 0.21, 0.030));",
+"  return sdEllipsoid(w, vec3(0.43, 0.072, 0.013));",
+"}",
+"vec3 normalInseto(vec3 p){",
+"  vec2 e = vec2(0.0022, -0.0022);",
+"  return normalize(e.xyy * sdInseto(p + e.xyy) + e.yyx * sdInseto(p + e.yyx) +",
+"                   e.yxy * sdInseto(p + e.yxy) + e.xxx * sdInseto(p + e.xxx));",
+"}",
+"",
+"/* ---------- cena e normais ---------- */",
+"vec2 cena(vec3 p){",
+"  float madeira = p.y;",
+"  float ambar = sdAmbar(p);",
+"  return madeira < ambar ? vec2(madeira, 0.0) : vec2(ambar, 1.0);",
+"}",
+"vec3 normalCena(vec3 p){",
+"  vec2 e = vec2(0.0016, -0.0016);",
+"  return normalize(e.xyy * cena(p + e.xyy).x + e.yyx * cena(p + e.yyx).x +",
+"                   e.yxy * cena(p + e.yxy).x + e.xxx * cena(p + e.xxx).x);",
+"}",
+"",
+"/* ---------- luz, ambiente e PBR ---------- */",
+"const vec3 LUZ_DIR = vec3(-0.52, 0.72, -0.46);",
+"const vec3 LUZ_COR = vec3(3.1, 2.15, 1.25);",
+"const vec3 PREENCHIMENTO = vec3(0.62, 0.30, 0.78);",
+"vec3 ambiente(vec3 d){",
+"  float ceu = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);",
+"  vec3 col = mix(vec3(0.045, 0.028, 0.016), vec3(0.16, 0.11, 0.07), pow(ceu, 1.6));",
+"  /* cartão de janela atrás à esquerda, com travessas: borda no reflexo */",
+"  vec3 janelaDir = normalize(vec3(-0.58, 0.42, -0.70));",
+"  float w = dot(d, janelaDir);",
+"  vec3 lado = normalize(cross(vec3(0.0, 1.0, 0.0), janelaDir));",
+"  vec3 cima = cross(janelaDir, lado);",
+"  vec2 uv = vec2(dot(d, lado), dot(d, cima)) / max(w, 0.15);",
+"  vec2 meia = vec2(0.42, 0.55);",
+"  vec2 dentro = 1.0 - smoothstep(meia - 0.035, meia, abs(uv));",
+"  float janela = dentro.x * dentro.y * smoothstep(0.78, 0.92, w);",
+"  float travessa = smoothstep(0.016, 0.030, abs(uv.x)) * smoothstep(0.016, 0.030, abs(uv.y));",
+"  col += vec3(1.85, 1.18, 0.60) * janela * (0.35 + 0.65 * travessa);",
+"  /* cartão frio fraco à direita, só para separar a silhueta do fundo */",
+"  float frio = pow(max(dot(d, normalize(vec3(0.85, 0.25, 0.35))), 0.0), 6.0);",
+"  col += vec3(0.10, 0.13, 0.18) * frio;",
+"  /* rebote quente do tampo por baixo */",
+"  col += vec3(0.16, 0.08, 0.03) * pow(clamp(-d.y, 0.0, 1.0), 2.0);",
+"  return col;",
+"}",
+"float D_GGX(float ndh, float rough){",
+"  float a = rough * rough;",
+"  float a2 = a * a;",
+"  float den = ndh * ndh * (a2 - 1.0) + 1.0;",
+"  return a2 / max(3.14159 * den * den, 1e-6);",
+"}",
+"float G_Smith(float ndv, float ndl, float rough){",
+"  float k = rough * rough * 0.5;",
+"  float gv = ndv / max(ndv * (1.0 - k) + k, 1e-5);",
+"  float gl = ndl / max(ndl * (1.0 - k) + k, 1e-5);",
+"  return gv * gl;",
+"}",
+"vec3 F_Schlick(float cosT, vec3 f0){",
+"  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);",
+"}",
+"vec3 especularGGX(vec3 n, vec3 v, vec3 l, float rough, vec3 f0, vec3 corLuz){",
+"  vec3 h = normalize(v + l);",
+"  float ndv = max(dot(n, v), 1e-4);",
+"  float ndl = max(dot(n, l), 0.0);",
+"  float ndh = max(dot(n, h), 0.0);",
+"  float vdh = max(dot(v, h), 0.0);",
+"  vec3 f = F_Schlick(vdh, f0);",
+"  float d = D_GGX(ndh, rough);",
+"  float g = G_Smith(ndv, ndl, rough);",
+"  return corLuz * f * d * g * ndl / max(4.0 * ndv, 1e-4);",
+"}",
+"",
+"/* ---------- superfície imperfeita do âmbar ---------- */",
+"/* Crosta fosca oxidada, picadas e riscos: a mesma máscara que sobe a",
+"   roughness também escurece para marrom opaco e afunda a normal. */",
+"float alturaSuperficie(vec3 p){",
+"  float ondulacao = noise3(p * 7.0 + 3.0) * 0.010;",
+"  float picada = smoothstep(0.76, 0.96, noise3(p * 24.0 + 9.0)) * -0.012;",
+"  float grao = noise3(p * 46.0) * 0.004;",
+"  return ondulacao + picada + grao;",
+"}",
+"vec3 perturbarNormal(vec3 p, vec3 n, float forca){",
+"  float e = 0.012;",
+"  vec3 g = vec3(",
+"    alturaSuperficie(p + vec3(e,0,0)) - alturaSuperficie(p - vec3(e,0,0)),",
+"    alturaSuperficie(p + vec3(0,e,0)) - alturaSuperficie(p - vec3(0,e,0)),",
+"    alturaSuperficie(p + vec3(0,0,e)) - alturaSuperficie(p - vec3(0,0,e))) / (2.0 * e);",
+"  g -= n * dot(g, n);",
+"  return normalize(n - g * forca);",
+"}",
+"float mascaraCrosta(vec3 p){",
+"  float mancha = fbm(p * 1.8 + 23.0);",
+"  float crosta = smoothstep(0.56, 0.80, mancha);",
+"  crosta += smoothstep(0.78, 0.95, noise3(p * 6.0 + 31.0)) * 0.18;",
+"  return clamp(crosta, 0.0, 1.0);",
+"}",
+"float mascaraRisco(vec3 p){",
+"  float linha = noise3(vec3(p.x * 3.0 + p.y * 60.0, p.y * 3.0 - p.x * 52.0, p.z * 20.0));",
+"  float risco = smoothstep(0.972, 0.996, linha);",
+"  float linha2 = noise3(vec3(p.z * 40.0 - p.y * 30.0, p.x * 36.0, p.y * 6.0 + 7.0));",
+"  risco = max(risco, smoothstep(0.978, 0.996, linha2) * 0.8);",
+"  return risco;",
+"}",
+"",
+"/* ---------- madeira, sombra e cáustica ---------- */",
+"vec3 corMadeira(vec3 p, out float rough){",
+"  vec2 q = p.xz;",
+"  float deform = fbm(vec3(q * vec2(0.55, 1.6), 4.0)) * 1.4;",
+"  float veio = sin((q.y * 5.0 + deform * 3.2 + q.x * 0.35) * 3.14159);",
+"  float faixa = smoothstep(-0.85, 0.95, veio);",
+"  float fibra = noise3(vec3(q.x * 3.0, 1.0, q.y * 90.0));",
+"  float poro = smoothstep(0.74, 0.96, noise3(vec3(q.x * 30.0, 7.0, q.y * 110.0)));",
+"  vec3 escura = vec3(0.045, 0.026, 0.014);",
+"  vec3 clara  = vec3(0.115, 0.064, 0.031);",
+"  vec3 col = mix(escura, clara, faixa * 0.55 + fibra * 0.20);",
+"  col *= 0.82 + 0.36 * fbm(vec3(q * 1.3, 8.0));",
+"  col *= 1.0 - poro * 0.45;",
+"  /* nó fora do centro, com anéis próprios */",
+"  vec2 kp = q - vec2(-2.35, -1.15);",
+"  float mascaraNo = 1.0 - smoothstep(0.10, 0.55, length(kp * vec2(1.0, 1.7)));",
+"  float anel = sin(length(kp * vec2(1.0, 1.7)) * 46.0);",
+"  col = mix(col, mix(escura * 0.7, clara * 0.8, smoothstep(-0.6, 0.8, anel)), mascaraNo * 0.75);",
+"  /* junta entre tábuas */",
+"  float junta = 1.0 - smoothstep(0.004, 0.013, abs(fract(q.y / 1.45 + 0.5) - 0.5) * 1.45);",
+"  col *= 1.0 - junta * 0.55;",
+"  rough = clamp(0.58 + faixa * 0.18 + poro * 0.22 - fibra * 0.10, 0.45, 0.92);",
+"  return col;",
+"}",
+"float sombraContato(vec2 q){",
+"  vec2 e = (q - vec2(0.20, 0.16)) / vec2(1.18, 0.88);",
+"  float d = length(e);",
+"  float nucleo = 1.0 - smoothstep(0.78, 1.00, d);",
+"  float penumbra = 1.0 - smoothstep(0.95, 1.50, d);",
+"  float sombra = clamp(nucleo * 0.88 + penumbra * 0.42, 0.0, 0.92);",
+"  return sombra;",
+"}",
+"/* Cáustica contida: filamentos finos de luz âmbar dentro de uma elipse",
+"   ao lado da sombra, do lado oposto ao da janela. Intensidade baixa e",
+"   cor de mel — nunca rede branca desenhada sobre o tampo. */",
+"vec3 caustica(vec2 q){",
+"  vec2 c = q - vec2(0.72, 0.78);",
+"  float ang = 0.55;",
+"  vec2 r = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * c;",
+"  float elipse = length(r / vec2(1.05, 0.62));",
+"  float mascara = 1.0 - smoothstep(0.45, 1.0, elipse);",
+"  if (mascara <= 0.001) return vec3(0.0);",
+"  vec2 w = r * vec2(2.6, 3.8);",
+"  float n1 = fbm(vec3(w + vec2(fbm(vec3(w * 0.7, 1.0)) * 1.6), 5.0));",
+"  float fil1 = pow(clamp(1.0 - abs(n1 * 2.0 - 1.0), 0.0, 1.0), 9.0);",
+"  float n2 = fbm(vec3(w * 2.3 + 13.0, 9.0));",
+"  float fil2 = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), 14.0);",
+"  float filamento = fil1 * 0.75 + fil2 * 0.45;",
+"  vec3 mel = vec3(1.0, 0.36, 0.05);",
+"  return mel * mascara * (filamento * 0.28 + 0.04);",
+"}",
+"vec3 sombrearMadeira(vec3 p, vec3 rd){",
+"  float rough;",
+"  vec3 albedo = corMadeira(p, rough);",
+"  vec3 n = normalize(vec3((noise3(p * vec3(18.0, 1.0, 60.0)) - 0.5) * 0.06, 1.0,",
+"                          (noise3(p * vec3(50.0, 1.0, 14.0)) - 0.5) * 0.06));",
+"  vec3 v = -rd;",
+"  vec3 l = normalize(LUZ_DIR);",
+"  float ndl = max(dot(n, l), 0.0);",
+"  float sombra = sombraContato(p.xz);",
+"  vec3 col = albedo * (vec3(0.10, 0.07, 0.045) + LUZ_COR * ndl * (1.0 - sombra) * 0.50);",
+"  col += especularGGX(n, v, l, rough, vec3(0.035), LUZ_COR) * (1.0 - sombra) * 0.35;",
+"  col += albedo * ambiente(reflect(rd, n)) * 0.10;",
+"  col += caustica(p.xz) * (1.0 - sombra * 0.75);",
+"  float longe = smoothstep(5.0, 11.0, length(p.xz));",
+"  col = mix(col, vec3(0.035, 0.022, 0.014), longe * 0.85);",
+"  return col;",
+"}",
+"",
+"/* ---------- interior: transmissão, inseto, bolhas ---------- */",
+"/* Marcha dentro do volume pelo raio refratado medindo a espessura e",
+"   procurando o inseto e a asa. Devolve espessura, distância de entrada",
+"   até o corpo e até a asa, e o ponto de cada um para sombrear. */",
+"struct Interior { float espessura; float tCorpo; vec3 pCorpo; float tAsa; vec3 pAsa; float turvo; };",
+"Interior marcharInterior(vec3 origem, vec3 dir){",
+"  Interior it;",
+"  it.espessura = 0.0; it.tCorpo = -1.0; it.pCorpo = origem;",
+"  it.tAsa = -1.0; it.pAsa = origem; it.turvo = 0.0;",
+"  float t = 0.02;",
+"  float minCorpo = 10.0;",
+"  for (int i = 0; i < 68; i++){",
+"    vec3 p = origem + dir * t;",
+"    float dAmbar = sdAmbarPrincipal(p);",
+"    if (dAmbar > 0.004 && t > 0.05){ it.espessura = t; break; }",
+"    float dCorpo = sdInseto(p);",
+"    minCorpo = min(minCorpo, dCorpo);",
+"    if (dCorpo < 0.006 && it.tCorpo < 0.0){ it.tCorpo = t; it.pCorpo = p; }",
+"    float dAsa = sdAsa(p);",
+"    if (dAsa < 0.005 && it.tAsa < 0.0){ it.tAsa = t; it.pAsa = p; }",
+"    if (i - (i / 6) * 6 == 0){",
+"      float fluxo = fbm(vec3(p.x * 1.4, p.y * 5.5, p.z * 1.4) + 6.0);",
+"      it.turvo += smoothstep(0.42, 0.85, fluxo) * 0.16;",
+"    }",
+"    t += 0.028;",
+"    if (t > 2.6){ it.espessura = t; break; }",
+"  }",
+"  if (it.espessura <= 0.0) it.espessura = t;",
+"  /* cobertura suave da silhueta: raio que raspa o corpo ainda o desenha */",
+"  if (it.tCorpo < 0.0 && minCorpo < 0.030) it.tCorpo = -2.0 - minCorpo;",
+"  return it;",
+"}",
+"/* Microbolhas e detritos: esferas minúsculas intersectadas analiticamente",
+"   pelo raio interno. Bolha é ponto claro pequeno, detrito é ponto escuro;",
+"   nada de anelzinho desenhado. Posições por hash dentro do elipsoide. */",
+"vec2 bolhasEDetritos(vec3 origem, vec3 dir, float tMax){",
+"  float claro = 0.0;",
+"  float escuro = 0.0;",
+"  for (int i = 0; i < 42; i++){",
+"    float fi = float(i);",
+"    vec3 h = vec3(hash11(fi * 1.37 + 0.11), hash11(fi * 2.11 + 4.7), hash11(fi * 3.71 + 9.3));",
+"    vec3 centro = vec3(0.0, 0.57, 0.0) + (h * 2.0 - 1.0) * vec3(0.82, 0.42, 0.58);",
+"    float raio = 0.006 + hash11(fi * 5.3 + 1.9) * 0.016;",
+"    vec3 oc = origem - centro;",
+"    float b = dot(oc, dir);",
+"    float c = dot(oc, oc) - raio * raio;",
+"    float disc = b * b - c;",
+"    if (disc < 0.0) continue;",
+"    float t = -b - sqrt(disc);",
+"    if (t < 0.02 || t > tMax) continue;",
+"    float atenua = exp(-t * 1.1);",
+"    if (hash11(fi * 7.9 + 2.2) < 0.62) claro += atenua * 0.55;",
+"    else escuro += atenua * 0.50;",
+"  }",
+"  return vec2(clamp(claro, 0.0, 0.8), clamp(escuro, 0.0, 0.8));",
+"}",
+"vec3 corInseto(vec3 p, vec3 rd){",
+"  vec3 q = insetoLocal(p);",
+"  vec3 n = normalInseto(p);",
+"  vec3 l = normalize(LUZ_DIR);",
+"  float ndl = max(dot(n, l), 0.0);",
+"  /* quitina marrom-escura, nunca silhueta preta chapada */",
+"  vec3 base = vec3(0.070, 0.030, 0.013);",
+"  /* sulcos entre os segmentos do abdômen */",
+"  float sulco = smoothstep(0.55, 0.95, sin(q.x * 42.0 + 1.2) * 0.5 + 0.5);",
+"  float noAbdomen = 1.0 - smoothstep(-0.02, 0.10, q.x);",
+"  base *= 1.0 - sulco * noAbdomen * smoothstep(-0.22, -0.08, q.y) * 0.55;",
+"  /* tórax um pouco mais quente, olho quase preto e brilhante */",
+"  base = mix(base, vec3(0.105, 0.045, 0.018), smoothstep(0.0, 0.22, q.x) * 0.6);",
+"  float olho = 1.0 - smoothstep(0.030, 0.058, length(q - vec3(0.37, 0.12, 0.062)));",
+"  base = mix(base, vec3(0.030, 0.018, 0.012), olho);",
+"  /* pernas do lado de lá, vistas através de mais resina, escurecem */",
+"  base *= mix(0.55, 1.0, smoothstep(-0.09, 0.02, q.z));",
+"  vec3 col = base * (vec3(0.30, 0.19, 0.10) + LUZ_COR * ndl * 0.75);",
+"  col += especularGGX(n, -rd, l, mix(0.38, 0.12, olho), vec3(0.05), LUZ_COR) * 0.35;",
+"  /* fio de contraluz âmbar contornando o corpo dentro da pedra */",
+"  float rim = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);",
+"  col += vec3(0.85, 0.38, 0.08) * rim * 0.16;",
+"  return col;",
+"}",
+"vec3 corAsa(vec3 p){",
+"  vec3 q = insetoLocal(p);",
+"  vec3 w = rotZ(0.30) * (q - vec3(-0.20, 0.21, 0.030));",
+"  /* nervuras longitudinais finas sobre a lâmina pálida */",
+"  float nervura = smoothstep(0.88, 0.99, sin(w.y * 55.0 + w.x * 5.0) * 0.5 + 0.5);",
+"  float borda = smoothstep(0.55, 0.98, length(w.xy / vec2(0.46, 0.105)));",
+"  vec3 col = mix(vec3(0.48, 0.28, 0.11), vec3(0.26, 0.13, 0.04), nervura * 0.45 + borda * 0.35);",
+"  return col;",
+"}",
+"",
+"/* ---------- sombrear o âmbar ---------- */",
+"vec3 sombrearAmbar(vec3 p, vec3 rd){",
+"  vec3 nGeo = normalCena(p);",
+"  float crosta = mascaraCrosta(p);",
+"  float risco = mascaraRisco(p);",
+"  float picada = smoothstep(0.76, 0.96, noise3(p * 24.0 + 9.0));",
+"  float rough = clamp(0.09 + crosta * 0.58 + risco * 0.30 + picada * 0.25",
+"                      + noise3(p * 11.0 + 5.0) * 0.10, 0.06, 0.85);",
+"  vec3 n = perturbarNormal(p, nGeo, 0.32 + crosta * 0.5);",
+"  if (dot(n, -rd) < 0.02) n = normalize(mix(n, nGeo, 0.7));",
+"  vec3 v = -rd;",
+"  float ndv = max(dot(n, v), 0.0);",
+"  vec3 l = normalize(LUZ_DIR);",
+"",
+"  /* transmissão: refrata, mede a espessura, absorve por canal */",
+"  vec3 refr = refract(rd, n, 1.0 / 1.54);",
+"  if (dot(refr, refr) < 0.001) refr = rd;",
+"  refr = normalize(refr);",
+"  Interior it = marcharInterior(p + refr * 0.015, refr);",
+"  float espessura = max(it.espessura, 0.02);",
+"  vec3 sigma = vec3(0.50, 1.38, 3.25);",
+"  vec3 absorcao = exp(-sigma * espessura);",
+"  vec3 fundo = ambiente(refr) * 1.35 + vec3(0.55, 0.30, 0.12) * pow(max(dot(refr, l), 0.0), 3.0);",
+"  vec3 transmitido = fundo * absorcao * 2.7;",
+"  /* espalhamento para a frente: o coração acende contra a janela,",
+"     mas a absorção segura o centro escuro e a borda fina fica mel */",
+"  float frente = pow(max(dot(rd, -l), 0.0), 2.5);",
+"  transmitido += vec3(1.0, 0.42, 0.08) * frente * (1.0 - exp(-espessura * 1.4)) * absorcao * 1.45;",
+"  transmitido += vec3(1.0, 0.55, 0.16) * exp(-espessura * 2.6) * 0.55;",
+"  /* fluxo turvo das camadas escurece e tira a uniformidade de gelatina */",
+"  transmitido *= 1.0 - clamp(it.turvo, 0.0, 0.55);",
+"  transmitido = mix(transmitido, transmitido * vec3(0.72, 0.55, 0.42), clamp(it.turvo * 1.4, 0.0, 0.6));",
+"",
+"  /* asa translúcida atrás da superfície, antes do corpo */",
+"  vec3 base = transmitido;",
+"  if (it.tAsa > 0.0){",
+"    vec3 absAsa = exp(-sigma * it.tAsa);",
+"    base = mix(base, corAsa(it.pAsa) * absAsa * 1.05, 0.18);",
+"  }",
+"  /* inseto: ocluído pela resina à frente dele, com cobertura suave */",
+"  if (it.tCorpo > 0.0){",
+"    vec3 absCorpo = exp(-sigma * it.tCorpo);",
+"    base = mix(base, corInseto(it.pCorpo, rd) * absCorpo * 1.35, 0.96);",
+"  } else if (it.tCorpo < -1.5){",
+"    float cobertura = 1.0 - smoothstep(0.0, 0.030, -it.tCorpo - 2.0);",
+"    base *= 1.0 - cobertura * 0.35;",
+"  }",
+"  /* bolhas claras e detritos escuros em profundidade */",
+"  vec2 bd = bolhasEDetritos(p + refr * 0.015, refr, espessura);",
+"  base += vec3(1.0, 0.75, 0.45) * bd.x * 0.05;",
+"  base *= 1.0 - bd.y * 0.45;",
+"",
+"  /* crosta fosca: onde a superfície oxidou, a pedra fica opaca e marrom */",
+"  float ndl = max(dot(n, l), 0.0);",
+"  vec3 corCrosta = vec3(0.20, 0.105, 0.04) * (0.25 + LUZ_COR * ndl * 0.45);",
+"  base = mix(base, corCrosta, crosta * 0.38);",
+"  base = mix(base, base * 0.75 + vec3(0.04, 0.025, 0.01), risco * 0.30);",
+"",
+"  /* reflexão do ambiente com Fresnel de Schlick, borrada pela roughness */",
+"  vec3 f0 = vec3(0.045);",
+"  vec3 fres = F_Schlick(ndv, f0);",
+"  vec3 reflDir = reflect(rd, n);",
+"  vec3 reflexo = mix(ambiente(reflDir), ambiente(normalize(mix(reflDir, n, 0.65))), rough * 0.85);",
+"  vec3 col = base * (1.0 - fres) + reflexo * fres * (1.0 - rough * 0.45);",
+"  /* highlight direto da janela em GGX com a roughness local */",
+"  col += especularGGX(n, v, l, rough, f0, LUZ_COR) * 0.55;",
+"  col += especularGGX(n, v, normalize(PREENCHIMENTO), rough, f0, vec3(0.35, 0.42, 0.55)) * 0.6;",
+"  return col;",
+"}",
+"",
+"/* ---------- fundo, marcha e câmera ---------- */",
+"vec3 fundoParede(vec3 rd){",
+"  float h = clamp(rd.y * 1.6 + 0.35, 0.0, 1.0);",
+"  vec3 col = mix(vec3(0.030, 0.019, 0.011), vec3(0.105, 0.072, 0.045), h);",
+"  float brilho = pow(max(dot(rd, normalize(vec3(-0.58, 0.42, -0.70))), 0.0), 5.0);",
+"  col += vec3(0.30, 0.18, 0.08) * brilho;",
+"  return col;",
+"}",
+"vec3 aces(vec3 x){",
+"  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);",
+"}",
+"void main(){",
+"  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;",
+"  vec3 alvo = vec3(0.0, 0.52, 0.0);",
+"  float dist = 2.85;",
+"  vec3 olho = alvo + dist * vec3(sin(uYaw) * cos(uPitch), sin(uPitch), cos(uYaw) * cos(uPitch));",
+"  vec3 frente = normalize(alvo - olho);",
+"  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));",
+"  vec3 cima = cross(direita, frente);",
+"  vec3 rd = normalize(frente * 1.55 + direita * uv.x + cima * uv.y);",
+"  vec3 ro = olho;",
+"",
+"  float t = 0.0;",
+"  float mat = -1.0;",
+"  vec3 p = ro;",
+"  for (int i = 0; i < 64; i++){",
+"    p = ro + rd * t;",
+"    vec2 hit = cena(p);",
+"    if (hit.x < 0.0012 * t + 0.0008){ mat = hit.y; break; }",
+"    t += hit.x * 0.85;",
+"    if (t > 12.0) break;",
+"  }",
+"  vec3 col;",
+"  if (mat < -0.5){",
+"    col = fundoParede(rd);",
+"  } else if (mat < 0.5){",
+"    col = sombrearMadeira(p, rd);",
+"  } else {",
+"    col = sombrearAmbar(p, rd);",
+"  }",
+"  col *= 1.06;",
+"  col = aces(col);",
+"  col = pow(col, vec3(1.0 / 2.2));",
+"  float vinheta = 1.0 - 0.32 * pow(length(uv * vec2(0.72, 0.95)), 2.4);",
+"  col *= clamp(vinheta, 0.55, 1.0);",
+"  col += (hash13(vec3(gl_FragCoord.xy, fract(uTime))) - 0.5) / 255.0;",
+"  gl_FragColor = vec4(col, 1.0);",
+"}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+
+var programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+var buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+var aPos = gl.getAttribLocation(programa, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+var uRes = gl.getUniformLocation(programa, "uRes");
+var uTime = gl.getUniformLocation(programa, "uTime");
+var uYaw = gl.getUniformLocation(programa, "uYaw");
+var uPitch = gl.getUniformLocation(programa, "uPitch");
+
+/* Câmera: órbita lenta em torno do nódulo; arrastar assume com suavização
+   exponencial e a órbita retoma depois de alguns segundos parado.
+   prefers-reduced-motion desliga a órbita automática. */
+var reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var yawAlvo = -0.40, pitchAlvo = 0.33;
+var yaw = yawAlvo, pitch = pitchAlvo;
+var arrastando = false, ultimoX = 0, ultimoY = 0, ultimoArraste = -10;
+var inicio = performance.now();
+var pausado = false;
+var ultimoQuadro = inicio;
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  var w = Math.max(1, Math.round(window.innerWidth * dpr));
+  var h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true;
+  ultimoX = e.clientX;
+  ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  yawAlvo -= (e.clientX - ultimoX) * 0.005;
+  pitchAlvo += (e.clientY - ultimoY) * 0.004;
+  pitchAlvo = Math.max(0.08, Math.min(0.95, pitchAlvo));
+  ultimoX = e.clientX;
+  ultimoY = e.clientY;
+  ultimoArraste = (performance.now() - inicio) / 1000;
+});
+function soltarArraste() { arrastando = false; }
+canvas.addEventListener("pointerup", soltarArraste);
+canvas.addEventListener("pointercancel", soltarArraste);
+
+document.addEventListener("visibilitychange", function () {
+  pausado = document.hidden;
+  ultimoQuadro = performance.now();
+  if (!pausado) requestAnimationFrame(quadro);
+});
+
+function quadro(agora) {
+  if (pausado) return;
+  var dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  var tempo = (agora - inicio) / 1000;
+  if (!reduzMovimento && !arrastando && tempo - ultimoArraste > 3.5) {
+    yawAlvo += dt * 0.045;
+  }
+  var k = 1 - Math.exp(-dt * 7);
+  yaw += (yawAlvo - yaw) * k;
+  pitch += (pitchAlvo - pitch) * k;
+  redimensionar();
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+  gl.uniform1f(uTime, tempo);
+  gl.uniform1f(uYaw, yaw);
+  gl.uniform1f(uPitch, pitch);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(quadro);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

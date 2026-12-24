@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repete a Batida — tambor de rua</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#083f3a;color:#fff7e6}
+header{background:#083f3a;padding:12px 24px 8px;display:flex;flex-wrap:wrap;gap:8px 28px;align-items:end;justify-content:space-between}
+h1{margin:0;font-size:clamp(28px,3.8vw,42px);line-height:.95;letter-spacing:-.03em;font-weight:900}
+h1 span{color:#ffd23f}
+header p{margin:0;max-width:560px;font-size:16px;line-height:1.45;color:#d9f2e7}
+header b{color:#ffd23f}
+#hud{background:#ffd23f;color:#17302b;display:flex;flex-wrap:wrap;gap:8px 26px;align-items:center;padding:10px 24px;font-weight:800}
+#hud .num{font-size:24px;font-weight:900}
+#statusText{flex:1 1 280px;font-size:17px}
+main{background:#0b5a52;padding:14px 18px}
+#gameCanvas{display:block;width:100%;height:392px;border-radius:28px;background:#fef3c7;cursor:pointer;touch-action:manipulation}
+footer{background:#083f3a;padding:12px 24px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+button{font:inherit;font-weight:900;border:0;border-radius:18px;padding:12px 20px;cursor:pointer;color:#17302b;background:#fff7e6}
+button:hover{filter:brightness(1.06)}
+button:focus-visible,#gameCanvas:focus-visible{outline:4px solid #ffd23f;outline-offset:3px}
+#btnStart{background:#ff5d47;color:#fff}
+.pad-btn{color:#fff;min-width:104px}
+.pad-btn[data-pad="0"]{background:#e63946}.pad-btn[data-pad="1"]{background:#f59e0b}
+.pad-btn[data-pad="2"]{background:#2563eb}.pad-btn[data-pad="3"]{background:#db2777}
+.keys{color:#d9f2e7;font-size:14px;font-weight:700}
+@media(max-width:640px){#gameCanvas{height:420px}header,#hud,footer{padding-left:16px;padding-right:16px}.pad-btn{min-width:70px;padding:12px 10px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Repete<br>a <span>batida</span></h1>
+  <p>Escuta a sequência dos tambores e repete igualzinho, sem inventar. Clica no tambor, toca nos botões ou usa <b>A S D F</b>. Fecha 8 rodadas pra ganhar; errou 3 vezes, acabou.</p>
+</header>
+<div id="hud" aria-live="polite">
+  <span>Rodada <span class="num" id="roundVal">0/8</span></span>
+  <span>Pontos <span class="num" id="scoreVal">0</span></span>
+  <span>Vidas <span class="num" id="livesVal">♥♥♥</span></span>
+  <span id="statusText">Aperta Começar e presta atenção na primeira batida.</span>
+</div>
+<main>
+  <canvas id="gameCanvas" tabindex="0" aria-label="Quatro tambores coloridos: surdo vermelho, caixa amarela, repique azul e tamborim rosa. Clique num tambor para repetir a sequência."></canvas>
+</main>
+<footer>
+  <button id="btnStart" type="button">Começar</button>
+  <button id="btnReplay" type="button">Ouvir de novo</button>
+  <button id="btnRestart" type="button">Reiniciar</button>
+  <button class="pad-btn" type="button" data-pad="0">A · Surdo</button>
+  <button class="pad-btn" type="button" data-pad="1">S · Caixa</button>
+  <button class="pad-btn" type="button" data-pad="2">D · Repique</button>
+  <button class="pad-btn" type="button" data-pad="3">F · Tamborim</button>
+  <span class="keys">Teclas A S D F também batem.</span>
+</footer>
+<script>
+"use strict";
+const canvas=document.getElementById("gameCanvas");
+const ctx=canvas.getContext("2d");
+const statusText=document.getElementById("statusText");
+const scoreVal=document.getElementById("scoreVal");
+const roundVal=document.getElementById("roundVal");
+const livesVal=document.getElementById("livesVal");
+const PADS=[
+ {name:"Surdo",key:"a",color:"#e63946",dark:"#9d1c2e",freq:98,x:0,y:0,r:70},
+ {name:"Caixa",key:"s",color:"#f59e0b",dark:"#b45309",freq:196,x:0,y:0,r:70},
+ {name:"Repique",key:"d",color:"#2563eb",dark:"#1e3a8a",freq:294,x:0,y:0,r:70},
+ {name:"Tamborim",key:"f",color:"#db2777",dark:"#9d174d",freq:440,x:0,y:0,r:70}
+];
+const MAX_ROUND=8;
+let state="idle",sequence=[],inputIndex=0,round=0,score=0,lives=3;
+let flashPad=-1,flashUntil=0,playbackIndex=0,nextFlashAt=0,shakeUntil=0;
+let lastTime=0,rafId=0,audioCtx=null,particles=[],hiddenAt=0;
+const reducedMotion=window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);layoutPads(w,h);
+}
+function layoutPads(w,h){
+  const fr=[0.155,0.385,0.615,0.845];
+  PADS.forEach(function(p,i){p.x=w*fr[i];p.y=h*0.60;p.r=Math.min(w*0.105,84,h*0.19);});
+}
+function updateHud(msg){
+  scoreVal.textContent=String(score);
+  roundVal.textContent=round+"/"+MAX_ROUND;
+  livesVal.textContent="♥".repeat(Math.max(lives,0))+"♡".repeat(Math.max(3-lives,0));
+  if(msg)statusText.textContent=msg;
+}
+function resetGame(){
+  sequence=[];inputIndex=0;round=0;score=0;lives=3;flashPad=-1;particles=[];
+  state="idle";updateHud("Aperta Começar e presta atenção na primeira batida.");
+}
+function startGame(){resetGame();ensureAudio();nextRound();}
+function ensureAudio(){
+  if(!audioCtx){const AC=window.AudioContext||window.webkitAudioContext;if(AC)audioCtx=new AC();}
+  if(audioCtx&&audioCtx.state==="suspended")audioCtx.resume();
+}
+function playTone(freq){
+  if(!audioCtx)return;
+  const t=audioCtx.currentTime,osc=audioCtx.createOscillator(),gain=audioCtx.createGain();
+  osc.type="sine";osc.frequency.setValueAtTime(freq,t);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(freq*0.55,40),t+0.22);
+  gain.gain.setValueAtTime(0.28,t);gain.gain.exponentialRampToValueAtTime(0.001,t+0.26);
+  osc.connect(gain);gain.connect(audioCtx.destination);osc.start(t);osc.stop(t+0.28);
+}
+function nextRound(){
+  round++;sequence.push(Math.floor(Math.random()*4));inputIndex=0;
+  updateHud("Rodada "+round+": escuta "+sequence.length+(sequence.length===1?" batida.":" batidas."));
+  playSequence();
+}
+function playSequence(){
+  state="showing";playbackIndex=0;nextFlashAt=performance.now()+520;
+}
+function flashPadAt(i,dur,now){
+  flashPad=i;flashUntil=now+dur;playTone(PADS[i].freq);spawnParticles(PADS[i]);
+}
+function spawnParticles(pad){
+  if(reducedMotion)return;
+  for(let i=0;i<14;i++){
+    particles.push({x:pad.x+(Math.random()-0.5)*pad.r*1.2,y:pad.y-pad.r*0.55,
+      vx:(Math.random()-0.5)*90,vy:-70-Math.random()*110,life:0.75,
+      r:3+Math.random()*5,color:i%3===0?"#ffd23f":pad.color});
+  }
+}
+function pressPad(i){
+  ensureAudio();
+  if(state!=="input"){flashPadAt(i,220,performance.now());return;}
+  flashPadAt(i,260,performance.now());
+  if(i!==sequence[inputIndex]){handleWrong();return;}
+  inputIndex++;score+=10*round;
+  if(inputIndex<sequence.length){updateHud("Isso. Faltam "+(sequence.length-inputIndex)+".");return;}
+  score+=50;
+  if(round>=MAX_ROUND){winGame();return;}
+  updateHud("Fechou a rodada "+round+". Respira que vem mais uma.");
+  state="showing";playbackIndex=sequence.length;nextFlashAt=performance.now()+900;
+  setTimeout(function(){if(state==="showing"&&round<MAX_ROUND&&inputIndex===sequence.length)nextRound();},950);
+}
+function handleWrong(){
+  lives--;shakeUntil=performance.now()+420;
+  if(lives<=0){loseGame();return;}
+  updateHud("Errou a batida. Sobram "+lives+(lives===1?" vida":" vidas")+" — escuta de novo.");
+  inputIndex=0;setTimeout(function(){if(state==="input")playSequence();},800);
+}
+function winGame(){state="won";updateHud("Ganhou! Oito rodadas limpas, ritmo de escola de samba. "+score+" pontos.");}
+function loseGame(){state="lost";updateHud("Acabou. Chegou na rodada "+round+" com "+score+" pontos. Reinicia e tenta de novo.");}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+}
+function ellipse(x,y,rx,ry,fill){ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();}
+function drawBackground(w,h,now){
+  const g=ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,"#14b8a6");g.addColorStop(0.55,"#fef3c7");g.addColorStop(1,"#fed7aa");
+  ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+  const sunR=Math.min(38,w*0.062,h*0.10),rayOut=sunR*1.55;
+  const sunX=w-rayOut-16,sunY=rayOut+16;
+  ctx.strokeStyle="#ffd23f";ctx.lineWidth=Math.max(3,sunR*0.13);ctx.lineCap="round";
+  for(let i=0;i<8;i++){const a=i*Math.PI/4+0.3;
+    ctx.beginPath();ctx.moveTo(sunX+Math.cos(a)*sunR*1.18,sunY+Math.sin(a)*sunR*1.18);
+    ctx.lineTo(sunX+Math.cos(a)*rayOut,sunY+Math.sin(a)*rayOut);ctx.stroke();}
+  ellipse(sunX,sunY,sunR,sunR,"#ffd23f");ellipse(sunX,sunY,sunR*0.78,sunR*0.78,"#ffe066");
+  ellipse(sunX-sunR*0.28,sunY-sunR*0.12,sunR*0.11,sunR*0.16,"#17302b");
+  ellipse(sunX+sunR*0.28,sunY-sunR*0.12,sunR*0.11,sunR*0.16,"#17302b");
+  ctx.strokeStyle="#b45309";ctx.lineWidth=Math.max(2,sunR*0.08);ctx.beginPath();
+  ctx.arc(sunX,sunY+sunR*0.08,sunR*0.42,0.15*Math.PI,0.85*Math.PI);ctx.stroke();
+  const cols=["#e63946","#ffd23f","#2563eb","#db2777","#22c55e"];
+  const flagRightEnd=sunX-rayOut-18,flagHalf=Math.min(15,w*0.028),flagH=Math.min(30,w*0.06);
+  for(let s=0;s<2;s++){
+    const x0=s?w*0.56:6,x1=s?flagRightEnd:w*0.44,cx=(x0+x1)/2;
+    ctx.strokeStyle="#083f3a";ctx.lineWidth=3;ctx.beginPath();
+    ctx.moveTo(x0,8);ctx.quadraticCurveTo(cx,64,x1,10);ctx.stroke();
+    for(let i=0;i<7;i++){const t=(i+0.5)/7;
+      const x=x0*(1-t)*(1-t)+2*cx*t*(1-t)+x1*t*t;
+      const y=8*(1-t)*(1-t)+128*t*(1-t)+10*t*t;
+      ctx.fillStyle=cols[(i+s*2)%5];ctx.beginPath();
+      ctx.moveTo(x-flagHalf,y);ctx.lineTo(x+flagHalf,y);ctx.lineTo(x,y+flagH);ctx.closePath();ctx.fill();}
+  }
+  for(let i=0;i<46;i++){
+    const x=8+((i*173)%1000)/1000*(w-16),y=36+((i*97)%300)/300*h*0.55;
+    ellipse(x,y,4,4,cols[i%5]);
+  }
+  ctx.fillStyle="#b45309";ctx.fillRect(0,h*0.84,w,h*0.16);
+  ctx.fillStyle="#92400e";ctx.fillRect(0,h*0.84,w,10);
+  ctx.strokeStyle="#78350f";ctx.lineWidth=3;
+  for(let x=40;x<w;x+=92){ctx.beginPath();ctx.moveTo(x,h*0.85);ctx.lineTo(x-24,h);ctx.stroke();}
+  ctx.strokeStyle="#f59e0b";ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(0,h*0.92);ctx.lineTo(w,h*0.92);ctx.stroke();
+}
+function drawMascot(cx,cy,now,mascotScale){
+  const bob=reducedMotion?0:Math.sin(now/420)*5;
+  ctx.save();ctx.translate(cx,cy);ctx.scale(mascotScale,mascotScale);ctx.translate(-cx,-cy);
+  ellipse(cx,cy+84,66,12,"#7fc8bc");
+  ctx.strokeStyle="#9a3412";ctx.lineWidth=13;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(cx-42,cy+18+bob);ctx.lineTo(cx-88,cy-24+bob);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(cx+42,cy+18+bob);ctx.lineTo(cx+88,cy-24-bob);ctx.stroke();
+  ctx.strokeStyle="#78350f";ctx.lineWidth=6;
+  ctx.beginPath();ctx.moveTo(cx-88,cy-24+bob);ctx.lineTo(cx-112,cy-58+bob);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(cx+88,cy-24-bob);ctx.lineTo(cx+112,cy-58-bob);ctx.stroke();
+  ellipse(cx-114,cy-60+bob,10,10,"#ffd23f");ellipse(cx+114,cy-60-bob,10,10,"#ffd23f");
+  ellipse(cx,cy+bob,58,64,"#fb923c");ellipse(cx,cy+28+bob,38,34,"#ffedd5");
+  ctx.fillStyle="#0f766e";roundRect(cx-58,cy-58+bob,116,26,13);ctx.fill();
+  ellipse(cx,cy-45+bob,11,11,"#ffd23f");
+  ellipse(cx-21,cy-12+bob,7,10,"#17302b");ellipse(cx+21,cy-12+bob,7,10,"#17302b");
+  ellipse(cx-18,cy-16+bob,2.5,3,"#ffffff");ellipse(cx+24,cy-16+bob,2.5,3,"#ffffff");
+  ellipse(cx-38,cy+8+bob,10,6,"#fda4af");ellipse(cx+38,cy+8+bob,10,6,"#fda4af");
+  ctx.strokeStyle="#17302b";ctx.lineWidth=4;ctx.beginPath();
+  ctx.arc(cx,cy+2+bob,17,0.15*Math.PI,0.85*Math.PI);ctx.stroke();
+  ctx.fillStyle="#e63946";roundRect(cx-30,cy+52+bob,60,20,10);ctx.fill();
+  ctx.fillStyle="#ffffff";ctx.font="900 12px system-ui";ctx.textAlign="center";
+  ctx.fillText("MESTRE",cx,cy+66+bob);ctx.restore();
+}
+function drawDrum(pad,active,now){
+  const lift=active?-12:0,x=pad.x,y=pad.y+lift,r=pad.r,bodyH=r*1.18;
+  ellipse(x,pad.y+bodyH+16,r*1.02,15,"#78350f");
+  if(active){ctx.strokeStyle="#ffd23f";ctx.lineWidth=7;
+    ctx.beginPath();ctx.ellipse(x,y,r*1.08,r*0.40,0,0,Math.PI*2);ctx.stroke();}
+  ctx.fillStyle=pad.color;roundRect(x-r,y,r*2,bodyH,18);ctx.fill();
+  ctx.save();roundRect(x-r,y,r*2,bodyH,18);ctx.clip();
+  ctx.fillStyle=pad.dark;
+  for(let i=-2;i<=2;i++)ctx.fillRect(x+i*r*0.42-7,y,14,bodyH);
+  ctx.fillStyle="#ffffff";ctx.globalAlpha=0.20;ctx.fillRect(x-r+10,y,18,bodyH);ctx.globalAlpha=1;
+  ctx.restore();
+  ctx.strokeStyle=pad.dark;ctx.lineWidth=4;roundRect(x-r,y,r*2,bodyH,18);ctx.stroke();
+  ellipse(x,y,r,r*0.34,pad.dark);
+  ellipse(x,y,r*0.90,r*0.29,"#fff7e6");
+  ellipse(x,y,r*0.62,r*0.19,active?"#ffd23f":"#fde68a");
+  ctx.fillStyle=pad.dark;
+  for(let i=0;i<6;i++){const a=i/6*Math.PI*2;
+    ellipse(x+Math.cos(a)*r*0.82,y+Math.sin(a)*r*0.27,5,5,"#fff7e6");}
+  const plateW=r*1.86,plateH=Math.min(34,Math.max(24,r*0.58)),plateY=y+bodyH*0.46;
+  ctx.fillStyle="#fff7e6";roundRect(x-plateW/2,plateY,plateW,plateH,plateH/2);ctx.fill();
+  ctx.strokeStyle=pad.dark;ctx.lineWidth=3;roundRect(x-plateW/2,plateY,plateW,plateH,plateH/2);ctx.stroke();
+  let fontSize=Math.min(17,r*0.30);
+  ctx.textAlign="center";ctx.textBaseline="middle";
+  ctx.font="900 "+fontSize+"px system-ui";
+  while(fontSize>7&&ctx.measureText(pad.name.toUpperCase()).width>plateW-12){
+    fontSize-=0.5;ctx.font="900 "+fontSize+"px system-ui";
+  }
+  ctx.fillStyle="#17302b";ctx.fillText(pad.name.toUpperCase(),x,plateY+plateH/2+1);
+  ctx.textBaseline="alphabetic";
+  ellipse(x+r*0.72,y-r*0.42,17,17,"#17302b");ctx.fillStyle="#ffffff";
+  ctx.font="900 16px system-ui";ctx.fillText(pad.key.toUpperCase(),x+r*0.72,y-r*0.42+6);
+}
+function draw(now){
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  ctx.save();
+  if(now<shakeUntil&&!reducedMotion)ctx.translate(Math.sin(now/28)*6,0);
+  drawBackground(w,h,now);
+  const mascotScale=Math.min(1,Math.max(0.68,w/640));
+  drawMascot(w/2,h*0.27,now,mascotScale);
+  PADS.forEach(function(p,i){drawDrum(p,i===flashPad&&now<flashUntil,now);});
+  particles.forEach(function(pt){ellipse(pt.x,pt.y,pt.r,pt.r,pt.color);});
+  ctx.restore();
+}
+function loop(now){
+  rafId=requestAnimationFrame(loop);
+  if(document.hidden){lastTime=now;return;}
+  const dt=Math.min((now-lastTime)/1000||0,0.05);lastTime=now;
+  if(state==="showing"&&now>=nextFlashAt){
+    if(playbackIndex<sequence.length){
+      const dur=Math.max(270,560-round*32);
+      flashPadAt(sequence[playbackIndex],dur,now);
+      playbackIndex++;nextFlashAt=now+dur+170;
+    }else if(inputIndex<sequence.length){
+      state="input";updateHud("Sua vez: repete "+sequence.length+(sequence.length===1?" batida.":" batidas."));
+    }
+  }
+  particles=particles.filter(function(pt){
+    pt.life-=dt;pt.x+=pt.vx*dt;pt.y+=pt.vy*dt;pt.vy+=240*dt;return pt.life>0;
+  });
+  draw(now);
+}
+canvas.addEventListener("pointerdown",function(ev){
+  const rect=canvas.getBoundingClientRect();
+  const x=ev.clientX-rect.left,y=ev.clientY-rect.top;
+  for(let i=0;i<PADS.length;i++){const p=PADS[i];
+    if(Math.abs(x-p.x)<=p.r*1.05&&y>=p.y-p.r*0.55&&y<=p.y+p.r*1.35){pressPad(i);return;}}
+});
+document.querySelectorAll(".pad-btn").forEach(function(btn){
+  btn.addEventListener("click",function(){pressPad(Number(btn.dataset.pad));});
+});
+document.getElementById("btnStart").addEventListener("click",startGame);
+document.getElementById("btnRestart").addEventListener("click",startGame);
+document.getElementById("btnReplay").addEventListener("click",function(){
+  if(state==="input"){inputIndex=0;updateHud("Ouve de novo, sem pressa.");playSequence();}
+});
+window.addEventListener("keydown",function(ev){
+  const i=PADS.findIndex(function(p){return p.key===ev.key.toLowerCase();});
+  if(i>=0&&!ev.repeat)pressPad(i);
+});
+window.addEventListener("resize",resize);
+document.addEventListener("visibilitychange",function(){
+  const now=performance.now();
+  if(document.hidden){hiddenAt=now;}
+  else if(hiddenAt){const d=now-hiddenAt;nextFlashAt+=d;flashUntil+=d;hiddenAt=0;}
+});
+resize();resetGame();rafId=requestAnimationFrame(loop);
+</script>
+</body>
+</html>

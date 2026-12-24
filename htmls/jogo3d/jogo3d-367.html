@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Metrô do Túnel — Linha da Cidade</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#0b1016;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-user-select:none;user-select:none;touch-action:none}
+#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+.panel{position:fixed;background:#101c26;color:#eef4f2;border:3px solid #19b8a6;border-radius:16px;padding:12px 16px;box-shadow:0 8px 24px rgba(0,0,0,.55);z-index:5}
+#hud{top:14px;left:14px;max-width:min(350px,calc(100vw - 200px))}
+#hud h1{font-size:19px;letter-spacing:.02em;color:#ffd23f}
+#hud p{font-size:13px;line-height:1.45;margin-top:4px}
+#hud b{color:#3fe0c5}
+#stats{top:14px;right:14px;text-align:right;min-width:158px}
+#speed{font-size:42px;font-weight:800;line-height:1;color:#fff}
+#stats small{font-size:12px;color:#b9cdc9}
+#time{font-size:20px;font-weight:700;color:#ffd23f;margin-top:4px}
+#msg{bottom:106px;left:50%;transform:translateX(-50%);font-size:17px;font-weight:800;color:#ffd23f;display:none;max-width:min(560px,92vw);text-align:center}
+#end{top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;display:none;max-width:min(430px,90vw)}
+#end h2{font-size:30px;color:#ffd23f;margin-bottom:8px}
+#end p{font-size:16px;line-height:1.5;margin-bottom:14px}
+button{font:inherit;font-weight:800;background:#19b8a6;color:#06231f;border:0;border-radius:14px;padding:12px 20px;cursor:pointer}
+button:active{background:#3fe0c5}
+.touch{position:fixed;bottom:16px;z-index:6;display:flex;gap:12px}
+#touchLeft{left:16px}#touchRight{right:16px}
+.touch button{width:74px;height:74px;border-radius:18px;background:#101c26;color:#eef4f2;border:3px solid #19b8a6;font-size:15px;padding:4px}
+.touch button.on{background:#19b8a6;color:#06231f}
+@media(max-width:640px){#hud{max-width:calc(100vw - 172px);padding:9px 12px}#hud h1{font-size:15px}#hud p{font-size:11px}#stats{min-width:108px;padding:9px 12px}#speed{font-size:32px}.touch button{width:62px;height:62px}#msg{top:auto;bottom:106px;font-size:14px}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="panel" id="hud">
+<h1>Metrô do Túnel</h1>
+<p>Leve o trem pelas <b>5 estações</b> da linha: pare dentro da plataforma de cada uma, na via indicada antes de <b>3:30</b>.</p>
+<p>W/↑ acelera · S/↓ freia (e ré devagar) · <b>A via à esquerda</b> · <b>D via à direita</b> · R reinicia</p>
+<p id="progress">Estação 0/5 · Via 2/3</p>
+<p id="next">Próxima: Central</p>
+</div>
+<div class="panel" id="stats"><div id="speed">0</div><small>km/h</small><div id="time">0:00.0</div><small id="remain">restam 3:30</small></div>
+<div class="panel" id="msg"></div>
+<div class="panel" id="end"><h2 id="endTitle"></h2><p id="endText"></p><button id="again">Rodar de novo (R)</button></div>
+<div class="touch" id="touchLeft"><button id="btnLeft">◀<br>via esq.</button><button id="btnRight">via dir.<br>▶</button></div>
+<div class="touch" id="touchRight"><button id="btnBrake">freio</button><button id="btnGas">acelerar</button></div>
+<script>
+"use strict";
+const canvas=document.getElementById("gl");
+const gl=canvas.getContext("webgl",{antialias:true});
+if(!gl){const m=document.getElementById("msg");m.textContent="WebGL não disponível neste navegador.";m.style.display="block";throw new Error("sem webgl");}
+const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,v)=>{const t=clamp((v-a)/(b-a),0,1);return t*t*(3-2*t);};
+let seed=367367;
+const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+const hash=(a,b)=>{const s=Math.sin(a*127.1+b*311.7)*43758.5453;return s-Math.floor(s);};
+// Mundo: o trem anda para -Z (nariz em -Z). A câmera fica ATRÁS, em +Z,
+// olhando para -Z; nesse enquadramento a direita da tela é +X.
+// Logo A diminui a via (x menor = esquerda) e D aumenta (x maior = direita).
+const LANES=[-3.4,0,3.4];
+const STATIONS=[
+ {name:"Central",z:-260,lane:0,col:[1.9,1.35,.25]},
+ {name:"Mercado",z:-520,lane:2,col:[.25,1.7,1.5]},
+ {name:"Universidade",z:-780,lane:0,col:[1.5,.45,1.8]},
+ {name:"Jardim",z:-1040,lane:2,col:[.5,1.9,.6]},
+ {name:"Terminal",z:-1300,lane:0,col:[2.0,.6,.45]}];
+const TUNNEL_END=-1470;
+// ---------- shaders ----------
+function shader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+ if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+function program(vs,fs){const p=gl.createProgram();gl.attachShader(p,shader(gl.VERTEX_SHADER,vs));
+ gl.attachShader(p,shader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);return p;}
+const mainProg=program(
+"attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;"+
+"uniform mat4 uMVP;uniform mat4 uModel;varying vec3 vNor;varying vec3 vCol;varying vec3 vWorld;"+
+"void main(){vec4 w=uModel*vec4(aPos,1.0);vWorld=w.xyz;vNor=mat3(uModel)*aNor;vCol=aCol;gl_Position=uMVP*vec4(aPos,1.0);}",
+"precision mediump float;varying vec3 vNor;varying vec3 vCol;varying vec3 vWorld;"+
+"uniform vec3 uCam;uniform vec3 uTint;uniform float uAlpha;uniform vec3 uHead;"+
+"vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}"+
+"void main(){vec3 n=normalize(vNor);"+
+"float hemi=0.5+0.5*n.y;"+
+"vec3 col=vCol*uTint*(0.20+0.16*hemi);"+
+"float lz=(floor(vWorld.z/24.0)+0.5)*24.0;"+              // luminárias do teto a cada 24 m
+"vec3 lp=vec3(0.0,8.6,lz);vec3 ld=lp-vWorld;float ldist=length(ld);"+
+"float dif=max(dot(n,ld/max(ldist,0.001)),0.0);"+
+"col+=vCol*uTint*dif*(26.0/(1.0+ldist*ldist*0.055))*vec3(0.85,0.92,1.0);"+
+"vec3 hp=uHead-vWorld;float hdist=length(hp);"+             // farol do trem
+"vec3 hdir=hp/max(hdist,0.001);"+
+"float cone=smoothstep(0.55,0.92,dot(-hdir,vec3(0.0,-0.06,-1.0)));"+
+"float hdif=max(dot(n,hdir),0.0);"+
+"col+=vCol*uTint*hdif*cone*(60.0/(1.0+hdist*hdist*0.05))*vec3(1.0,0.93,0.78);"+
+"vec3 view=normalize(uCam-vWorld);vec3 hv=normalize(hdir+view);"+
+"col+=pow(max(dot(n,hv),0.0),48.0)*cone*0.25;"+
+"float dist=length(uCam-vWorld);float fog=smoothstep(55.0,210.0,dist);"+
+"col=mix(col,vec3(0.035,0.055,0.075),fog*0.92);"+           // névoa do túnel
+"col=aces(col*1.3);col=pow(col,vec3(0.94));"+
+"gl_FragColor=vec4(col,uAlpha);}");
+const sparkProg=program(
+"attribute vec3 aPos;attribute float aSize;attribute float aFade;"+
+"uniform mat4 uVP;varying float vFade;"+
+"void main(){vFade=aFade;vec4 p=uVP*vec4(aPos,1.0);gl_Position=p;"+
+"gl_PointSize=clamp(aSize*80.0/max(p.w,1.0),1.0,4.0);}",   // clamp máximo 4px
+"precision mediump float;varying float vFade;"+
+"void main(){vec2 q=gl_PointCoord-0.5;float a=(1.0-smoothstep(0.1,0.5,length(q)))*vFade;"+
+"gl_FragColor=vec4(1.0,0.62,0.18,a*0.85);}");
+// ---------- matrizes próprias ----------
+function persp(fov,asp,n,f){const t=1/Math.tan(fov/2),o=new Float32Array(16);
+ o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o;}
+function lookAt(e,c,up){let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];let l=Math.hypot(zx,zy,zz);zx/=l;zy/=l;zz/=l;
+ let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+ const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx,o=new Float32Array(16);
+ o[0]=xx;o[1]=yx;o[2]=zx;o[4]=xy;o[5]=yy;o[6]=zy;o[8]=xz;o[9]=yz;o[10]=zz;
+ o[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);o[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);o[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);o[15]=1;return o;}
+function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){
+ let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function model(x,y,z,yaw,pitch,roll,sx,sy,sz){const cy=Math.cos(yaw),sy2=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch),cr=Math.cos(roll),sr=Math.sin(roll);
+ const m=new Float32Array(16);
+ m[0]=(cy*cr+sy2*sp*sr)*sx;m[1]=(-cy*sr+sy2*sp*cr)*sx;m[2]=(-sy2*cp)*sx;
+ m[4]=(cp*sr)*sy;m[5]=(cp*cr)*sy;m[6]=(sp)*sy;
+ m[8]=(sy2*cr-cy*sp*sr)*sz;m[9]=(-sy2*sr-cy*sp*cr)*sz;m[10]=(cy*cp)*sz;
+ m[12]=x;m[13]=y;m[14]=z;m[15]=1;return m;}
+const IDENT=model(0,0,0,0,0,0,1,1,1);
+// ---------- construtor de malha ----------
+function Mesh(){this.pos=[];this.nor=[];this.col=[];this.idx=[];}
+Mesh.prototype.vert=function(x,y,z,nx,ny,nz,c){this.pos.push(x,y,z);this.nor.push(nx,ny,nz);this.col.push(c[0],c[1],c[2]);return this.pos.length/3-1;};
+Mesh.prototype.quad=function(a,b,c,d,col){const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=d[0]-a[0],vy=d[1]-a[1],vz=d[2]-a[2];
+ let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+ const i0=this.vert(a[0],a[1],a[2],nx,ny,nz,col),i1=this.vert(b[0],b[1],b[2],nx,ny,nz,col),
+ i2=this.vert(c[0],c[1],c[2],nx,ny,nz,col),i3=this.vert(d[0],d[1],d[2],nx,ny,nz,col);
+ this.idx.push(i0,i1,i2,i0,i2,i3);};
+Mesh.prototype.box=function(cx,cy,cz,w,h,d,col,bevel){const x0=cx-w/2,x1=cx+w/2,y0=cy-h/2,y1=cy+h/2,z0=cz-d/2,z1=cz+d/2;
+ const b=bevel||0,tx0=x0+b,tx1=x1-b,tz0=z0+b,tz1=z1-b;
+ this.quad([tx0,y1,tz1],[tx1,y1,tz1],[tx1,y1,tz0],[tx0,y1,tz0],col);
+ this.quad([x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],col);
+ this.quad([x0,y0,z1],[x1,y0,z1],[tx1,y1,tz1],[tx0,y1,tz1],col);
+ this.quad([x1,y0,z0],[x0,y0,z0],[tx0,y1,tz0],[tx1,y1,tz0],col);
+ this.quad([x1,y0,z1],[x1,y0,z0],[tx1,y1,tz0],[tx1,y1,tz1],col);
+ this.quad([x0,y0,z0],[x0,y0,z1],[tx0,y1,tz1],[tx0,y1,tz0],col);};
+Mesh.prototype.cylY=function(cx,cy,cz,r,h,col,seg){seg=seg||12;
+ for(let i=0;i<seg;i++){const a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+  const x0=cx+Math.cos(a0)*r,z0=cz+Math.sin(a0)*r,x1=cx+Math.cos(a1)*r,z1=cz+Math.sin(a1)*r;
+  const nx=Math.cos((a0+a1)/2),nz=Math.sin((a0+a1)/2);   // normal radial suave
+  const i0=this.vert(x0,cy-h/2,z0,nx,0,nz,col),i1=this.vert(x1,cy-h/2,z1,nx,0,nz,col),
+  i2=this.vert(x1,cy+h/2,z1,nx,0,nz,col),i3=this.vert(x0,cy+h/2,z0,nx,0,nz,col);
+  this.idx.push(i0,i2,i1,i0,i3,i2);
+  const ct=this.vert(cx,cy+h/2,cz,0,1,0,col),t0=this.vert(x0,cy+h/2,z0,0,1,0,col),t1=this.vert(x1,cy+h/2,z1,0,1,0,col);
+  this.idx.push(ct,t1,t0);}};
+Mesh.prototype.cylX=function(cx,cy,cz,r,w,col,seg){seg=seg||16;
+ for(let i=0;i<seg;i++){const a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+  const y0=cy+Math.cos(a0)*r,z0=cz+Math.sin(a0)*r,y1=cy+Math.cos(a1)*r,z1=cz+Math.sin(a1)*r;
+  const ny=Math.cos((a0+a1)/2),nz=Math.sin((a0+a1)/2);
+  const i0=this.vert(cx-w/2,y0,z0,0,ny,nz,col),i1=this.vert(cx+w/2,y0,z0,0,ny,nz,col),
+  i2=this.vert(cx+w/2,y1,z1,0,ny,nz,col),i3=this.vert(cx-w/2,y1,z1,0,ny,nz,col);
+  this.idx.push(i0,i2,i1,i0,i3,i2);
+  const c0=this.vert(cx-w/2,cy,cz,-1,0,0,col),c1=this.vert(cx+w/2,cy,cz,1,0,0,col);
+  const l0=this.vert(cx-w/2,y0,z0,-1,0,0,col),l1=this.vert(cx-w/2,y1,z1,-1,0,0,col);
+  const r0=this.vert(cx+w/2,y0,z0,1,0,0,col),r1=this.vert(cx+w/2,y1,z1,1,0,0,col);
+  this.idx.push(c0,l1,l0,c1,r0,r1);}};
+Mesh.prototype.upload=function(){const mk=(arr)=>{const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW);return b;};
+ const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+ gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(this.idx),gl.STATIC_DRAW);
+ return{pos:mk(this.pos),nor:mk(this.nor),col:mk(this.col),idx:ib,count:this.idx.length};};
+function stationBulge(z){let b=0;for(const s of STATIONS)b=Math.max(b,smooth(85,38,Math.abs(z-s.z)));return b;}
+// ---------- túnel arqueado denso, normais suaves para dentro ----------
+function tunnelMesh(){const m=new Mesh(),profile=[];
+ profile.push({x:-8.6,y:0,nx:1,ny:0},{x:-8.6,y:1.6,nx:1,ny:0},{x:-8.6,y:3.2,nx:1,ny:0});
+ const ARCH=22;
+ for(let i=1;i<ARCH;i++){const t=i/ARCH,a=Math.PI-t*Math.PI;
+  const x=Math.cos(a)*8.6,y=3.2+Math.sin(a)*6.1;
+  let nx=-Math.cos(a),ny=-Math.sin(a)/0.71;const l=Math.hypot(nx,ny);nx/=l;ny/=l;
+  profile.push({x:x,y:y,nx:nx,ny:ny});}
+ profile.push({x:8.6,y:3.2,nx:-1,ny:0},{x:8.6,y:1.6,nx:-1,ny:0},{x:8.6,y:0,nx:-1,ny:0});
+ const P=profile.length,STEP=3,RINGS=Math.floor((50-TUNNEL_END)/STEP);
+ for(let r=0;r<=RINGS;r++){const z=50-r*STEP,bulge=stationBulge(z);
+  const widen=1+bulge*0.38,lift=1+bulge*0.16;
+  for(let i=0;i<P;i++){const p=profile[i];
+   const x=p.x*widen,y=p.y*lift;
+   let c;
+   if(p.y<1.7)c=[.10,.34,.36];                       // faixa de azulejo verde-azulado
+   else if(p.y<3.3)c=[.55,.58,.56];                  // parede clara
+   else c=[.34,.36,.38];                             // abóbada de concreto
+   const tile=((r>>1)+(i>>1))%2?0.94:1.05;           // xadrez de placas
+   const grime=0.82+0.30*hash(r*3.1,i*7.7);
+   if(Math.abs(p.x)<1.4&&p.y>8.6)c=[1.9,2.0,2.1];    // luminária do teto (emissiva)
+   if(i===2||i===P-3)c=[.75,.55,.18];                // calha de cabos amarela
+   m.vert(x,y,z,p.nx,p.ny,0,[c[0]*tile*grime,c[1]*tile*grime,c[2]*tile*grime]);}}
+ for(let r=0;r<RINGS;r++)for(let i=0;i<P-1;i++){const a=r*P+i,b=a+1,c=a+P,d=c+1;m.idx.push(a,c,b,b,c,d);}
+ // sinais luminosos na parede direita e placas de saída
+ for(let z=-60;z>TUNNEL_END+40;z-=120){
+  m.box(8.35,3.9,z,.22,.85,.5,[.12,.14,.16],.05);
+  m.box(8.2,4.08,z,.1,.2,.2,[.3,2.2,.6],.03);
+  m.box(8.2,3.72,z,.1,.2,.2,[.35,.1,.1],.03);
+  m.box(-8.35,4.6,z-55,.18,.55,1.7,[.2,1.6,.8],.04);}
+ m.box(0,4.6,TUNNEL_END-1,17.6,9.4,1.4,[.30,.34,.36],.2);          // parede terminal: fecha o void
+ m.box(0,6.4,TUNNEL_END-.2,6.4,1.1,.3,[.2,1.5,.8],.06);            // placa do terminal
+ for(const s of[-1,1])m.box(s*3.2,3.4,TUNNEL_END-.2,.5,.5,.3,[2.2,.25,.2],.06); // sinais vermelhos
+ m.box(0,4.6,51.5,17.6,9.4,1.4,[.30,.34,.36],.2);                  // parede atrás da câmera
+ return m.upload();}
+// ---------- piso: lastro denso, dormentes em faixas, trilhos ----------
+function floorMesh(){const m=new Mesh(),COLS=33,STEP=.6;
+ const ROWS=Math.floor((50-TUNNEL_END)/STEP);
+ for(let r=0;r<=ROWS;r++){const z=50-r*STEP;
+  for(let i=0;i<COLS;i++){const x=-12+i/(COLS-1)*24;
+   let c=[.16,.15,.15];
+   const n=0.8+0.45*hash(r*1.7,i*3.3);c=[c[0]*n,c[1]*n,c[2]*n];   // brita
+   for(const lx of LANES)if(Math.abs(x-lx)<1.25&&(Math.abs(z)%1.2)<0.55)c=[.23,.17,.12]; // dormente
+   if(Math.abs(x)>5.4)c=[.30,.31,.30];                            // passarela lateral
+   if(Math.abs(Math.abs(x)-5.55)<.12&&stationBulge(z)>.5)c=[.85,.68,.14]; // faixa amarela
+   m.vert(x,0,z,0,1,0,c);}}
+ for(let r=0;r<ROWS;r++)for(let i=0;i<COLS-1;i++){const a=r*COLS+i,b=a+1,c=a+COLS,d=c+1;m.idx.push(a,b,c,b,d,c);}
+ const steel=[.72,.76,.80],darkSteel=[.30,.32,.35];
+ for(const lx of LANES)for(const s of[-1,1])
+  for(let z=35;z>TUNNEL_END;z-=30){
+   m.box(lx+s*.75,.16,z-15,.15,.24,30,steel,.03);      // trilho (nada sobre ele)
+   m.box(lx+s*.75,.03,z-15,.30,.06,30,darkSteel,0);}
+ for(const lx of LANES)for(let z=35;z>TUNNEL_END;z-=30)
+  m.box(lx+1.55,.14,z-15,.34,.16,30,[.80,.62,.12],.05); // terceiro trilho com capa amarela
+ return m.upload();}
+// ---------- estações: plataforma, pilares, bancos, painéis, gente ----------
+function stationsMesh(){const m=new Mesh();
+ const concrete=[.52,.54,.53],edge=[.9,.72,.15],dark=[.14,.16,.19];
+ const clothes=[[.75,.25,.2],[.2,.4,.8],[.9,.75,.25],[.3,.7,.4],[.65,.3,.75],[.9,.9,.88],[.25,.25,.3],[.85,.5,.2]];
+ for(const st of STATIONS){
+  for(const side of[-1,1]){
+   const px=side*8.6;
+   m.box(px,.55,st.z,6.0,1.1,74,concrete,.18);                       // plataforma chanfrada
+   m.box(side*5.85,1.13,st.z,.5,.07,74,edge,0);                      // borda amarela
+   m.box(side*11.35,3.4,st.z,.5,6.8,74,[.68,.70,.68],.1);            // parede azulejada
+   m.box(side*11.05,5.6,st.z,.25,1.0,74,st.col,.05);                 // faixa da cor da estação
+   for(let k=-3;k<=3;k++){
+    const pz=st.z+k*10;
+    m.cylY(side*10.7,3.4,pz,.34,6.8,[.62,.66,.68],14);               // pilar
+    m.box(side*10.7,6.55,pz,1.1,.35,1.1,dark,.08);
+    if(k<3){m.box(side*9.6,1.55,pz+5,.7,.12,3.4,[.45,.30,.18],.05);  // banco
+     m.box(side*9.6,1.28,pz+5,.6,.45,3.2,dark,.04);
+     m.box(side*11.0,3.3,pz+5,.16,2.1,3.6,clothes[(k+7)%clothes.length].map(v=>v*1.35),.04);} // painel de anúncio
+   }
+   for(let k=0;k<5;k++){                                             // placas suspensas com haste
+    m.box(side*7.6,5.9,st.z-28+k*14,.14,1.0,4.6,st.col,.05);
+    m.box(side*7.6,7.8,st.z-28+k*14,.09,2.8,.09,dark,0);}
+   for(let k=0;k<16;k++){                                            // passageiros na plataforma
+    const gx=side*(6.9+rnd()*3.4),gz=st.z-32+rnd()*64,c=clothes[(rnd()*clothes.length)|0];
+    m.box(gx,2.20,gz,.42,.70,.30,c,.12);
+    m.box(gx,1.475,gz,.36,.75,.26,[.16,.16,.2],.08);
+    m.cylY(gx,2.72,gz,.17,.34,[.82,.62,.48],10);}
+   for(let s2=0;s2<6;s2++)                                           // escada de saída
+    m.box(side*10.2,1.25+s2*.32,st.z+40+s2*.85,2.6,.3,.9,concrete,.05);
+   m.box(side*10.2,4.6,st.z+46,2.8,1.4,.25,[.25,1.7,.85],.05);       // placa SAÍDA
+  }
+  for(let k=0;k<8;k++){                                              // luminárias com hastes ao teto
+   m.box(0,9.9,st.z-31.5+k*9,3.6,.18,2.2,[2.1,2.15,2.2],.06);
+   for(const s of[-1,1])m.box(s*1.2,10.35,st.z-31.5+k*9,.09,.9,.09,dark,0);}
+ }
+ return m.upload();}
+// marcador pulsante da plataforma-alvo (um por estação)
+function markerMesh(st){const m=new Mesh();
+ const side=st.lane===0?-1:1;   // marcador só do lado da via exigida
+ m.box(side*5.85,1.24,st.z,.55,.16,44,[1,1,1],.05);
+ return m.upload();}
+const markerMeshes=STATIONS.map(markerMesh);
+// ---------- trem modelado: nariz à frente (-Z), cauda para a câmera ----------
+function trainMesh(){const m=new Mesh();
+ const silver=[.78,.82,.86],teal=[.05,.62,.58],glass=[.10,.17,.24],warm=[1.25,.95,.55],
+       dark=[.09,.10,.12],red=[.85,.12,.10],white=[.95,.95,.93];
+ function car(cz,len,nose){
+  m.box(0,2.05,cz,2.9,2.55,len,silver,.34);                          // caixa chanfrada
+  m.box(0,.68,cz,2.7,.5,len-.6,dark,.16);                            // saiote
+  m.box(0,3.42,cz,2.45,.34,len-1.2,[.62,.66,.70],.3);                // teto arredondado
+  for(const s of[-1,1]){
+   m.box(s*1.46,2.55,cz,.07,.95,len-1.6,glass,.02);                  // faixa de janelas
+   m.box(s*1.47,2.55,cz,.05,.7,len-2.4,warm,0);                      // luz interna
+   m.box(s*1.46,1.72,cz,.07,.42,len-.8,teal,.02);                    // faixa da linha
+   for(let k=0;k<4;k++){const dz=cz-len/2+2.2+k*(len-4.4)/3;
+    m.box(s*1.47,1.95,dz,.06,1.9,1.35,[.68,.72,.76],.03);            // porta
+    m.box(s*1.48,2.5,dz,.05,.8,.9,glass,.02);}}
+  m.box(0,3.72,cz-2.4,1.7,.3,3.4,[.45,.48,.52],.14);                 // ar-condicionado
+  m.box(0,3.72,cz+2.6,1.7,.3,3.0,[.45,.48,.52],.14);
+  for(const bz of[cz-len/2+1.9,cz+len/2-1.9]){
+   m.box(0,.42,bz,2.2,.55,2.6,dark,.12);                             // truque (bogie)
+   m.box(0,.30,bz,2.5,.22,.5,[.2,.2,.22],.05);}
+  if(nose){
+   const z0=cz-len/2,z1=z0-2.6;                                      // nariz afunilado
+   const A=[-1.45,3.32,z0],B=[1.45,3.32,z0],C=[1.45,.85,z0],D=[-1.45,.85,z0];
+   const A2=[-.98,2.55,z1],B2=[.98,2.55,z1],C2=[1.12,.8,z1],D2=[-1.12,.8,z1];
+   m.quad(A,B,B2,A2,silver);m.quad(B,C,C2,B2,silver);
+   m.quad(C,D,D2,C2,dark);m.quad(D,A,A2,D2,silver);
+   m.quad(A2,B2,C2,D2,silver);                                       // frente
+   m.quad([-.92,2.48,z1-.03],[.92,2.48,z1-.03],[.98,1.78,z1-.03],[-.98,1.78,z1-.03],glass); // para-brisa
+   m.box(0,1.45,z1-.06,2.1,.34,.1,teal,.04);
+   for(const s of[-1,1]){
+    m.box(s*.72,1.08,z1-.08,.42,.3,.1,[2.6,2.4,1.9],.06);            // faróis
+    m.box(s*1.02,1.62,z1-.05,.2,.2,.08,red,.03);}
+   m.box(0,.55,z1-.25,.5,.4,.5,dark,.08);                            // engate
+  }else{
+   const zr=cz+len/2;                                                // cauda (para a câmera)
+   m.box(0,2.55,zr+.04,1.9,.95,.08,glass,.03);
+   m.box(0,1.72,zr+.04,2.5,.42,.08,teal,.02);
+   for(const s of[-1,1])m.box(s*1.05,1.15,zr+.05,.34,.26,.08,[2.2,.25,.2],.04); // lanternas
+   m.box(0,3.05,zr+.04,1.2,.3,.08,white,.03);
+  }
+ }
+ car(-7.2,13.6,true);                                                // carro da frente, nariz em -Z
+ car(7.4,13.2,false);                                                // carro de trás
+ m.box(0,2.0,.35,2.5,2.3,1.5,[.16,.17,.2],.2);                       // fole entre carros
+ return m.upload();}
+function wheelMesh(){const m=new Mesh();
+ m.cylX(0,0,0,.42,.24,[.12,.12,.14],18);
+ m.cylX(0,0,0,.20,.27,[.55,.58,.62],12);
+ return m.upload();}
+function blobMesh(){const m=new Mesh();m.quad([-1.7,0,-16.5],[-1.7,0,14.5],[1.7,0,14.5],[1.7,0,-16.5],[0,0,0]);return m.upload();}
+gl.getExtension("OES_element_index_uint");
+const tunnel=tunnelMesh(),floor=floorMesh(),stations=stationsMesh(),
+      trainBody=trainMesh(),wheel=wheelMesh(),blob=blobMesh();
+// ---------- estado e física arcade ----------
+const TIME_LIMIT=210,MAX_SPEED=24;
+let trainX,trainZ,speed,lane,stationIdx,timeLeft,elapsed,state,msgTimer,wheelSpin,dwell;
+const keys={};
+function reset(){trainX=0;trainZ=0;speed=0;lane=1;stationIdx=0;
+ timeLeft=TIME_LIMIT;elapsed=0;state="play";msgTimer=0;wheelSpin=0;dwell=0;
+ document.getElementById("end").style.display="none";
+ showMsg("Saindo! Pare na estação Central",2.4);updateHud();}
+function showMsg(t,sec){const el=document.getElementById("msg");el.textContent=t;el.style.display="block";msgTimer=sec;}
+function fmt(t){t=Math.max(0,t);const m=Math.floor(t/60),s=t-m*60;return m+":"+(s<10?"0":"")+s.toFixed(1);}
+function updateHud(){
+ document.getElementById("progress").textContent="Estação "+stationIdx+"/5 · Via "+(lane+1)+"/3";
+ const st=STATIONS[stationIdx];
+ document.getElementById("next").textContent=st?
+  "Próxima: "+st.name+" · "+Math.max(0,Math.round(trainZ-st.z))+" m · pare na via "+(st.lane+1):"Linha completa!";
+ document.getElementById("time").textContent=fmt(elapsed);
+ document.getElementById("remain").textContent="restam "+fmt(timeLeft);}
+function endGame(win){state=win?"won":"lost";
+ document.getElementById("endTitle").textContent=win?"Fim da linha!":"Tempo esgotado";
+ document.getElementById("endText").textContent=win?
+  "As 5 estações atendidas em "+fmt(elapsed)+". A cidade agradece, maquinista.":
+  "Você atendeu "+stationIdx+" de 5 estações. A linha pede revanche.";
+ document.getElementById("end").style.display="block";}
+function switchLane(dir){if(state!=="play")return;
+ lane=clamp(lane+dir,0,2);updateHud();}   // dir -1 = A = via à esquerda; +1 = D = direita
+function step(dt){if(state!=="play")return;
+ elapsed+=dt;timeLeft-=dt;
+ if(timeLeft<=0){timeLeft=0;updateHud();endGame(false);return;}
+ const gas=keys.w||keys.arrowup,brake=keys.s||keys.arrowdown;
+ if(gas)speed+=3.4*(1-clamp(speed/32,0,1))*dt;         // aceleração arcade
+ if(brake)speed-=(speed>0.3?5.6:1.8)*dt;                      // freio, depois ré devagar
+ speed-=speed*0.025*dt;                                       // arrasto
+ if(!gas&&!brake&&Math.abs(speed)<0.25)speed=0;               // parada firme na estação
+ speed=clamp(speed,-4,MAX_SPEED);
+ trainZ-=speed*dt;                                            // frente é -Z
+ trainZ=clamp(trainZ,TUNNEL_END+40,25);
+ const targetX=LANES[lane];
+ trainX+=(targetX-trainX)*Math.min(1,dt*2.6);                 // troca de via suave
+ wheelSpin+=speed*dt/0.42;
+ spawnSparks(dt,brake);
+ const st=STATIONS[stationIdx];
+ if(st&&Math.abs(trainZ-st.z)<15&&Math.abs(speed)<0.3&&lane!==st.lane)
+  showMsg("Via errada — "+st.name+" é na via "+(st.lane+1),0.6);
+ if(st&&Math.abs(trainZ-st.z)<15&&Math.abs(speed)<0.3&&lane===st.lane){
+  dwell+=dt;
+  if(dwell>0.7){stationIdx++;dwell=0;
+   if(stationIdx>=STATIONS.length){updateHud();endGame(true);return;}
+   showMsg("Parou em "+st.name+" ✓ portas abertas",2.4);}
+ }else dwell=0;
+ document.getElementById("speed").textContent=Math.round(Math.abs(speed)*3.6);
+ updateHud();}
+// ---------- faíscas do freio (ponto clampado a no máximo 4px) ----------
+const SPARKS=reduced?90:280,sparks=[];
+for(let i=0;i<SPARKS;i++)sparks.push({x:0,y:-50,z:0,vx:0,vy:0,vz:0,life:0,max:1});
+let sparkCursor=0;
+function spawnSparks(dt,brake){
+ const rate=(brake&&speed>9)?70:((Math.abs(LANES[lane]-trainX)>0.6&&speed>12)?26:0);
+ let n=rate*dt;
+ while(n>0){if(n<1&&rnd()>n)break;n-=1;const p=sparks[sparkCursor];sparkCursor=(sparkCursor+1)%SPARKS;
+  const side=rnd()<.5?-.75:.75,bz=trainZ+(rnd()<.5?-11.5:11.5);
+  p.x=trainX+side;p.y=.35;p.z=bz;
+  p.vx=(rnd()-.5)*3;p.vy=.6+rnd()*1.8;p.vz=speed*.35+(rnd()-.5)*2;
+  p.life=p.max=.35+rnd()*.45;}}
+function updateSparks(dt){for(const p of sparks){if(p.life<=0)continue;p.life-=dt;
+ p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=4.5*dt;if(p.life<=0||p.y<0)p.y=-50;}}
+const sparkPosBuf=gl.createBuffer(),sparkSizeBuf=gl.createBuffer(),sparkFadeBuf=gl.createBuffer();
+// ---------- desenho ----------
+const loc={};for(const n of["aPos","aNor","aCol"])loc[n]=gl.getAttribLocation(mainProg,n);
+const uMVP=gl.getUniformLocation(mainProg,"uMVP"),uModel=gl.getUniformLocation(mainProg,"uModel"),
+ uCam=gl.getUniformLocation(mainProg,"uCam"),uTint=gl.getUniformLocation(mainProg,"uTint"),
+ uAlpha=gl.getUniformLocation(mainProg,"uAlpha"),uHead=gl.getUniformLocation(mainProg,"uHead");
+function drawMesh(mesh,vp,mdl,cam,tint,alpha){gl.bindBuffer(gl.ARRAY_BUFFER,mesh.pos);
+ gl.enableVertexAttribArray(loc.aPos);gl.vertexAttribPointer(loc.aPos,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ARRAY_BUFFER,mesh.nor);gl.enableVertexAttribArray(loc.aNor);
+ gl.vertexAttribPointer(loc.aNor,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ARRAY_BUFFER,mesh.col);gl.enableVertexAttribArray(loc.aCol);
+ gl.vertexAttribPointer(loc.aCol,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.idx);
+ gl.uniformMatrix4fv(uMVP,false,mul(vp,mdl));gl.uniformMatrix4fv(uModel,false,mdl);
+ gl.uniform3fv(uCam,cam);gl.uniform3fv(uTint,tint||[1,1,1]);gl.uniform1f(uAlpha,alpha===undefined?1:alpha);
+ gl.uniform3fv(uHead,[trainX,1.15,trainZ-16.6]);
+ gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_INT,0);}
+function render(now){const dpr=Math.min(devicePixelRatio||1,2),w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+ gl.viewport(0,0,canvas.width,canvas.height);
+ gl.clearColor(.035,.055,.075,1);gl.clearDepth(1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.BLEND);gl.disable(gl.CULL_FACE);
+ // câmera ATRÁS do trem (+Z), olhando o movimento (-Z), nariz à frente
+ const cam=[trainX*0.55,8.1,trainZ+27.5];
+ const look=[trainX*0.85,1.9,trainZ-34];
+ const vp=mul(persp(1.05+Math.abs(speed)*0.0035,canvas.width/canvas.height,.1,420),
+   lookAt(cam,look,[0,1,0]));
+ gl.useProgram(mainProg);
+ drawMesh(tunnel,vp,IDENT,cam);
+ drawMesh(floor,vp,IDENT,cam);
+ drawMesh(stations,vp,IDENT,cam);
+ if(state==="play"&&stationIdx<STATIONS.length){
+  const pulse=1.15+0.55*Math.sin(now*0.006),c=STATIONS[stationIdx].col;
+  drawMesh(markerMeshes[stationIdx],vp,IDENT,cam,[c[0]*pulse,c[1]*pulse,c[2]*pulse]);}
+ gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+ drawMesh(blob,vp,model(trainX,.05,trainZ,0,0,0,1,1,1),cam,[0,0,0],.45);
+ gl.depthMask(true);gl.disable(gl.BLEND);
+ const lean=clamp((LANES[lane]-trainX)*0.035,-.05,.05);
+ const bob=reduced?0:Math.sin(now*0.02)*0.012*clamp(Math.abs(speed)/MAX_SPEED,0,1);
+ const trainM=model(trainX,bob,trainZ,0,0,lean,1,1,1);
+ drawMesh(trainBody,vp,trainM,cam);
+ for(const bz of[-12.1,-2.3,3.5,12.3])for(const sx of[-.75,.75]){
+  const local=model(sx,.70,bz,0,-wheelSpin,0,1,1,1);   // giro em torno do eixo X
+  drawMesh(wheel,vp,mul(trainM,local),cam);}
+ updateSparks(1/60);
+ const pos=new Float32Array(SPARKS*3),size=new Float32Array(SPARKS),fade=new Float32Array(SPARKS);
+ sparks.forEach((p,i)=>{pos.set([p.x,p.y,p.z],i*3);size[i]=1.2+(1-p.life/p.max)*1.8;fade[i]=clamp(p.life/p.max,0,1);});
+ gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+ gl.useProgram(sparkProg);
+ const bind=(buf,data,name,sz)=>{gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+  const l=gl.getAttribLocation(sparkProg,name);gl.enableVertexAttribArray(l);
+  gl.vertexAttribPointer(l,sz,gl.FLOAT,false,0,0);};
+ bind(sparkPosBuf,pos,"aPos",3);bind(sparkSizeBuf,size,"aSize",1);bind(sparkFadeBuf,fade,"aFade",1);
+ gl.uniformMatrix4fv(gl.getUniformLocation(sparkProg,"uVP"),false,vp);
+ gl.drawArrays(gl.POINTS,0,SPARKS);
+ gl.depthMask(true);gl.disable(gl.BLEND);}
+// ---------- entrada ----------
+addEventListener("keydown",e=>{const k=e.key.toLowerCase();
+ if([" ","arrowup","arrowdown","arrowleft","arrowright"].includes(k))e.preventDefault();
+ if(!e.repeat){
+  if(k==="a"||k==="arrowleft")switchLane(-1);    // A: via à esquerda da tela
+  if(k==="d"||k==="arrowright")switchLane(1);    // D: via à direita da tela
+  if(k==="r")reset();}
+ keys[k]=true;});
+addEventListener("keyup",e=>{keys[e.key.toLowerCase()]=false;});
+function bindHold(id,key){const el=document.getElementById(id);
+ const on=e=>{e.preventDefault();keys[key]=true;el.classList.add("on");};
+ const off=e=>{e.preventDefault();keys[key]=false;el.classList.remove("on");};
+ el.addEventListener("pointerdown",on);el.addEventListener("pointerup",off);
+ el.addEventListener("pointerleave",off);el.addEventListener("pointercancel",off);}
+function bindTap(id,dir){const el=document.getElementById(id);
+ el.addEventListener("pointerdown",e=>{e.preventDefault();switchLane(dir);el.classList.add("on");});
+ const off=e=>{e.preventDefault();el.classList.remove("on");};
+ el.addEventListener("pointerup",off);el.addEventListener("pointerleave",off);
+ el.addEventListener("pointercancel",off);}
+bindTap("btnLeft",-1);bindTap("btnRight",1);
+bindHold("btnGas","w");bindHold("btnBrake","s");
+document.getElementById("again").addEventListener("click",reset);
+let last=performance.now();
+function frame(now){requestAnimationFrame(frame);
+ let dt=Math.min((now-last)/1000,.05);last=now;
+ if(document.hidden)dt=0;
+ if(msgTimer>0){msgTimer-=dt;if(msgTimer<=0)document.getElementById("msg").style.display="none";}
+ step(dt);render(now);}
+reset();requestAnimationFrame(frame);
+</script>
+</body>
+</html>

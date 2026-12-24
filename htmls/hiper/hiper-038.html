@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Areia macro — onda chegando</title>
+<style>
+  /* HUD sólido, sem vidro fosco nem gradiente: painel escuro opaco sobre a cena,
+     para o olho ficar na areia e não na interface. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #191410; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3e9d7; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+          cursor: grab; touch-action: none; }
+  #cena:active { cursor: grabbing; }
+  #painel {
+    position: fixed; top: 18px; left: 18px; width: 216px;
+    max-height: calc(100dvh - 36px); overflow-y: auto;
+    background: #17120d; border: 1px solid #4a3a28; border-radius: 16px;
+    padding: 14px 16px 12px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #painel h1 { font-size: 19px; font-weight: normal; letter-spacing: .02em;
+               color: #f6ead2; line-height: 1.25; }
+  #painel p { font-size: 12.5px; line-height: 1.5; 
+              color: #c9b896; margin-top: 6px; font-style: italic; }
+  .controle { margin-top: 13px; }
+  .controle label { display: flex; justify-content: space-between;
+                    font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
+                    color: #a98f68; margin-bottom: 5px; }
+  .controle label output { color: #f0dfbc; letter-spacing: 0; }
+  .controle input[type="range"] { width: 100%; accent-color: #d99a4e; height: 20px; }
+  .botoes { display: flex; gap: 8px; margin-top: 14px; }
+  .botoes button {
+    flex: 1; background: #2a2016; color: #f0dfbc; border: 1px solid #5a4630;
+    border-radius: 10px; padding: 8px 0; font-family: inherit; font-size: 13px;
+    cursor: pointer;
+  }
+  .botoes button:hover { background: #382a1c; }
+  .botoes button:focus-visible, .controle input:focus-visible {
+    outline: 2px solid #e8b36a; outline-offset: 2px;
+  }
+  /* dica dentro do painel: um HUD so, nada flutuando sobre a cena */
+  .dica {
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid #4a3a28;
+    font-size: 11.5px; line-height: 1.45; color: #c9b896;
+  }
+  #falha {
+    position: fixed; inset: auto 18px 18px 18px; display: none;
+    background: #3a1712; border: 1px solid #8a4a3a; border-radius: 14px;
+    padding: 14px 16px; font-size: 14px; line-height: 1.5;
+  }
+  @media (max-width: 560px) {
+    #painel { top: 12px; left: 12px; width: min(216px, calc(100vw - 24px));
+              max-height: calc(100dvh - 24px); padding: 12px 14px 10px; }
+    #painel h1 { font-size: 16px; }
+    #painel p { display: none; }   /* estreito: painel nao cobre a concha */
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Cena 3D: areia de praia em macro, conchinha e onda com espuma chegando"></canvas>
+
+<section id="painel" aria-label="Controles da cena">
+  <h1>Areia macro, onda chegando</h1>
+  <p>Grão a grão, a espuma rendada sobe pela areia molhada e contorna a conchinha.</p>
+  <div class="controle">
+    <label for="onda">Força da onda <output id="ondaValor">1,0</output></label>
+    <input id="onda" type="range" min="0.3" max="1.8" step="0.05" value="1">
+  </div>
+  <div class="controle">
+    <label for="sol">Sol da tarde <output id="solValor">baixo</output></label>
+    <input id="sol" type="range" min="-1" max="1" step="0.02" value="-0.35">
+  </div>
+  <div class="botoes">
+    <button id="pausar" type="button">Pausar a onda</button>
+    <button id="vista" type="button">Outra vista</button>
+  </div>
+  <div class="dica">Arraste para olhar de perto · roda do mouse aproxima</div>
+</section>
+<div id="falha" role="alert"></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Areia de praia em macro — WebGL puro, shader próprio, zero externo.
+   A cena inteira é marchada por raio (raymarching de SDF) num único
+   fragment shader: campo de altura da areia com ondinhas de maré,
+   conchinha estriada meio enterrada, pedrinhas molhadas e a lâmina
+   da onda que avança e recua com espuma rendada por cima da areia.
+   Nada de textura de fora: grão, mica cintilante, bolha de espuma e
+   veio da concha nascem de ruído procedural com semente fixa.
+   ===================================================================== */
+
+var canvas = document.getElementById("cena");
+var falha = document.getElementById("falha");
+var gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+         canvas.getContext("experimental-webgl");
+
+if (!gl) {
+  falha.style.display = "block";
+  falha.textContent = "Este navegador não ligou o WebGL, por isso a areia não aparece. " +
+    "Experimente um navegador atual com aceleração gráfica ativa.";
+  throw new Error("sem webgl");
+}
+
+/* ---------- shaders ---------- */
+
+var VERT = [
+  "attribute vec2 posicao;",
+  "void main(){ gl_Position = vec4(posicao, 0.0, 1.0); }"
+].join("\n");
+
+var FRAG = `
+precision highp float;
+
+uniform vec2  uResolucao;
+uniform float uTempo;      // segundos da cena (congela em reduced-motion)
+uniform float uOnda;       // força do avanço da lâmina de água
+uniform float uSol;        // -1..1 posição lateral do sol
+uniform float uBrilho;     // cintilância dos grãos de mica/quartzo
+uniform vec3  uCamera;     // posição da câmera baixa, rente à areia
+uniform vec3  uAlvo;       // ponto para onde a câmera olha (a conchinha)
+/* smoothstep sempre com edge0 < edge1 (forma definida do GLSL);
+   queda usa 1.0 - smoothstep(min, max, x), nunca bordas invertidas. */
+
+/* ---------------- ruído procedural com semente fixa ---------------- */
+
+float hash21(vec2 p){
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+vec2 hash22(vec2 p){
+  float n = hash21(p);
+  return vec2(n, hash21(p + n + 17.17));
+}
+float ruido(vec2 p){
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 p){
+  float v = 0.0, amp = 0.55;
+  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++){
+    v += amp * ruido(p);
+    p = rot * p * 2.03 + 11.3;
+    amp *= 0.5;
+  }
+  return v;
+}
+/* Voronoi: devolve (distância à célula, distância à borda, id da célula).
+   É ele que faz o grão individual da areia e a bolha da espuma. */
+vec3 voronoi(vec2 p){
+  vec2 ip = floor(p), fp = fract(p);
+  float f1 = 8.0, f2 = 8.0, id = 0.0;
+  vec2 centro = vec2(0.0);
+  for (int j = -1; j <= 1; j++)
+  for (int i = -1; i <= 1; i++){
+    vec2 g = vec2(float(i), float(j));
+    vec2 o = hash22(ip + g);
+    vec2 r = g + o - fp;
+    float d = dot(r, r);
+    if (d < f1){ f2 = f1; f1 = d; id = hash21(ip + g); centro = r; }
+    else if (d < f2){ f2 = d; }
+  }
+  return vec3(sqrt(f1), sqrt(f2) - sqrt(f1), id);
+}
+
+/* ---------------- geometria: areia, concha, pedrinhas ---------------- */
+
+/* Altura da areia: declive suave para o mar (z positivo), ondinhas de
+   maré atravessadas com meandro, e um montinho onde a concha assenta.
+   Sem isto a areia vira mesa de bilhar com textura colada. */
+float alturaAreia(vec2 p){
+  float declive = -0.055 * p.y;
+  float meandro = ruido(p * 0.55) * 1.4;
+  float ondinhas = sin(p.y * 7.5 + meandro * 3.0 + sin(p.x * 1.3) * 0.7);
+  ondinhas = sign(ondinhas) * pow(abs(ondinhas), 1.6);   // crista mais viva que o vale
+  float amp = 0.016 * (1.0 - smoothstep(1.0, 6.0, abs(p.y)));
+  float montinho = 0.05 * exp(-dot(p - vec2(0.12, 0.05), p - vec2(0.12, 0.05)) * 3.5);
+  float microrrelevo = (ruido(p * 6.0) - 0.5) * 0.02;
+  return declive + ondinhas * amp + montinho + microrrelevo;
+}
+
+float sdElipsoide(vec3 p, vec3 r){
+  float k0 = length(p / r);
+  float k1 = length(p / (r * r));
+  return k0 * (k0 - 1.0) / max(k1, 0.0001);
+}
+mat2 rot2(float a){ float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+
+/* Conchinha tipo vieira, meio enterrada e inclinada para a câmera.
+   Estrias radiais a partir da charneira, anéis de crescimento finos e
+   a base cortada pela areia: é o corte + sombra de contato que a
+   assentam no chão em vez de flutuar como brinquedo. */
+float sdConcha(vec3 p){
+  vec3 q = p - vec3(0.12, 0.055, 0.05);
+  q.xz = rot2(-0.55) * q.xz;
+  q.yz = rot2(0.38) * q.yz;               // boca virada para quem olha
+  float d = sdElipsoide(q, vec3(0.34, 0.145, 0.285));
+  vec2 desdeCharneira = q.xz - vec2(0.0, -0.24);
+  float angulo = atan(desdeCharneira.x, desdeCharneira.y);
+  float raio = length(desdeCharneira);
+  float estrias = sin(angulo * 21.0) * 0.011 * smoothstep(0.03, 0.30, raio);
+  float aneis = sin(raio * 68.0 + fbm(q.xz * 9.0) * 2.0) * 0.0016;
+  d += estrias + aneis;
+  d = max(d, -q.y - 0.075);               // enterrada até quase metade
+  return d;
+}
+
+/* Pedrinhas molhadas espalhadas: elipsoides achatados, tamanhos e
+   rotações diferentes, também cortados pela areia. */
+float sdPedrinhas(vec3 p){
+  float d = 1e5;
+  d = min(d, sdElipsoide(p - vec3(-0.78, -0.015, 0.55), vec3(0.13, 0.055, 0.10)));
+  d = min(d, sdElipsoide(p - vec3( 0.88, -0.045, 0.95), vec3(0.17, 0.065, 0.13)));
+  d = min(d, sdElipsoide(p - vec3(-1.25,  0.010,-0.35), vec3(0.10, 0.045, 0.085)));
+  d = min(d, sdElipsoide(p - vec3( 0.62,  0.020,-0.62), vec3(0.075,0.035, 0.06)));
+  d = min(d, sdElipsoide(p - vec3(-0.42, -0.055, 1.45), vec3(0.20, 0.07,  0.15)));
+  d = min(d, sdElipsoide(p - vec3( 1.55, -0.020, 0.10), vec3(0.11, 0.05,  0.09)));
+  return d;
+}
+
+/* Mapa da cena: x = distância, y = material (1 areia, 2 concha, 3 pedra). */
+vec2 mapa(vec3 p){
+  float dAreia = p.y - alturaAreia(p.xz);
+  vec2 res = vec2(dAreia * 0.72, 1.0);    // fator de segurança do campo de altura
+  /* limites baratos: longe da concha/pedras, nem se avalia o SDF fino —
+     é o que mantém a marcha leve sem perder um milímetro de detalhe perto */
+  float longeConcha = length(p - vec3(0.12, 0.05, 0.05)) - 0.46;
+  float dConcha = longeConcha > res.x ? longeConcha : sdConcha(p);
+  if (dConcha < res.x) res = vec2(dConcha, 2.0);
+  float dPedra = p.y > 0.30 ? p.y - 0.16 : sdPedrinhas(p);
+  if (dPedra < res.x) res = vec2(dPedra, 3.0);
+  return res;
+}
+
+vec3 normalDe(vec3 p){
+  vec2 e = vec2(0.0016, -0.0016);
+  return normalize(
+    e.xyy * mapa(p + e.xyy).x + e.yyx * mapa(p + e.yyx).x +
+    e.yxy * mapa(p + e.yxy).x + e.xxx * mapa(p + e.xxx).x);
+}
+
+/* Sombra suave marchada para o sol: é ela que desenha a sombra dura
+   da concha sobre a areia molhada, o sinal mais forte de "isto existe". */
+float sombra(vec3 origem, vec3 direcao){
+  float res = 1.0, t = 0.02;
+  for (int i = 0; i < 28; i++){
+    float h = mapa(origem + direcao * t).x;
+    res = min(res, 14.0 * h / t);
+    t += clamp(h, 0.012, 0.16);
+    if (res < 0.004 || t > 3.2) break;
+  }
+  return clamp(res, 0.0, 1.0);
+}
+float oclusao(vec3 p, vec3 n){
+  float occ = 0.0, escala = 1.0;
+  for (int i = 0; i < 5; i++){
+    float h = 0.012 + 0.05 * float(i);
+    occ += (h - mapa(p + n * h).x) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 2.4 * occ, 0.0, 1.0);
+}
+
+/* ---------------- céu, mar ao fundo e luz ---------------- */
+
+vec3 direcaoSol(){
+  return normalize(vec3(uSol * 0.85, 0.34, 0.62));
+}
+/* Ambiente procedural com borda: céu em faixas, disco do sol e a faixa
+   clara do horizonte. Reflexo sem borda vira plástico; com borda, lê-se
+   como superfície molhada de verdade. */
+vec3 ceu(vec3 d){
+  vec3 sol = direcaoSol();
+  float h = clamp(d.y, -0.08, 1.0);
+  vec3 horizonte = vec3(0.82, 0.55, 0.32);
+  vec3 zenite    = vec3(0.10, 0.28, 0.55);
+  vec3 cor = mix(horizonte, zenite, pow(max(h, 0.0), 0.32));
+  float alinhamento = max(dot(d, sol), 0.0);
+  cor += vec3(1.0, 0.72, 0.42) * pow(alinhamento, 18.0) * 0.55;   // halo quente
+  cor += vec3(1.0, 0.85, 0.60) * smoothstep(0.9993, 0.9997, alinhamento) * 14.0;
+  /* nuvens finas e rasgadas perto do horizonte */
+  float nuvem = fbm(vec2(atan(d.x, d.z) * 3.0, d.y * 14.0) + vec2(uTempo * 0.004, 0.0));
+  cor = mix(cor, vec3(1.02, 0.92, 0.82), smoothstep(0.58, 0.85, nuvem) *
+            (1.0 - smoothstep(0.06, 0.30, d.y)) * 0.5);
+  return cor;
+}
+/* Mar ao fundo quando o raio falha a areia: faixa escura com caminho de
+   cintilância do sol, para o horizonte não ser névoa branca estourada. */
+vec3 marFundo(vec3 d){
+  vec3 sol = direcaoSol();
+  vec3 base = mix(vec3(0.02, 0.11, 0.15), vec3(0.05, 0.22, 0.26),
+                  smoothstep(-0.06, 0.015, d.y));
+  float caminho = pow(max(dot(normalize(vec3(d.x, 0.0, d.z)),
+                               normalize(vec3(sol.x, 0.0, sol.z))), 0.0), 24.0);
+  float faisca = step(0.965, hash21(floor(vec2(d.x / max(0.012, -d.y + 0.02),
+                                               d.y * 420.0))));
+  base += vec3(1.0, 0.78, 0.50) * caminho * (0.25 + faisca * 1.6);
+  return base;
+}
+
+/* ---------------- a onda: lâmina, espuma rendada, bolhas ---------------- */
+
+/* Posição da frente da onda: avança depressa, hesita, recua devagar.
+   A assimetria é o que separa maré de metrônomo. */
+float frenteOnda(){
+  float ciclo = fract(uTempo * 0.085);
+  float avanco = smoothstep(0.0, 0.34, ciclo);
+  float recuo  = smoothstep(0.42, 1.0, ciclo);
+  float vai = mix(avanco, 1.0 - recuo, step(0.42, ciclo));
+  return mix(2.35, 2.35 - 1.55 * uOnda, vai);
+}
+
+/* Espuma rendada: fbm esticado ao longo da costa recortado por limiar,
+   bolhas de voronoi de dois tamanhos e fios que ficam para trás quando
+   a água recua. Espuma lisa e branca é o erro clássico de IA. */
+float espuma(vec2 p, float frente, float tempo){
+  float dFrente = p.y - frente + (fbm(vec2(p.x * 1.6, tempo * 0.05)) - 0.5) * 0.55;
+  float renda = fbm(vec2(p.x * 3.2, p.y * 8.5 - tempo * 0.22));
+  float renda2 = fbm(vec2(p.x * 9.0 + 40.0, p.y * 20.0 - tempo * 0.4));
+  float faixa = smoothstep(-0.55, 0.05, dFrente);            // renda atrás da frente
+  float corpo = smoothstep(0.58, 0.84, renda * 0.65 + renda2 * 0.5);
+  vec3 bolha = voronoi(p * 34.0 + vec2(0.0, -tempo * 0.7));
+  float bolhas = (1.0 - smoothstep(0.02, 0.16, bolha.y)) * step(0.35, bolha.z);
+  vec3 bolhaFina = voronoi(p * 85.0 + vec2(7.0, -tempo * 1.1));
+  float bolhasFinas = (1.0 - smoothstep(0.02, 0.13, bolhaFina.y)) * step(0.55, bolhaFina.z);
+  float linhaFrente = (1.0 - smoothstep(0.0, 0.14, abs(dFrente))) * (0.55 + 0.45 * renda2);
+  float f = corpo * faixa + bolhas * 0.55 * faixa + bolhasFinas * 0.4 * faixa;
+  f += linhaFrente;
+  /* resíduo que fica na areia depois do recuo: manchas rendadas secando */
+  float residuo = smoothstep(0.62, 0.85, fbm(p * vec2(2.4, 5.0) + 90.0)) *
+                  smoothstep(-1.15, -0.25, dFrente) * (1.0 - smoothstep(-0.1, 0.25, dFrente));
+  return clamp(f + residuo * 0.7, 0.0, 1.0);
+}
+
+/* ---------------- sombreamento por material ---------------- */
+
+/* Grão individual: célula de voronoi com cor própria (quartzo claro,
+   feldspato rosado, grão escuro de magnetita), normal inclinada por
+   célula e cintilância de mica quando o meio-vetor acerta a faceta.
+   É este grão — e não um ruído lavado — que vende o macro. */
+vec3 perturbarGrao(vec3 p, vec3 n, float dist, out vec3 corGrao, out float cintila){
+  float escala = 95.0;
+  vec3 cel = voronoi(p.xz * escala);
+  float id = cel.z;
+  vec3 quartzo  = vec3(0.80, 0.64, 0.42);
+  vec3 rosado   = vec3(0.78, 0.58, 0.44);
+  vec3 escuro   = vec3(0.30, 0.24, 0.18);
+  vec3 conchinha = vec3(0.92, 0.85, 0.74);
+  corGrao = quartzo;
+  corGrao = mix(corGrao, rosado, step(0.72, id));
+  corGrao = mix(corGrao, escuro, step(0.90, id));
+  corGrao = mix(corGrao, conchinha, step(0.965, id));
+  corGrao *= 0.82 + 0.36 * hash21(vec2(id * 91.7, 3.1));
+  /* sombra entre grãos: a borda da célula escurece */
+  corGrao *= 0.72 + 0.28 * smoothstep(0.0, 0.22, cel.y);
+  float perto = exp(-dist * 0.55);                 // longe, o grão dissolve (foco macro)
+  vec2 inclina = (hash22(vec2(id * 57.0, 8.0)) - 0.5) * 0.85 * perto;
+  vec3 nGrao = normalize(n + vec3(inclina.x, 0.0, inclina.y));
+  cintila = step(0.93, hash21(vec2(id * 131.0, 5.0))) * perto;
+  return nGrao;
+}
+
+vec3 sombrear(vec3 p, vec3 n, float material, vec3 rd, float dist){
+  vec3 sol = direcaoSol();
+  vec3 vista = -rd;
+  vec3 meio = normalize(sol + vista);
+  float frente = frenteOnda();
+  float molhado = 0.0, esp = 0.0;
+  vec3 albedo;
+  float rugosidade = 0.9;
+  float especularForca = 0.04;
+  float cintila = 0.0;
+  vec3 nDetalhe = n;
+
+  if (material < 1.5){
+    /* ---- areia ---- */
+    vec3 corGrao;
+    nDetalhe = perturbarGrao(p, n, dist, corGrao, cintila);
+    /* manchas grandes de areia mais clara/escura para quebrar a uniformidade */
+    float mancha = fbm(p.xz * 1.1 + 30.0);
+    albedo = corGrao * mix(0.88, 1.10, mancha);
+    /* areia molhada: escurece muito, satura e vira espelho fosco do céu.
+       A faixa de secagem atrás da onda é onde mora o realismo da praia. */
+    float dFrente = p.z - frente;
+    molhado = smoothstep(-1.35, -0.05, dFrente + (fbm(p.xz * 2.0) - 0.5) * 0.4);
+    albedo *= mix(1.0, 0.46, molhado);
+    albedo = mix(albedo, albedo * vec3(1.06, 0.94, 0.82), molhado);
+    rugosidade = mix(0.96, 0.32, molhado);
+    especularForca = mix(0.02, 0.55, molhado);
+    nDetalhe = normalize(mix(nDetalhe, n, molhado * 0.75));  // água alisa o grão
+    esp = espuma(p.xz, frente, uTempo);
+    /* lâmina de água sobre a areia além da frente: véu verde-azulado
+       translúcido, mais fundo = mais escuro, com ondulação própria */
+    float lamina = smoothstep(-0.02, 0.30, dFrente);
+    if (lamina > 0.001){
+      vec2 ond = vec2(ruido(p.xz * 14.0 + uTempo * 0.55),
+                      ruido(p.xz * 14.0 - uTempo * 0.42 + 50.0)) - 0.5;
+      nDetalhe = normalize(mix(nDetalhe, normalize(n + vec3(ond.x, 0.0, ond.y) * 0.35), lamina));
+      vec3 corAgua = mix(vec3(0.36, 0.52, 0.48), vec3(0.06, 0.30, 0.34),
+                         smoothstep(0.2, 2.4, dFrente));
+      albedo = mix(albedo, corAgua, lamina * 0.82);
+      rugosidade = mix(rugosidade, 0.08, lamina);
+      especularForca = mix(especularForca, 1.0, lamina);
+      cintila *= 1.0 - lamina;
+    }
+    /* espuma por cima de tudo: branca quente, mate, com relevo de bolha */
+    if (esp > 0.003){
+      vec3 bolha = voronoi(p.xz * 34.0 + vec2(0.0, -uTempo * 0.7));
+      vec2 inclina = (hash22(vec2(bolha.z * 71.0, 2.0)) - 0.5) * 0.5;
+      nDetalhe = normalize(mix(nDetalhe, normalize(n + vec3(inclina.x, 0.0, inclina.y)), esp));
+      albedo = mix(albedo, vec3(0.93, 0.90, 0.84), esp * 0.92);
+      rugosidade = mix(rugosidade, 0.55, esp);
+      especularForca = mix(especularForca, 0.25, esp);
+      cintila *= 1.0 - esp;
+    }
+  } else if (material < 2.5){
+    /* ---- conchinha: faixas creme/rosa/marrom, estria sombreada,
+       brilho nacarado só no fresnel, nunca verniz de plástico ---- */
+    vec3 q = p - vec3(0.12, 0.055, 0.05);
+    q.xz = rot2(-0.55) * q.xz;
+    float raio = length(q.xz - vec2(0.0, -0.24));
+    float faixa = 0.5 + 0.5 * sin(raio * 26.0 + fbm(q.xz * 7.0) * 5.0);
+    albedo = mix(vec3(0.84, 0.70, 0.52), vec3(0.52, 0.30, 0.20), smoothstep(0.30, 0.78, faixa));
+    albedo = mix(albedo, vec3(0.94, 0.72, 0.62), smoothstep(0.75, 0.95, faixa) * 0.6);
+    float angulo = atan(q.x, q.z + 0.24);
+    albedo *= 0.86 + 0.14 * sin(angulo * 21.0);            // sulco da estria
+    albedo *= 0.90 + 0.20 * fbm(q.xz * 26.0);              // desgaste e areia agarrada
+    float areiaAgarrada = (1.0 - smoothstep(-0.02, 0.10, p.y)) * smoothstep(0.45, 0.75, fbm(p.xz * 30.0));
+    albedo = mix(albedo, vec3(0.62, 0.50, 0.36), areiaAgarrada * 0.55);
+    rugosidade = 0.48;
+    especularForca = 0.5;
+    molhado = smoothstep(-0.6, 0.4, p.z - frente) * 0.6;
+    albedo *= mix(1.0, 0.72, molhado);
+    rugosidade = mix(rugosidade, 0.22, molhado);
+    esp = espuma(p.xz, frente, uTempo) * (1.0 - smoothstep(0.02, 0.16, p.y));
+    albedo = mix(albedo, vec3(0.96, 0.94, 0.90), esp * 0.9);
+  } else {
+    /* ---- pedrinhas: basalto e granito molhados, ásperos mas com
+       reflexo de céu na face virada para cima ---- */
+    float veio = fbm(p.xz * 22.0 + p.y * 18.0);
+    albedo = mix(vec3(0.16, 0.15, 0.14), vec3(0.42, 0.38, 0.34), smoothstep(0.35, 0.75, veio));
+    albedo *= 0.85 + 0.3 * hash21(floor(p.xz * 60.0));
+    molhado = 0.75;
+    rugosidade = 0.30;
+    especularForca = 0.7;
+    esp = espuma(p.xz, frente, uTempo) * (1.0 - smoothstep(0.0, 0.10, p.y));
+    albedo = mix(albedo, vec3(0.96, 0.94, 0.90), esp * 0.85);
+  }
+
+  /* ---- luz: sol direto com sombra, céu como ambiente, rebote da areia ---- */
+  float ndl = max(dot(nDetalhe, sol), 0.0);
+  float som = sombra(p + n * 0.012, sol);
+  float occ = oclusao(p, n);
+  /* contato escuro junto à base da concha e das pedras */
+  float contato = 1.0;
+  if (material < 1.5){
+    float dConchaXZ = length(p.xz - vec2(0.12, 0.05));
+    contato *= mix(0.42, 1.0, smoothstep(0.30, 0.62, dConchaXZ));
+  }
+  vec3 corSol = vec3(1.0, 0.74, 0.48) * 3.5;
+  vec3 difusa = albedo * corSol * ndl * som;
+  vec3 ambiente = albedo * mix(vec3(0.30, 0.26, 0.20), vec3(0.42, 0.52, 0.68),
+                               nDetalhe.y * 0.5 + 0.5) * 0.62;
+  vec3 rebote = albedo * vec3(0.55, 0.42, 0.28) * max(dot(nDetalhe, normalize(vec3(0.0, -0.4, -0.6))), 0.0) * 0.5;
+
+  /* especular GGX simplificado + reflexo do céu com fresnel de Schlick */
+  float ndh = max(dot(nDetalhe, meio), 0.0);
+  float alfa = rugosidade * rugosidade;
+  float ggx = alfa * alfa / max(3.14159 * pow(ndh * ndh * (alfa * alfa - 1.0) + 1.0, 2.0), 0.0001);
+  vec3 especular = corSol * ggx * especularForca * ndl * som * 0.35;
+  vec3 reflexoDir = reflect(rd, nDetalhe);
+  reflexoDir.y = abs(reflexoDir.y);
+  float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(vista, nDetalhe), 0.0), 5.0);
+  vec3 reflexoCeu = ceu(reflexoDir) * fresnel * especularForca *
+                    mix(0.25, 1.0, molhado) * (1.0 - esp * 0.8);
+  /* nacarado da concha: véu rosado-azulado rasante, contido */
+  if (material > 1.5 && material < 2.5){
+    float rasante = pow(1.0 - max(dot(vista, nDetalhe), 0.0), 3.0);
+    reflexoCeu += vec3(0.55, 0.42, 0.50) * rasante * 0.35;
+  }
+  /* cintilância: faceta de mica acerta o sol e pisca ao mexer a câmera */
+  float faisca = cintila * pow(max(dot(nDetalhe, meio), 0.0), 90.0) * uBrilho;
+  vec3 brilhoGrao = vec3(1.0, 0.88, 0.66) * faisca * 6.0 * som;
+
+  vec3 cor = (difusa + ambiente + rebote) * occ * contato +
+             especular + reflexoCeu * occ + brilhoGrao;
+  return cor;
+}
+
+/* ACES filmico: segura o branco da espuma e o sol sem estourar,
+   mantendo o contraste duro que a régua pede. */
+vec3 aces(vec3 x){
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main(){
+  vec2 uv = (2.0 * gl_FragCoord.xy - uResolucao) / uResolucao.y;
+
+  /* câmera baixa de macro: eixo rente à areia, olhar ligeiramente para
+     baixo, horizonte alto no quadro e a concha em primeiro plano */
+  vec3 frenteCam = normalize(uAlvo - uCamera);
+  vec3 direita = normalize(cross(frenteCam, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frenteCam);
+  vec3 rd = normalize(uv.x * direita + uv.y * cima + 1.55 * frenteCam);
+  vec3 ro = uCamera;
+
+  /* marcha do raio com passo conservador no campo de altura */
+  float t = 0.0, material = 0.0;
+  bool acertou = false;
+  for (int i = 0; i < 88; i++){
+    vec3 p = ro + rd * t;
+    vec2 d = mapa(p);
+    if (d.x < 0.0012 * (1.0 + t * 0.6)){ material = d.y; acertou = true; break; }
+    t += max(d.x * 0.85, 0.004);
+    if (t > 26.0) break;
+  }
+
+  vec3 cor;
+  if (acertou){
+    vec3 p = ro + rd * t;
+    vec3 n = normalDe(p);
+    cor = sombrear(p, n, material, rd, t);
+    /* névoa de maré só ao longe, quente e fina — nunca parede branca */
+    float nevoa = 1.0 - exp(-max(t - 6.0, 0.0) * 0.055);
+    cor = mix(cor, vec3(0.92, 0.78, 0.60), nevoa * 0.55);
+  } else {
+    cor = rd.y > 0.012 ? ceu(rd) : marFundo(rd);
+    cor = mix(cor, ceu(rd), smoothstep(-0.01, 0.05, rd.y));
+  }
+
+  cor = aces(cor * 1.12);
+  cor = pow(cor, vec3(0.4545));
+  /* vinheta discreta de lente macro */
+  float vinheta = 1.0 - 0.28 * dot(uv * vec2(0.62, 0.85), uv * vec2(0.62, 0.85));
+  cor *= clamp(vinheta, 0.62, 1.0);
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+/* ---------- compilação ---------- */
+
+function compilar(tipo, fonte) {
+  var sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+
+var programa;
+try {
+  programa = gl.createProgram();
+  gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(programa));
+  }
+} catch (erro) {
+  falha.style.display = "block";
+  falha.textContent = "O shader da cena não compilou neste aparelho: " + erro.message;
+  throw erro;
+}
+gl.useProgram(programa);
+
+var buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+var atributo = gl.getAttribLocation(programa, "posicao");
+gl.enableVertexAttribArray(atributo);
+gl.vertexAttribPointer(atributo, 2, gl.FLOAT, false, 0, 0);
+
+var uni = {};
+["uResolucao", "uTempo", "uOnda", "uSol", "uBrilho", "uCamera", "uAlvo"].forEach(function (nome) {
+  uni[nome] = gl.getUniformLocation(programa, nome);
+});
+
+/* ---------- estado, controles e câmera baixa arrastável ---------- */
+
+var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var estado = {
+  onda: 1.0,
+  sol: -0.35,
+  brilho: 1.0,                   // cintilancia fixa no ponto certo, sem slider
+  pausado: reduzido,
+  tempo: reduzido ? 6.4 : 0.0,   // quadro parado já com a espuma chegando
+  yaw: -0.32,                    // vista inicial: concha à direita, mar ao fundo
+  pitch: 0.30,                   // câmera baixa, olhar descido sobre o grão
+  distancia: 2.05,
+  ultimoArrasto: -10
+};
+
+function ligarControle(id, saida, aplicar, formatar) {
+  var entrada = document.getElementById(id);
+  var rotulo = document.getElementById(saida);
+  entrada.addEventListener("input", function () {
+    var valor = parseFloat(entrada.value);
+    aplicar(valor);
+    rotulo.textContent = formatar(valor);
+    desenhar();
+  });
+}
+function virgula(v) { return v.toFixed(1).replace(".", ","); }
+ligarControle("onda", "ondaValor", function (v) { estado.onda = v; }, virgula);
+ligarControle("sol", "solValor", function (v) { estado.sol = v; },
+  function (v) { return v < -0.33 ? "baixo" : (v > 0.33 ? "alto" : "de frente"); });
+
+var botaoPausar = document.getElementById("pausar");
+function refletirPausa() {
+  botaoPausar.textContent = estado.pausado ? "Retomar a onda" : "Pausar a onda";
+}
+botaoPausar.addEventListener("click", function () {
+  estado.pausado = !estado.pausado;
+  refletirPausa();
+  desenhar();
+});
+refletirPausa();
+
+var vistas = [
+  { yaw: -0.32, pitch: 0.30, distancia: 2.05 },  // macro clássico da concha
+  { yaw: 0.55,  pitch: 0.16, distancia: 3.1 },   // rente à areia, onda de lado
+  { yaw: -0.95, pitch: 0.52, distancia: 1.75 }   // por cima do grão, espuma a entrar
+];
+var vistaAtual = 0;
+document.getElementById("vista").addEventListener("click", function () {
+  vistaAtual = (vistaAtual + 1) % vistas.length;
+  estado.yaw = vistas[vistaAtual].yaw;
+  estado.pitch = vistas[vistaAtual].pitch;
+  estado.distancia = vistas[vistaAtual].distancia;
+  estado.ultimoArrasto = performance.now() / 1000;
+  desenhar();
+});
+
+/* arrastar orbita devagar em volta da conchinha, sempre baixo:
+   pitch limitado para nunca virar vista aérea de drone */
+var arrastando = false, ultimoX = 0, ultimoY = 0;
+canvas.addEventListener("pointerdown", function (ev) {
+  arrastando = true; ultimoX = ev.clientX; ultimoY = ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", function (ev) {
+  if (!arrastando) return;
+  estado.yaw -= (ev.clientX - ultimoX) * 0.005;
+  estado.pitch += (ev.clientY - ultimoY) * 0.004;
+  estado.yaw = Math.max(-1.25, Math.min(1.25, estado.yaw));
+  estado.pitch = Math.max(0.10, Math.min(0.72, estado.pitch));
+  ultimoX = ev.clientX; ultimoY = ev.clientY;
+  estado.ultimoArrasto = performance.now() / 1000;
+  desenhar();
+});
+function largar(ev) {
+  arrastando = false;
+  if (ev && ev.pointerId !== undefined && canvas.hasPointerCapture(ev.pointerId)) {
+    canvas.releasePointerCapture(ev.pointerId);
+  }
+}
+canvas.addEventListener("pointerup", largar);
+canvas.addEventListener("pointercancel", largar);
+canvas.addEventListener("wheel", function (ev) {
+  ev.preventDefault();
+  estado.distancia *= ev.deltaY > 0 ? 1.09 : 0.92;
+  estado.distancia = Math.max(1.45, Math.min(4.2, estado.distancia));
+  estado.ultimoArrasto = performance.now() / 1000;
+  desenhar();
+}, { passive: false });
+
+/* ---------- desenho ---------- */
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.35);
+  var largura = Math.floor(window.innerWidth * dpr);
+  var altura = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura;
+    canvas.height = altura;
+    gl.viewport(0, 0, largura, altura);
+  }
+}
+window.addEventListener("resize", function () { redimensionar(); desenhar(); });
+
+function desenhar() {
+  redimensionar();
+  var alvo = [0.10, 0.02, 0.35];
+  var cy = Math.cos(estado.yaw), sy = Math.sin(estado.yaw);
+  var cp = Math.cos(estado.pitch), sp = Math.sin(estado.pitch);
+  var camera = [
+    alvo[0] + estado.distancia * cp * sy,
+    alvo[1] + estado.distancia * sp,
+    alvo[2] - estado.distancia * cp * cy
+  ];
+  gl.uniform2f(uni.uResolucao, canvas.width, canvas.height);
+  gl.uniform1f(uni.uTempo, estado.tempo);
+  gl.uniform1f(uni.uOnda, estado.onda);
+  gl.uniform1f(uni.uSol, estado.sol);
+  gl.uniform1f(uni.uBrilho, estado.brilho);
+  gl.uniform3f(uni.uCamera, camera[0], camera[1], camera[2]);
+  gl.uniform3f(uni.uAlvo, alvo[0], alvo[1], alvo[2]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* Relógio da cena: a onda corre em tempo real; sem movimento pedido
+   (prefers-reduced-motion) ou em pausa, desenha-se só sob demanda —
+   arrastar, rodar e mexer nos controles continua a responder. */
+var anterior = performance.now();
+function ciclo(agora) {
+  var dt = Math.min((agora - anterior) / 1000, 0.05);
+  anterior = agora;
+  if (!estado.pausado) {
+    estado.tempo += dt;
+    /* deriva lenta da câmera quando ninguém está segurando a vista */
+    if (!reduzido && agora / 1000 - estado.ultimoArrasto > 4 && !arrastando) {
+      estado.yaw += Math.sin(estado.tempo * 0.11) * 0.00045;
+    }
+    desenhar();
+  }
+  requestAnimationFrame(ciclo);
+}
+desenhar();
+requestAnimationFrame(ciclo);
+</script>
+</body>
+</html>

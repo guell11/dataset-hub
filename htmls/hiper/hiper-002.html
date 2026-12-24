@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relógio de aço — foto de produto</title>
+<style>
+  :root{
+    --painel:#101418;
+    --painel-borda:#2b333c;
+    --texto:#eef2f6;
+    --texto-fraco:#a7b2bd;
+    --acento:#7db4e8;
+    --botao:#1b222a;
+    --botao-ativo:#27517e;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#171a1e;color:var(--texto);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  #palco{position:fixed;inset:0;overflow:hidden}
+  canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  /* HUD sólido na coluna esquerda, sobre a mesa livre: nunca sobre a pulseira,
+     porque o relógio é composto deslocado para a direita no shader. */
+  #hud{position:absolute;top:18px;left:18px;width:232px;padding:16px 16px 14px;
+    background:var(--painel);border:1px solid var(--painel-borda);border-radius:10px;
+    box-shadow:0 14px 34px rgba(0,0,0,.45)}
+  #hud .marca{margin:0 0 2px;font-size:11px;letter-spacing:.22em;color:var(--acento);
+    text-transform:uppercase;font-weight:700}
+  #hud h1{margin:0 0 8px;font-size:21px;line-height:1.15;font-weight:700}
+  #hud p{margin:0 0 12px;font-size:13px;line-height:1.45;color:var(--texto-fraco)}
+  #hud dl{margin:0 0 14px;padding:10px 0 2px;border-top:1px solid var(--painel-borda);
+    display:grid;grid-template-columns:auto 1fr;gap:5px 12px;font-size:12.5px}
+  #hud dt{color:var(--texto-fraco)}
+  #hud dd{margin:0;text-align:right;font-weight:600}
+  .botoes{display:flex;flex-wrap:wrap;gap:8px}
+  button{appearance:none;border:1px solid var(--painel-borda);border-radius:6px;
+    background:var(--botao);color:var(--texto);font:inherit;font-size:13px;
+    padding:8px 11px;cursor:pointer}
+  button:hover{border-color:#43505d}
+  button:focus-visible{outline:2px solid var(--acento);outline-offset:2px}
+  button[aria-pressed="true"]{background:var(--botao-ativo);border-color:#3d6ea6}
+  #leitura{margin:11px 0 0;font-size:12px;color:var(--texto-fraco);min-height:16px}
+  /* Dica em bloco retangular no canto inferior esquerdo, fora da pulseira. */
+  #dica{position:absolute;left:18px;bottom:18px;max-width:232px;padding:9px 12px;
+    background:var(--painel);border:1px solid var(--painel-borda);border-radius:6px;
+    font-size:12.5px;line-height:1.4;color:var(--texto-fraco);
+    box-shadow:0 10px 26px rgba(0,0,0,.4)}
+  #dica strong{color:var(--texto);font-weight:600}
+  #erro{position:absolute;inset:auto 18px 18px auto;max-width:320px;padding:12px 14px;
+    background:#3a1618;border:1px solid #7c2d31;border-radius:8px;font-size:13px;
+    line-height:1.45;display:none}
+  @media (max-width:640px){
+    #hud{top:12px;left:12px;width:168px;padding:13px 13px 11px}
+    #hud dl{display:none}
+    #hud h1{font-size:18px}
+    #hud p{display:none}
+    #dica{left:12px;bottom:12px;max-width:168px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    canvas{cursor:default}
+  }
+</style>
+</head>
+<body>
+<main id="palco">
+  <canvas id="tela" aria-label="Relógio de aço com mostrador azul sobre mesa de ardósia, com reflexo de janela no vidro de safira"></canvas>
+
+  <section id="hud" aria-label="Detalhes do relógio">
+    <p class="marca">Meridian</p>
+    <h1>Automático de aço, 41&nbsp;mm</h1>
+    <p>Caixa e pulseira de elos em aço escovado, mostrador azul sunburst e
+       vidro de safira com o reflexo da janela.</p>
+    <dl>
+      <dt>Caixa</dt><dd>aço 316L</dd>
+      <dt>Mostrador</dt><dd>azul sunburst</dd>
+      <dt>Vidro</dt><dd>safira</dd>
+      <dt>Vedação</dt><dd>300 m</dd>
+    </dl>
+    <div class="botoes">
+      <button id="btnLuz" type="button" aria-pressed="false">Luz da tarde</button>
+      <button id="btnPausa" type="button" aria-pressed="false">Pausar</button>
+    </div>
+    <p id="leitura" role="status">Luz da manhã, janela à esquerda.</p>
+  </section>
+
+  <p id="dica"><strong>Arraste</strong> para inclinar a peça e mover o reflexo
+     no vidro. O segundeiro anda em tempo real.</p>
+  <p id="erro" role="alert"></p>
+</main>
+
+<script>
+"use strict";
+/* Relógio de aço hiper-realista em WebGL2 puro, sem biblioteca nem textura
+   externa. A cena é desenhada num fragment shader com SDFs analíticos:
+   mesa de ardósia plana preenchendo o quadro (sem horizonte), pulseira de
+   elos com junta e sombra entre fileiras, caixa com aro polido, mostrador
+   azul sunburst legível, índices aplicados, microtexto em fonte 3x5 e
+   reflexo de janela com caixilho no vidro de safira. O relógio fica
+   deslocado para a direita para o HUD nunca cobrir a pulseira. */
+
+const tela = document.getElementById("tela");
+const erro = document.getElementById("erro");
+const leitura = document.getElementById("leitura");
+const btnLuz = document.getElementById("btnLuz");
+const btnPausa = document.getElementById("btnPausa");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+const gl = tela.getContext("webgl2", { antialias: true, alpha: false });
+if (!gl) {
+  erro.style.display = "block";
+  erro.textContent = "Este navegador não abriu WebGL2, então a foto do relógio não pode ser desenhada.";
+  throw new Error("WebGL2 indisponível");
+}
+
+const fonteVertice = `#version 300 es
+layout(location = 0) in vec2 posicao;
+void main() { gl_Position = vec4(posicao, 0.0, 1.0); }`;
+
+const fonteFragmento = `#version 300 es
+precision highp float;
+out vec4 corSaida;
+uniform vec2  resolucao;
+uniform float tempo;      /* segundos; congela com Pausar ou movimento reduzido */
+uniform float luzTarde;   /* 0 = manhã fria à esquerda, 1 = tarde quente à direita */
+uniform vec2  inclinacao; /* arrastar: desloca reflexo e especular, -1..1 */
+uniform int   glifos[17]; /* máscaras 3x5 vindas do JavaScript */
+
+const float PI = 3.14159265359;
+
+/* ---------- utilidades ---------- */
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, amp = 0.55;
+  for (int i = 0; i < 3; i++) {
+    v += amp * ruido(p);
+    p = p * 2.03 + vec2(11.7, 5.3);
+    amp *= 0.5;
+  }
+  return v;
+}
+vec2 rot(vec2 p, float a) {
+  float c = cos(a), s = sin(a);
+  return mat2(c, -s, s, c) * p;
+}
+float sdCaixa(vec2 p, vec2 b, float r) {
+  vec2 d = abs(p) - b + r;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+float sdSegmento(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+/* Cobertura suave de uma forma SDF: 1 dentro, 0 fora. Todos os smoothstep
+   deste shader têm edge0 < edge1 (forma portável da especificação GLSL);
+   o inverso é escrito como 1.0 - smoothstep(baixo, alto, x). */
+float dentro(float d, float aa) { return 1.0 - smoothstep(-aa, aa, d); }
+
+/* ACES fílmico aproximado (Narkowicz): segura o branco do reflexo da
+   janela sem estourar e mantém o preto da ardósia. */
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+/* ---------- microtexto 3x5 ----------
+   Cada glifo são 5 linhas de 3 bits empacotadas num inteiro de 15 bits.
+   Códigos: 0 M, 1 E, 2 R, 3 I, 4 D, 5 A, 6 N, 7 S, 8 W, 9 T, 10 O, 11 C,
+   12 espaço, 13 dígito 2, 14 dígito 4, 15 dígito 3, 16 dígito 0. */
+int glifo(int c) { return glifos[c]; }
+/* Desenha uma palavra centrada em centro, com célula de largura cel.
+   Os códigos vêm de uma cadeia de ifs porque GLSL ES não tem array
+   literal portável para isto sem custo; n é o número de letras. */
+float palavra(vec2 q, vec2 centro, float cel, int n, int palavraId) {
+  vec2 p = q - centro;
+  float largTotal = cel * float(n);
+  if (abs(p.x) > largTotal * 0.5 || abs(p.y) > cel * 0.9) return 0.0;
+  int idx = int(floor((p.x + largTotal * 0.5) / cel));
+  if (idx < 0 || idx >= n) return 0.0;
+  int c = 12;
+  if (palavraId == 0) {          /* MERIDIAN */
+    if (idx == 0) c = 0; else if (idx == 1) c = 1; else if (idx == 2) c = 2;
+    else if (idx == 3) c = 3; else if (idx == 4) c = 4; else if (idx == 5) c = 3;
+    else if (idx == 6) c = 5; else c = 6;
+  } else if (palavraId == 1) {   /* AUTOMATIC */
+    if (idx == 0) c = 5; else if (idx == 1) c = 8; else if (idx == 2) c = 9;
+    else if (idx == 3) c = 10; else if (idx == 4) c = 0; else if (idx == 5) c = 5;
+    else if (idx == 6) c = 9; else if (idx == 7) c = 3; else c = 11;
+  } else if (palavraId == 2) {   /* 300M */
+    if (idx == 0) c = 15; else if (idx == 1) c = 16;
+    else if (idx == 2) c = 16; else c = 0;
+  } else {                       /* 24 */
+    c = (idx == 0) ? 13 : 14;
+  }
+  vec2 celula = vec2(fract((p.x + largTotal * 0.5) / cel),
+                     p.y / (cel * 1.75) + 0.5);
+  int col = int(floor(celula.x * 3.0));
+  int lin = int(floor((1.0 - celula.y) * 5.0));
+  if (col < 0 || col > 2 || lin < 0 || lin > 4) return 0.0;
+  int bit = (4 - lin) * 3 + (2 - col);
+  return float((glifo(c) >> bit) & 1);
+}
+
+/* ---------- materiais ---------- */
+/* Aço escovado: linhas finas ao longo de dir, variação larga de
+   roughness lida como brilho desigual, e um risco ocasional. A base é a
+   mesma para todos os elos — nada de alternância xadrez preto/branco. */
+vec3 acoEscovado(vec2 q, vec2 dir, float base, float espec) {
+  float aoLongo = dot(q, dir);
+  float atraves = dot(q, vec2(-dir.y, dir.x));
+  float escova = ruido(vec2(atraves * 260.0, aoLongo * 6.0));
+  float escovaFina = ruido(vec2(atraves * 900.0, aoLongo * 20.0));
+  float mancha = ruido(q * 7.0 + 3.1);
+  float risco = smoothstep(0.965, 0.995, ruido(vec2(atraves * 60.0, aoLongo * 2.0)));
+  float brilho = base * (0.86 + 0.20 * escova + 0.10 * escovaFina
+                         + 0.14 * (mancha - 0.5)) + 0.10 * risco;
+  vec3 cor = vec3(0.93, 0.95, 0.98) * brilho;
+  cor += vec3(1.0, 0.99, 0.96) * espec;
+  return cor;
+}
+/* Aço polido do aro e do elo central: espelho suave com faixa larga do
+   softbox, micro-riscos que só aparecem dentro do brilho. */
+vec3 acoPolido(vec2 q, float faixa, float base) {
+  float micro = ruido(q * vec2(420.0, 60.0));
+  float brilho = base + faixa * (0.82 + 0.18 * micro);
+  return vec3(0.94, 0.96, 0.99) * brilho;
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / resolucao;
+  float aspecto = resolucao.x / resolucao.y;
+  vec2 p = vec2(uv.x * aspecto, uv.y);
+  float aa = 1.4 / resolucao.y;
+
+  /* Composição: relógio grande, deslocado para a direita; a coluna
+     esquerda fica livre para o HUD em qualquer largura. Em tela estreita
+     ele centra e encolhe, e o HUD compacto fica sobre a mesa vazia. */
+  float estreita = 1.0 - smoothstep(0.75, 1.15, aspecto);
+  vec2 centro = vec2(mix(aspecto * 0.615, aspecto * 0.64, estreita),
+                     mix(0.50, 0.42, estreita));
+  float escala = mix(1.0, 0.66, estreita);
+  vec2 q = rot(p - centro, mix(0.30, 0.12, estreita)) / escala;
+  q.y /= 0.97;                       /* leve escorço de câmera sobre a mesa */
+  float r = length(q);
+  float ang = atan(q.y, q.x);
+
+  /* Direção da janela: manhã à esquerda, tarde à direita e quente. */
+  vec2 dirLuz = normalize(mix(vec2(-0.72, 0.70), vec2(0.78, 0.62), luzTarde));
+  vec3 corLuz = mix(vec3(0.92, 0.97, 1.05), vec3(1.08, 0.94, 0.80), luzTarde);
+  vec2 deslReflexo = inclinacao * vec2(0.10, 0.06);
+
+  /* ===== mesa de ardósia plana =====
+     Preenche o quadro inteiro: sem horizonte, sem borda curva. Grão fino,
+     nuvem larga, veio discreto e salpico mineral raro. */
+  float grao = ruido(p * 340.0);
+  float nuvem = fbm(p * 3.2 + 7.0);
+  float veio = smoothstep(0.72, 0.95, ruido(vec2(p.x * 1.4, p.y * 9.0) + 2.0));
+  float salpico = smoothstep(0.996, 1.0, hash21(floor(p * 420.0)));
+  vec3 mesa = vec3(0.038, 0.042, 0.048);
+  mesa *= 0.78 + 0.44 * nuvem + 0.06 * (grao - 0.5);
+  mesa += vec3(0.016, 0.018, 0.020) * veio;
+  mesa += vec3(0.035) * salpico;
+  /* Mancha de luz da janela sobre a mesa, retângulo suave inclinado. */
+  vec2 lp = rot(p - vec2(aspecto * mix(0.30, 0.78, luzTarde), 0.72), -0.42);
+  float manchaLuz = (1.0 - smoothstep(0.10, 0.62, abs(lp.x)))
+                  * (1.0 - smoothstep(0.06, 0.40, abs(lp.y)));
+  mesa += corLuz * 0.030 * manchaLuz;
+  vec3 cor = mesa;
+
+  /* ===== sombra de contato =====
+     Forma do conjunto (caixa + pulseira) deslocada contra a luz, com
+     núcleo duro colado na peça e penumbra curta: ancora o relógio. */
+  vec2 qs = q - dirLuz * -0.028 + vec2(0.012, -0.020);
+  float dSombra = min(length(qs) - 0.345,
+                      sdCaixa(qs, vec2(0.195, 0.70), 0.05));
+  float sombra = 0.52 * (1.0 - smoothstep(0.0, 0.055, dSombra))
+               + 0.34 * (1.0 - smoothstep(0.0, 0.016, dSombra));
+  cor *= 1.0 - clamp(sombra, 0.0, 0.78);
+
+  /* ===== pulseira de elos =====
+     Fileiras ao longo de q.y, três elos por fileira: laterais escovados,
+     central polido um fio mais alto. Junta escura e sombra da fileira de
+     cima sobre a de baixo dão o volume; a luminância base é contínua. */
+  float meiaLarg = 0.178 - 0.020 * smoothstep(0.30, 0.72, abs(q.y));
+  if (abs(q.y) > 0.24 && abs(q.y) < 0.78 && abs(q.x) < 0.24) {
+    float passo = 0.092;
+    float fileira = floor((abs(q.y) - 0.255) / passo);
+    float fy = fract((abs(q.y) - 0.255) / passo);      /* 0..1 na fileira */
+    float yLocal = (fy - 0.5) * passo;
+    float taper = 1.0 - 0.10 * clamp(fileira / 6.0, 0.0, 1.0);
+    float meia = meiaLarg * taper;
+    /* SDF de cada elo da fileira */
+    float dCentro = sdCaixa(vec2(q.x, yLocal), vec2(meia * 0.315, passo * 0.465), 0.008);
+    float dLatE   = sdCaixa(vec2(q.x + meia * 0.665, yLocal),
+                            vec2(meia * 0.330, passo * 0.465), 0.008);
+    float dLatD   = sdCaixa(vec2(q.x - meia * 0.665, yLocal),
+                            vec2(meia * 0.330, passo * 0.465), 0.008);
+    float dElo = min(dCentro, min(dLatE, dLatD));
+    /* Junta: fundo escuro entre elos e entre fileiras */
+    float naFaixa = dentro(sdCaixa(q, vec2(meia + 0.004, 0.78), 0.03), aa);
+    cor = mix(cor, vec3(0.055, 0.060, 0.068), naFaixa * 0.92);
+    if (dElo < aa) {
+      bool central = dCentro <= min(dLatE, dLatD);
+      /* Bisel: topo do elo apanha a luz, base cai em sombra curta */
+      float profundidade = clamp(-dElo / 0.020, 0.0, 1.0);
+      float bisel = 0.50 + 0.50 * profundidade + 0.30 * (fy - 0.5);
+      float topo = smoothstep(0.55, 1.0, fy) * 0.16 * (0.5 + 0.5 * dirLuz.y);
+      float baseSombra = (1.0 - smoothstep(0.0, 0.30, fy)) * 0.30;
+      /* Faixa especular larga atravessando a pulseira, contínua entre
+         fileiras para o metal ler como uma peça só. */
+      float faixa = exp(-pow((q.x - dirLuz.x * 0.10 - deslReflexo.x) * 5.2, 2.0));
+      vec3 elo;
+      if (central) {
+        elo = acoPolido(q, faixa * 0.30, 0.205);
+      } else {
+        elo = acoEscovado(q, vec2(0.0, 1.0), 0.19, faixa * 0.13);
+      }
+      elo *= bisel + topo - baseSombra;
+      elo *= corLuz;
+      /* Parafuso de elo: círculo pequeno com fenda, só nos laterais */
+      if (!central) {
+        vec2 parafuso = vec2(sign(q.x) * meia * 0.665, 0.0);
+        float dp = length(vec2(q.x, yLocal) - parafuso);
+        float cabeca = dentro(dp - 0.0115, aa);
+        float fenda = dentro(sdCaixa(vec2(q.x, yLocal) - parafuso,
+                                     vec2(0.0085, 0.0018), 0.0018), aa);
+        elo = mix(elo, elo * 0.72 + vec3(0.05), cabeca);
+        elo = mix(elo, vec3(0.05, 0.055, 0.06), fenda * cabeca);
+      }
+      cor = mix(cor, elo, dentro(dElo, aa));
+    }
+  }
+
+  /* ===== garras ===== */
+  for (int i = 0; i < 3; i++) {
+    float sx = (i == 0 || i == 2) ? -1.0 : 1.0;
+    float sy = (i < 2) ? 1.0 : -1.0;
+    vec2 g = vec2(q.x - sx * 0.128, q.y - sy * 0.318);
+    float dGarra = sdCaixa(rot(g, sx * sy * 0.10), vec2(0.030, 0.052), 0.014);
+    if (dGarra < aa) {
+      float faixa = exp(-pow((q.x - dirLuz.x * 0.10) * 5.2, 2.0));
+      vec3 garra = acoEscovado(q, vec2(0.0, 1.0), 0.20, faixa * 0.12) * corLuz;
+      garra *= 0.78 + 0.22 * clamp(-dGarra / 0.018, 0.0, 1.0);
+      cor = mix(cor, garra, dentro(dGarra, aa));
+    }
+  }
+
+  /* ===== coroa e botões ===== */
+  {
+    vec2 qc = q - vec2(0.362, 0.0);
+    float dCoroa = sdCaixa(qc, vec2(0.030, 0.047), 0.012);
+    float serrilha = 0.5 + 0.5 * sin(qc.y * 620.0);
+    if (dCoroa < aa) {
+      vec3 coroa = acoEscovado(q, vec2(1.0, 0.0), 0.22 + 0.13 * serrilha, 0.04);
+      coroa *= corLuz * (0.80 + 0.20 * clamp(-dCoroa / 0.014, 0.0, 1.0));
+      cor = mix(cor, coroa, dentro(dCoroa, aa));
+    }
+    for (int i = 0; i < 2; i++) {
+      float s = (i == 0) ? 1.0 : -1.0;
+      vec2 qb = rot(q, s * 0.72) - vec2(0.352, 0.0);
+      float dBotao = sdCaixa(qb, vec2(0.024, 0.034), 0.010);
+      if (dBotao < aa) {
+        vec3 botao = acoPolido(q, 0.10, 0.25) * corLuz;
+        botao *= 0.80 + 0.20 * clamp(-dBotao / 0.012, 0.0, 1.0);
+        cor = mix(cor, botao, dentro(dBotao, aa));
+      }
+    }
+  }
+
+  /* ===== caixa =====
+     Lateral escovada, aro polido com faixa de softbox, anel interno
+     escuro com trilho de minutos e o mostrador rebaixado. */
+  if (r < 0.352) {
+    vec2 nrm = q / max(r, 0.0001);
+    float difusa = 0.5 + 0.5 * dot(nrm, dirLuz);
+    /* lateral da caixa */
+    float faixaCaixa = pow(max(dot(nrm, normalize(dirLuz + vec2(0.0, 0.35))), 0.0), 6.0);
+    vec3 lateral = acoEscovado(q, vec2(-sin(ang), cos(ang)), 0.17,
+                               faixaCaixa * 0.26);
+    lateral *= corLuz * (0.62 + 0.48 * difusa);
+    cor = mix(cor, lateral, dentro(r - 0.348, aa));
+    /* aro polido */
+    float faixaAro = pow(max(dot(nrm, normalize(dirLuz + vec2(0.25, 0.45))), 0.0), 3.0);
+    vec3 aro = acoPolido(q, faixaAro * 0.40, 0.115 + 0.13 * difusa) * corLuz;
+    /* sulco entre aro e lateral, e entre aro e mostrador */
+    aro *= 1.0 - 0.45 * (1.0 - smoothstep(0.0, 0.006, abs(r - 0.326)));
+    aro *= 1.0 - 0.50 * (1.0 - smoothstep(0.0, 0.005, abs(r - 0.288)));
+    cor = mix(cor, aro, dentro(r - 0.328, aa));
+    /* anel interno com trilho de minutos */
+    vec3 anel = vec3(0.030, 0.055, 0.105) * (0.8 + 0.4 * difusa);
+    float minAng = abs(fract(ang / (2.0 * PI) * 60.0 + 0.5) - 0.5);
+    float trilho = (1.0 - smoothstep(0.10, 0.22, minAng))
+                 * smoothstep(0.268, 0.274, r)
+                 * (1.0 - smoothstep(0.280, 0.286, r));
+    anel = mix(anel, vec3(0.75, 0.82, 0.90), trilho * 0.85);
+    cor = mix(cor, anel, dentro(r - 0.287, aa));
+  }
+
+  /* ===== mostrador azul sunburst =====
+     Raios finos a partir do centro sobre azul médio legível: luz de
+     janela entra pelo lado da dirLuz e o centro é mais claro que a
+     borda, sem nunca cair para preto chapado. */
+  if (r < 0.270) {
+    float raios = 0.5 + 0.5 * sin(ang * 240.0 + 1.6 * sin(ang * 3.0));
+    float raiosFinos = 0.5 + 0.5 * sin(ang * 720.0);
+    float piscina = exp(-pow(length(q - dirLuz * 0.10) * 3.4, 2.0));
+    vec3 azulFundo = vec3(0.006, 0.032, 0.095);
+    vec3 azulClaro = vec3(0.018, 0.105, 0.290);
+    vec3 mostrador = mix(azulFundo, azulClaro,
+                         clamp(0.30 + 0.55 * piscina + 0.28 * raios
+                               + 0.10 * raiosFinos
+                               - 0.35 * smoothstep(0.10, 0.27, r), 0.0, 1.0));
+    /* grão de laca e sombra interna do aro sobre a borda do mostrador */
+    mostrador *= 0.96 + 0.08 * ruido(q * 520.0);
+    mostrador *= 1.0 - 0.38 * smoothstep(0.238, 0.269, r)
+                      * (0.45 + 0.55 * (0.5 - 0.5 * dot(q / max(r, 0.001), dirLuz)));
+    cor = mix(cor, mostrador, dentro(r - 0.268, aa));
+
+    /* índices aplicados: batão de aço com miolo luminoso e sombra curta;
+       duplo às 12, janela de data às 3 no lugar do índice. */
+    for (int i = 0; i < 12; i++) {
+      if (i == 3) continue;
+      float a = float(i) * PI / 6.0;
+      vec2 qi = rot(q, a);            /* índice i vai para o topo local */
+      float largura = (i == 0) ? 0.030 : 0.0165;
+      vec2 pos = vec2(0.0, 0.216);
+      float dSombraIdx = sdCaixa(qi - pos - vec2(0.004, -0.005),
+                                 vec2(largura, 0.034), 0.005);
+      cor = mix(cor, cor * 0.45, dentro(dSombraIdx, aa) * 0.8);
+      float dIdx = sdCaixa(qi - pos, vec2(largura, 0.034), 0.005);
+      if (dIdx < aa) {
+        float bisel = clamp(-dIdx / 0.008, 0.0, 1.0);
+        vec3 batom = acoPolido(q, 0.18, 0.32) * corLuz * (0.72 + 0.28 * bisel);
+        float dLume = sdCaixa(qi - pos, vec2(largura * 0.52, 0.026), 0.004);
+        batom = mix(batom, vec3(0.62, 0.68, 0.64), dentro(dLume, aa));
+        if (i == 0) {  /* sulco central do índice duplo das 12 */
+          float sulco = dentro(sdCaixa(qi - pos, vec2(0.0028, 0.034), 0.0028), aa);
+          batom = mix(batom, vec3(0.10, 0.16, 0.28), sulco);
+        }
+        cor = mix(cor, batom, dentro(dIdx, aa));
+      }
+    }
+    /* janela de data às 3: disco branco, moldura de aço, 24 legível */
+    {
+      vec2 qd = q - vec2(0.216, 0.0);
+      float dMoldura = sdCaixa(qd, vec2(0.034, 0.027), 0.005);
+      float dJanela  = sdCaixa(qd, vec2(0.029, 0.022), 0.004);
+      cor = mix(cor, acoPolido(q, 0.12, 0.30) * corLuz, dentro(dMoldura, aa));
+      cor = mix(cor, vec3(0.66, 0.68, 0.70), dentro(dJanela, aa));
+      float digitos = palavra(q, vec2(0.216, 0.0), 0.017, 2, 3);
+      cor = mix(cor, vec3(0.05, 0.07, 0.11), digitos * dentro(dJanela, aa));
+    }
+    /* microtexto impresso, branco fosco sobre o sunburst */
+    float texto = max(palavra(q, vec2(0.0, 0.118), 0.0165, 8, 0),
+                      palavra(q, vec2(0.0, -0.104), 0.0135, 9, 1));
+    texto = max(texto, palavra(q, vec2(0.0, -0.148), 0.0135, 4, 2));
+    cor = mix(cor, vec3(0.60, 0.66, 0.72), texto * 0.85);
+
+    /* ponteiros às 10:10, segundeiro em tempo real com contrapeso */
+    float seg = tempo;
+    vec2 dirHora = vec2(sin(-1.047), cos(-1.047));   /* 10h */
+    vec2 dirMin  = vec2(sin(1.047), cos(1.047));     /* 10 min */
+    vec2 dirSeg  = vec2(sin(seg * PI / 30.0), cos(seg * PI / 30.0));
+    /* sombras dos ponteiros sobre o mostrador */
+    vec2 sombraDesl = vec2(0.006, -0.008);
+    float dSombraP = min(sdSegmento(q - sombraDesl, -dirHora * 0.045, dirHora * 0.150),
+                         sdSegmento(q - sombraDesl, -dirMin * 0.050, dirMin * 0.225));
+    cor = mix(cor, cor * 0.42, dentro(dSombraP - 0.016, aa * 2.0) * 0.75);
+    /* corpo de aço + miolo luminoso, afunilando para a ponta */
+    for (int i = 0; i < 2; i++) {
+      vec2 dirP = (i == 0) ? dirHora : dirMin;
+      float comp = (i == 0) ? 0.150 : 0.225;
+      float larg = (i == 0) ? 0.021 : 0.017;
+      float aoLongoP = dot(q, dirP);
+      float afunila = mix(1.0, 0.35, clamp(aoLongoP / comp, 0.0, 1.0));
+      float dP = sdSegmento(q, -dirP * 0.045, dirP * comp) - larg * afunila;
+      if (dP < aa) {
+        vec3 ponteiro = acoPolido(q, 0.22, 0.34) * corLuz;
+        float dLumeP = sdSegmento(q, dirP * 0.030, dirP * (comp - 0.018))
+                     - larg * 0.52 * afunila;
+        ponteiro = mix(ponteiro, vec3(0.64, 0.70, 0.66), dentro(dLumeP, aa));
+        cor = mix(cor, ponteiro, dentro(dP, aa));
+      }
+    }
+    /* segundeiro azulado fino, contrapeso circular e eixo central */
+    float dSeg = sdSegmento(q, -dirSeg * 0.085, dirSeg * 0.240) - 0.0035;
+    float dPeso = length(q + dirSeg * 0.095) - 0.016;
+    vec3 azulAco = vec3(0.045, 0.15, 0.42) * (0.8 + 0.5 * piscina);
+    cor = mix(cor, azulAco, dentro(min(dSeg, dPeso), aa));
+    cor = mix(cor, acoPolido(q, 0.28, 0.36) * corLuz, dentro(r - 0.017, aa));
+    cor = mix(cor, vec3(0.08, 0.10, 0.14), dentro(r - 0.006, aa));
+  }
+
+  /* ===== vidro de safira =====
+     Reflexo da janela com caixilho em cruz sobre o quadrante da luz,
+     véu de Fresnel na borda e mancha de dedo que borra um canto.
+     Alpha contido: o mostrador continua legível por baixo. */
+  if (r < 0.330) {
+    vec2 g = rot(q - dirLuz * 0.085 - deslReflexo, 0.46);
+    float dJanela = sdCaixa(g, vec2(0.165, 0.105), 0.018);
+    float janela = dentro(dJanela, 0.030);
+    float caixilho = max(1.0 - smoothstep(0.004, 0.010, abs(g.x)),
+                         1.0 - smoothstep(0.004, 0.010, abs(g.y)));
+    float dedo = ruido(q * 9.0 + 21.0);
+    float borrao = smoothstep(0.55, 0.85, dedo) * 0.35;
+    float reflexo = janela * (1.0 - 0.82 * caixilho) * (0.34 - 0.12 * borrao);
+    cor += corLuz * reflexo * 0.55;
+    cor += corLuz * janela * borrao * 0.10;
+    /* Fresnel da calota: anel claro junto ao aro, mais forte contra a luz */
+    float fresnel = smoothstep(0.235, 0.322, r)
+                  * (0.35 + 0.65 * (0.5 + 0.5 * dot(q / max(r, 0.001), dirLuz)));
+    cor += corLuz * fresnel * 0.16;
+    /* fio de brilho no bisel do vidro */
+    float fio = (1.0 - smoothstep(0.0, 0.004, abs(r - 0.319)))
+              * pow(max(dot(q / max(r, 0.001), dirLuz), 0.0), 2.0);
+    cor += corLuz * fio * 0.5;
+  }
+
+  /* Vinheta fotográfica discreta e grão final de sensor, sem névoa. */
+  float vinheta = 1.0 - 0.30 * smoothstep(0.45, 1.25, length(uv - 0.5) * 1.6);
+  cor *= vinheta;
+  cor += (hash21(gl_FragCoord.xy + fract(tempo) * 371.0) - 0.5) * 0.012;
+
+  cor = aces(cor * 1.18);
+  cor = pow(cor, vec3(0.4545));
+  corSaida = vec4(cor, 1.0);
+}`;
+
+function compilar(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader);
+    erro.style.display = "block";
+    erro.textContent = "O shader do relógio não compilou neste navegador.";
+    throw new Error(log);
+  }
+  return shader;
+}
+
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, fonteVertice));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, fonteFragmento));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+/* Triângulo de tela cheia: três vértices cobrem o viewport sem costura. */
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const buffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const uni = {
+  resolucao: gl.getUniformLocation(programa, "resolucao"),
+  tempo: gl.getUniformLocation(programa, "tempo"),
+  luzTarde: gl.getUniformLocation(programa, "luzTarde"),
+  inclinacao: gl.getUniformLocation(programa, "inclinacao"),
+  glifos: gl.getUniformLocation(programa, "glifos[0]")
+};
+/* Máscaras da fonte 3x5: 5 linhas de 3 bits por glifo, na ordem
+   M E R I D A N S W T O C espaço 2 4 3 0. Vêm como uniform para o
+   compilador do shader não desenrolar dezessete ramificações por chamada. */
+const MASCARAS_3X5 = [
+  [5,7,7,5,5],[7,4,6,4,7],[6,5,6,5,5],[7,2,2,2,7],[6,5,5,5,6],
+  [2,5,7,5,5],[5,7,5,5,5],[3,4,2,1,6],[5,5,7,7,5],[7,2,2,2,2],
+  [2,5,5,5,2],[3,4,4,4,3],[0,0,0,0,0],[6,1,2,4,7],[5,5,7,1,1],
+  [6,1,2,1,6],[7,5,5,5,7]
+].map((linhas) => linhas.reduce((acc, linha) => (acc << 3) | linha, 0));
+gl.uniform1iv(uni.glifos, MASCARAS_3X5);
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const largura = Math.max(1, Math.round(tela.clientWidth * dpr));
+  const altura = Math.max(1, Math.round(tela.clientHeight * dpr));
+  if (tela.width !== largura || tela.height !== altura) {
+    tela.width = largura;
+    tela.height = altura;
+  }
+  gl.viewport(0, 0, tela.width, tela.height);
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+/* Estado da cena. O segundeiro parte dos segundos reais do relógio do
+   sistema; Pausar congela o tempo do shader sem parar o desenho, para o
+   arrastar continuar respondendo. Com prefers-reduced-motion o tempo
+   fica fixo e não há vaivém automático. */
+const estado = {
+  tarde: false,
+  luzAtual: 0,
+  pausado: reduzMovimento.matches,
+  tempoShader: new Date().getSeconds() + new Date().getMilliseconds() / 1000,
+  inclinacaoX: 0,
+  inclinacaoY: 0,
+  alvoX: 0,
+  alvoY: 0,
+  arrastando: false,
+  ultimoX: 0,
+  ultimoY: 0
+};
+btnPausa.setAttribute("aria-pressed", String(estado.pausado));
+btnPausa.textContent = estado.pausado ? "Retomar" : "Pausar";
+
+btnLuz.addEventListener("click", () => {
+  estado.tarde = !estado.tarde;
+  btnLuz.setAttribute("aria-pressed", String(estado.tarde));
+  btnLuz.textContent = estado.tarde ? "Luz da manhã" : "Luz da tarde";
+  leitura.textContent = estado.tarde
+    ? "Luz da tarde, janela quente à direita."
+    : "Luz da manhã, janela à esquerda.";
+});
+btnPausa.addEventListener("click", () => {
+  estado.pausado = !estado.pausado;
+  btnPausa.setAttribute("aria-pressed", String(estado.pausado));
+  btnPausa.textContent = estado.pausado ? "Retomar" : "Pausar";
+  leitura.textContent = estado.pausado
+    ? "Segundeiro pausado; arrastar continua funcionando."
+    : "Segundeiro andando em tempo real.";
+});
+
+/* Arrastar inclina a peça: move o reflexo da janela no vidro e a faixa
+   especular dos elos, como virar o relógio na mão sob a luz. */
+tela.addEventListener("pointerdown", (evento) => {
+  estado.arrastando = true;
+  estado.ultimoX = evento.clientX;
+  estado.ultimoY = evento.clientY;
+  tela.setPointerCapture(evento.pointerId);
+});
+tela.addEventListener("pointermove", (evento) => {
+  if (!estado.arrastando) return;
+  const dx = (evento.clientX - estado.ultimoX) / Math.max(tela.clientWidth, 1);
+  const dy = (evento.clientY - estado.ultimoY) / Math.max(tela.clientHeight, 1);
+  estado.ultimoX = evento.clientX;
+  estado.ultimoY = evento.clientY;
+  estado.alvoX = Math.max(-1, Math.min(1, estado.alvoX + dx * 2.4));
+  estado.alvoY = Math.max(-1, Math.min(1, estado.alvoY - dy * 2.4));
+});
+function soltar(evento) {
+  estado.arrastando = false;
+  if (tela.hasPointerCapture(evento.pointerId)) {
+    tela.releasePointerCapture(evento.pointerId);
+  }
+}
+tela.addEventListener("pointerup", soltar);
+tela.addEventListener("pointercancel", soltar);
+
+let ultimoQuadro = performance.now();
+function desenhar(agora) {
+  const dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  if (!estado.pausado) estado.tempoShader += dt;
+  /* Transições suaves de luz e inclinação, sem salto seco. */
+  const alvoLuz = estado.tarde ? 1 : 0;
+  estado.luzAtual += (alvoLuz - estado.luzAtual) * Math.min(1, dt * 3.2);
+  estado.inclinacaoX += (estado.alvoX - estado.inclinacaoX) * Math.min(1, dt * 7);
+  estado.inclinacaoY += (estado.alvoY - estado.inclinacaoY) * Math.min(1, dt * 7);
+  /* Vaivém quase imperceptível do reflexo, desligado com movimento reduzido. */
+  const vaivem = reduzMovimento.matches ? 0 : Math.sin(agora * 0.00022) * 0.05;
+
+  gl.uniform2f(uni.resolucao, tela.width, tela.height);
+  gl.uniform1f(uni.tempo, estado.tempoShader);
+  gl.uniform1f(uni.luzTarde, estado.luzAtual);
+  gl.uniform2f(uni.inclinacao,
+               estado.inclinacaoX + vaivem, estado.inclinacaoY);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(desenhar);
+}
+requestAnimationFrame(desenhar);
+</script>
+</body>
+</html>

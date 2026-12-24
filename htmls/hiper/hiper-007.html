@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chuva no vidro — noite na cidade</title>
+<style>
+  /* Chuva em vidro de janela à noite, em dois passes WebGL.
+     Primeiro a cidade desfocada vai para uma textura; depois o vidro
+     amostra essa textura. É isso que permite à gota funcionar como
+     lente de verdade: dentro dela a cidade aparece invertida, menor
+     e mais nítida, como numa foto através de vidro molhado.
+     O bokeh mora só onde há luz (rua e letreiros, metade de baixo),
+     com cor da fonte e anel de lente — nada de disco cinzento
+     espalhado pelo céu. HUD e controles são blocos sólidos opacos,
+     sem pill translúcida, em cantos opostos. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #02040a; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+    color: #f3ead9;
+  }
+  #cena {
+    position: fixed; inset: 0; display: block;
+    width: 100%; height: 100%; cursor: crosshair; touch-action: none;
+  }
+  .hud {
+    position: fixed; top: 18px; left: 18px; z-index: 2;
+    background: #0a0d14; border: 1px solid #2b2f3a; border-radius: 8px;
+    padding: 12px 16px 11px; max-width: 300px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    pointer-events: none;
+  }
+  .hud h1 { font-size: 19px; font-weight: 650; letter-spacing: 0.01em; }
+  .hud p { margin-top: 4px; font-size: 12.5px; line-height: 1.45; color: #b9b2a2; }
+  .hud .material {
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid #232733;
+    font-size: 11.5px; color: #8f96a6;
+  }
+  .controles {
+    position: fixed; right: 18px; bottom: 18px; z-index: 2;
+    display: flex; align-items: center; gap: 14px;
+    background: #0a0d14; border: 1px solid #2b2f3a; border-radius: 8px;
+    padding: 10px 14px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  }
+  .controles label {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: #cfc8b8; white-space: nowrap;
+  }
+  .controles input[type="range"] { width: 110px; accent-color: #e8a34c; }
+  .controles button {
+    font: inherit; font-size: 12.5px; color: #f3ead9;
+    background: #171c28; border: 1px solid #394052; border-radius: 6px;
+    padding: 6px 12px; cursor: pointer;
+  }
+  .controles button:hover { background: #1f2636; }
+  .controles button:focus-visible,
+  .controles input:focus-visible { outline: 2px solid #e8a34c; outline-offset: 2px; }
+  #erro {
+    position: fixed; inset: auto 18px 18px 18px; z-index: 3; display: none;
+    background: #2a0f12; border: 1px solid #7a2b33; border-radius: 8px;
+    padding: 12px 16px; font-size: 13px; line-height: 1.5; color: #ffd9dc;
+  }
+  @media (max-width: 640px) {
+    .hud { top: 12px; left: 12px; max-width: 220px; padding: 10px 12px; }
+    .hud h1 { font-size: 16px; }
+    .hud p, .hud .material { display: none; }
+    .controles { right: 12px; bottom: 12px; padding: 8px 10px; gap: 10px; }
+    .controles input[type="range"] { width: 76px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Janela à noite com chuva escorrendo no vidro e cidade desfocada atrás"></canvas>
+
+<header class="hud" id="hud">
+  <h1>Chuva no vidro</h1>
+  <p>Gotas escorrendo e refratando a cidade desfocada. Mova o mouse: a luz do quarto passeia pelo vidro.</p>
+  <p class="material">Água IOR 1,333 · Fresnel F0 0,02 · bokeh com anel de lente · ACES</p>
+</header>
+
+<div class="controles" id="controles">
+  <label for="intensidade">Chuva
+    <input id="intensidade" type="range" min="0.2" max="1.6" step="0.01" value="0.85">
+  </label>
+  <button id="pausar" type="button">Pausar</button>
+</div>
+
+<div id="erro" role="alert"></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Chuva no vidro — noite na cidade (WebGL puro, totalmente offline)
+
+   Arquitetura em dois passes:
+     passe 1 (programaCidade): céu noturno com preto preservado, três
+       camadas de prédios com profundidade (longe azulada e lavada pelo
+       ar, meio escura, perto quase preta), janelas acesas, letreiros,
+       rua molhada com reflexo vertical e bokeh colorido contido na
+       metade de baixo, onde as fontes de luz realmente estão.
+       O resultado vai para uma textura (quadroCidade).
+     passe 2 (programaVidro): o vidro molhado amostra essa textura.
+       Condensação desfoca e dessatura; trilhas das gotas corredoras
+       limpam o véu; cada gota é uma calota esférica cuja refração
+       amostra a cidade invertida em torno do centro da gota — lente
+       de verdade, com aberração cromática leve, linha de contato
+       escura, crescente inferior quente e brilho especular da lâmpada.
+
+   Todas as cores do shader são lineares; finalizar() aplica ACES com
+   EXPOSICAO_ACES e gamma 1/2.2 uma única vez, no passe do vidro.
+   Nenhum smoothstep invertido: onde a rampa desce, escreve-se
+   1.0 - smoothstep(baixo, alto, x), forma portável em GLSL ES.
+   ===================================================================== */
+
+const DPR_MAXIMO = 1.5;
+const TEMPO_INICIAL = 6.0;
+const TEMPO_CONGELADO = 18.0;
+const SUAVIDADE_MOUSE = 0.05;
+const LUZ_INICIAL_X = 0.26;
+const LUZ_INICIAL_Y = 0.72;
+const INTENSIDADE_INICIAL = 0.85;
+
+const canvas = document.getElementById("cena");
+const botaoPausar = document.getElementById("pausar");
+const sliderIntensidade = document.getElementById("intensidade");
+const caixaErro = document.getElementById("erro");
+const movimentoReduzido = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+let gl = null;
+let programaCidade = null;
+let programaVidro = null;
+let uniformesCidade = null;
+let uniformesVidro = null;
+let texturaCidade = null;
+let quadroCidade = null;
+let texturaPronta = false;
+let larguraCidade = 2;
+let alturaCidade = 2;
+let rafId = 0;
+let pausado = false;
+let tempoCena = movimentoReduzido.matches ? TEMPO_CONGELADO : TEMPO_INICIAL;
+let tempoAnterior = 0;
+let intensidade = INTENSIDADE_INICIAL;
+let mouseAlvoX = LUZ_INICIAL_X;
+let mouseAlvoY = LUZ_INICIAL_Y;
+let mouseX = LUZ_INICIAL_X;
+let mouseY = LUZ_INICIAL_Y;
+
+const FONTE_VERTICE = `
+attribute vec2 aPosicao;
+varying vec2 vUv;
+void main() {
+  vUv = aPosicao * 0.5 + 0.5;
+  gl_Position = vec4(aPosicao, 0.0, 1.0);
+}
+`;
+
+const FONTE_COMUM = `
+precision highp float;
+varying vec2 vUv;
+uniform float uTempo;
+uniform vec2 uResolucao;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+vec2 hash22(vec2 p) {
+  float n = hash21(p);
+  return vec2(n, hash21(p + n + 17.17));
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float fbm(vec2 p) {
+  float soma = 0.0;
+  float amplitude = 0.55;
+  for (int i = 0; i < 3; i++) {
+    soma += amplitude * ruido(p);
+    p = p * 2.03 + vec2(11.3, 7.9);
+    amplitude *= 0.5;
+  }
+  return soma;
+}
+`;
+
+/* Passe 1 — a cidade desfocada. Cor linear, sem tone mapping aqui:
+   quem fecha a imagem é o passe do vidro, para a gota refratar a
+   mesma luz que o olho vê fora dela. */
+const FONTE_CIDADE = FONTE_COMUM + `
+/* Cor de uma fonte de luz da rua, por sorteio: sódio âmbar domina,
+   branco quente e frio dividem o resto, vermelho de sinal e magenta
+   de letreiro são raros. Saturada de propósito: bokeh cinzento é o
+   defeito que esta versão corrige. */
+vec3 corDaFonte(float sorteio) {
+  if (sorteio < 0.46) return vec3(1.00, 0.42, 0.10);
+  if (sorteio < 0.68) return vec3(1.00, 0.72, 0.38);
+  if (sorteio < 0.84) return vec3(0.55, 0.78, 1.00);
+  if (sorteio < 0.93) return vec3(1.00, 0.16, 0.10);
+  return vec3(0.95, 0.25, 0.75);
+}
+
+/* Uma camada de prédios: colunas com altura e largura próprias,
+   beiral desfocado pelo ar, janelas em grade com poucas acesas. */
+vec3 camadaPredios(vec3 fundo, vec2 uv, float colunas, float base,
+                   float topoMin, float topoMax, vec3 corPredio,
+                   vec2 gradeJanela, float limiarAcesa,
+                   float brilhoJanela, float desfoque, float semente) {
+  float coluna = floor(uv.x * colunas + semente);
+  float dentro = fract(uv.x * colunas + semente);
+  vec2 sorteio = hash22(vec2(coluna, semente * 3.7));
+  float topo = mix(topoMin, topoMax, sorteio.x);
+  float largura = mix(0.72, 0.97, sorteio.y);
+  float margem = (1.0 - largura) * 0.5;
+  float mascaraX = smoothstep(margem - desfoque, margem + desfoque, dentro)
+                 * (1.0 - smoothstep(1.0 - margem - desfoque,
+                                     1.0 - margem + desfoque, dentro));
+  float mascaraY = (1.0 - smoothstep(topo - desfoque, topo + desfoque, uv.y))
+                 * smoothstep(base - desfoque, base + desfoque, uv.y);
+  float mascara = mascaraX * mascaraY;
+  if (mascara < 0.003) return fundo;
+
+  /* Fachada com variação vertical: topo pega clarão do céu, base
+     afunda na sombra da rua. Sem isto a silhueta lê chapada. */
+  float alturaRel = clamp((uv.y - base) / max(topo - base, 0.001), 0.0, 1.0);
+  vec3 fachada = corPredio * mix(0.50, 1.12, alturaRel);
+  fachada *= 0.85 + 0.30 * ruido(vec2(coluna * 7.0, uv.y * 9.0));
+
+  vec2 celula = vec2(uv.x * gradeJanela.x, uv.y * gradeJanela.y);
+  vec2 idCelula = floor(celula);
+  vec2 fCelula = fract(celula);
+  vec2 sorteioJanela = hash22(idCelula + semente * 13.1);
+  vec2 caixa = abs(fCelula - 0.5);
+  float janela = (1.0 - smoothstep(0.10, 0.30, caixa.x))
+               * (1.0 - smoothstep(0.12, 0.33, caixa.y));
+  float acesa = smoothstep(limiarAcesa, limiarAcesa + 0.05, sorteioJanela.x);
+  float sobTopo = 1.0 - smoothstep(topo - 0.055, topo - 0.025, uv.y);
+  float sobreBase = smoothstep(base + 0.015, base + 0.045, uv.y);
+  vec3 corJanela = mix(vec3(1.00, 0.55, 0.18), vec3(0.62, 0.80, 1.00),
+                       step(0.78, sorteioJanela.y));
+  float intensidadeJanela = brilhoJanela * mix(0.35, 1.15, sorteioJanela.y);
+  fachada += corJanela * janela * acesa * sobTopo * sobreBase
+           * intensidadeJanela;
+  fachada += vec3(0.010, 0.016, 0.028) * janela * (1.0 - acesa)
+           * sobTopo * sobreBase;
+
+  return mix(fundo, fachada, mascara);
+}
+
+/* Letreiros desfocados na camada do meio: barra com halo, cor
+   saturada, poucos e contidos. */
+vec3 letreiros(vec3 cor, vec2 uv) {
+  for (int i = 0; i < 4; i++) {
+    float fi = float(i);
+    vec2 sorteio = hash22(vec2(fi * 3.1, 41.7));
+    vec2 centro = vec2(0.10 + 0.80 * sorteio.x, 0.30 + 0.20 * sorteio.y);
+    vec2 tamanho = mix(vec2(0.009, 0.055), vec2(0.052, 0.010),
+                       step(0.5, sorteio.y));
+    vec2 q = abs(uv - centro) - tamanho;
+    float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+    float nucleo = 1.0 - smoothstep(-0.004, 0.010, dist);
+    float halo = exp(-max(dist, 0.0) * 55.0);
+    cor += corDaFonte(fract(sorteio.x * 7.31)) * (nucleo * 0.17 + halo * 0.05);
+  }
+  return cor;
+}
+
+/* Bokeh de lente: disco com interior mais escuro que o anel da
+   borda, cor da fonte, só na metade de baixo onde há luz de rua.
+   Contido: 16 discos, força moderada, nenhum no céu alto. */
+vec3 bokeh(vec3 cor, vec2 uv, float aspecto) {
+  vec2 p = vec2(uv.x * aspecto, uv.y);
+  for (int i = 0; i < 16; i++) {
+    float fi = float(i);
+    vec2 sorteio = hash22(vec2(fi * 1.73, 9.4));
+    vec2 sorteio2 = hash22(vec2(fi * 2.91, 23.8));
+    vec2 centro = vec2((0.03 + 0.94 * sorteio.x) * aspecto,
+                       0.10 + 0.46 * pow(sorteio.y, 1.35));
+    float raio = 0.012 + 0.038 * sorteio2.x * sorteio2.x;
+    float dist = length(p - centro);
+    float disco = 1.0 - smoothstep(raio * 0.80, raio, dist);
+    if (disco < 0.004) continue;
+    float anel = smoothstep(raio * 0.55, raio * 0.90, dist)
+               * (1.0 - smoothstep(raio * 0.90, raio, dist));
+    float forca = mix(0.05, 0.24, sorteio2.y);
+    vec3 corFonte = corDaFonte(sorteio2.y * 0.97 + sorteio.x * 0.03);
+    cor += corFonte * forca * (disco * 0.20 + anel * 0.95);
+  }
+  return cor;
+}
+
+/* Rua molhada embaixo: asfalto quase preto com reflexo vertical
+   tremido das fontes, faixa de farol varrendo devagar. */
+vec3 ruaMolhada(vec3 cor, vec2 uv) {
+  float mascara = 1.0 - smoothstep(0.115, 0.175, uv.y);
+  if (mascara < 0.003) return cor;
+  vec3 asfalto = vec3(0.004, 0.006, 0.010);
+  asfalto *= 0.8 + 0.5 * ruido(vec2(uv.x * 60.0, uv.y * 160.0));
+  float tremida = (ruido(vec2(uv.x * 90.0, uv.y * 26.0 - uTempo * 0.35)) - 0.5)
+                * 0.012;
+  for (int i = 0; i < 10; i++) {
+    float fi = float(i);
+    vec2 sorteio = hash22(vec2(fi * 4.3, 61.2));
+    float xFonte = 0.04 + 0.92 * sorteio.x + tremida;
+    float largura = mix(0.004, 0.016, sorteio.y);
+    float estria = exp(-abs(uv.x - xFonte) / largura);
+    float queda = smoothstep(0.0, 0.05, uv.y)
+                * (1.0 - smoothstep(0.10, 0.175, uv.y));
+    float quebra = 0.55 + 0.45 * ruido(vec2(fi * 9.0, uv.y * 90.0));
+    asfalto += corDaFonte(sorteio.y) * estria * queda * quebra
+             * mix(0.10, 0.38, sorteio.x);
+  }
+  float farol = exp(-pow((uv.x - 0.5 - 0.34 * sin(uTempo * 0.07)) * 3.2, 2.0));
+  asfalto += vec3(0.90, 0.72, 0.45) * farol * 0.05
+           * (1.0 - smoothstep(0.02, 0.16, uv.y));
+  return mix(cor, asfalto, mascara);
+}
+
+void main() {
+  vec2 uv = vUv;
+  float aspecto = uResolucao.x / uResolucao.y;
+
+  /* Céu noturno com preto preservado: topo quase preto azulado,
+     clarão de cidade só perto do horizonte, nuvem escura sutil.
+     Nada de céu cinzento lavado. */
+  vec3 cor = mix(vec3(0.0035, 0.006, 0.015), vec3(0.0002, 0.0004, 0.0016),
+                 smoothstep(0.42, 1.0, uv.y));
+  float claridadeHorizonte = exp(-max(uv.y - 0.30, 0.0) * 5.5);
+  cor += vec3(0.028, 0.015, 0.005) * claridadeHorizonte
+       * (0.55 + 0.45 * exp(-pow((uv.x - 0.62) * 2.4, 2.0)));
+  cor += vec3(0.002, 0.005, 0.009) * exp(-max(uv.y - 0.38, 0.0) * 3.0);
+  float nuvem = fbm(vec2(uv.x * 3.0 + uTempo * 0.004, uv.y * 5.0));
+  cor *= 0.82 + 0.36 * nuvem * smoothstep(0.45, 0.85, uv.y);
+  float lua = exp(-pow(length(vec2((uv.x - 0.82) * aspecto, uv.y - 0.86))
+                       * 6.5, 2.0));
+  cor += vec3(0.55, 0.65, 0.85) * lua * 0.05 * (0.5 + 0.5 * nuvem);
+
+  /* Profundidade em três camadas: longe lavada pelo ar e mais
+     clara, meio escura com letreiros, perto quase preta e grande.
+     Desfoque cresce com a distância (beiral mais macio longe). */
+  cor = camadaPredios(cor, uv, 19.0, 0.10, 0.46, 0.74,
+                      vec3(0.013, 0.020, 0.036), vec2(150.0, 84.0),
+                      0.78, 0.38, 0.010, 3.0);
+  cor = camadaPredios(cor, uv, 11.0, 0.06, 0.34, 0.60,
+                      vec3(0.005, 0.008, 0.016), vec2(104.0, 62.0),
+                      0.82, 0.70, 0.006, 17.0);
+  cor = letreiros(cor, uv);
+  cor = camadaPredios(cor, uv, 6.0, 0.02, 0.20, 0.40,
+                      vec3(0.0025, 0.0035, 0.0070), vec2(64.0, 42.0),
+                      0.86, 0.95, 0.0035, 31.0);
+  cor = ruaMolhada(cor, uv);
+  cor = bokeh(cor, uv, aspecto);
+
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+/* Passe 2 — o vidro molhado sobre a textura da cidade. */
+const FONTE_VIDRO = FONTE_COMUM + `
+uniform sampler2D uCidade;
+uniform vec2 uMouse;
+uniform float uIntensidade;
+
+const float IOR_AGUA = 1.333;
+const float F0_AGUA = 0.02;
+const float EXPOSICAO_ACES = 0.95;
+const float INVERSAO_LENTE = 1.68;
+const int TRILHAS = 9;
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               0.0, 1.0);
+}
+vec3 finalizar(vec3 cor) {
+  return pow(aces(cor * EXPOSICAO_ACES), vec3(1.0 / 2.2));
+}
+float fresnelSchlick(float cosTeta) {
+  return F0_AGUA + (1.0 - F0_AGUA) * pow(1.0 - cosTeta, 5.0);
+}
+
+/* Parâmetros de uma gota corredora: x base, fase, velocidade, raio.
+   Determinísticos por índice, para a trilha e a cabeça concordarem. */
+vec4 parametrosTrilha(float indice, float aspecto) {
+  vec2 sorteio = hash22(vec2(indice * 5.17, 77.3));
+  vec2 sorteio2 = hash22(vec2(indice * 8.71, 19.9));
+  float xBase = (0.07 + 0.86 * sorteio.x) * aspecto;
+  float fase = sorteio.y;
+  float velocidade = mix(0.016, 0.042, sorteio2.x);
+  float raio = mix(0.019, 0.033, sorteio2.y);
+  return vec4(xBase, fase, velocidade, raio);
+}
+float xDaTrilha(vec4 param, float y) {
+  return param.x + sin(y * 13.0 + param.y * 40.0) * 0.011
+                 + sin(y * 34.0 + param.y * 90.0) * 0.0035;
+}
+float yDaCabeca(vec4 param) {
+  return 1.06 - fract(param.y + uTempo * param.z) * 1.18;
+}
+
+/* Limpeza e rastro de todas as trilhas num ponto: x = quanto o véu
+   de condensação foi limpo, y = borda molhada do rastro,
+   z = brilho das gotículas residuais presas no caminho. */
+vec3 trilhas(vec2 p, float aspecto) {
+  float limpeza = 0.0;
+  float borda = 0.0;
+  float residuo = 0.0;
+  for (int i = 0; i < TRILHAS; i++) {
+    vec4 param = parametrosTrilha(float(i), aspecto);
+    float yCabeca = yDaCabeca(param);
+    float comprimento = mix(0.34, 0.68, fract(param.y * 7.0));
+    float acima = p.y - yCabeca;
+    if (acima < -0.02 || acima > comprimento) continue;
+    if (abs(p.x - param.x) > 0.045) continue;
+    float fracao = clamp(acima / comprimento, 0.0, 1.0);
+    float centroX = xDaTrilha(param, p.y);
+    float pulso = pow(0.5 + 0.5 * sin(p.y * 150.0 + param.y * 120.0), 6.0);
+    float largura = param.w * mix(0.62, 0.16, fracao) * (0.75 + 0.55 * pulso);
+    float dist = abs(p.x - centroX);
+    float dentro = 1.0 - smoothstep(largura * 0.55, largura, dist);
+    float someNoTopo = 1.0 - smoothstep(0.72, 1.0, fracao);
+    limpeza = max(limpeza, dentro * someNoTopo);
+    float linhaBorda = exp(-abs(dist - largura) * 260.0);
+    borda = max(borda, linhaBorda * someNoTopo * 0.8);
+    float gotaPresa = pulso * (1.0 - smoothstep(0.0, largura * 0.7, dist));
+    residuo = max(residuo, gotaPresa * someNoTopo);
+  }
+  return vec3(limpeza, borda, residuo);
+}
+
+/* Uma gota como calota esférica sobre o vidro. A refração amostra a
+   cidade invertida em torno do centro (lente), com dispersão leve
+   por canal; a normal da calota dá Fresnel na borda deitada, linha
+   de contato escura, crescente quente embaixo (luz da rua) e o
+   brilho especular pontual da lâmpada do quarto. */
+vec3 desenharGota(vec3 cor, vec2 p, vec2 uv, vec2 centro, float raio,
+                  float aspecto, float alongamento) {
+  vec2 q = (p - centro) / vec2(raio, raio * alongamento);
+  float d2 = dot(q, q);
+  if (d2 > 1.44) return cor;
+  float d = sqrt(d2);
+
+  /* Sombra de contato fora da gota, deslocada para baixo: é ela que
+     cola a gota no vidro em vez de flutuar como disco. */
+  vec2 qSombra = (p - centro - vec2(raio * 0.16, -raio * 0.30))
+               / vec2(raio, raio * alongamento);
+  float sombra = (1.0 - smoothstep(0.82, 1.18, length(qSombra)))
+               * smoothstep(0.92, 1.05, d);
+  cor *= 1.0 - sombra * 0.45;
+  if (d > 1.02) return cor;
+
+  float nz = sqrt(max(0.0, 1.0 - d2));
+  vec3 normal = normalize(vec3(q.x, q.y / alongamento, nz + 0.001));
+  vec2 centroUv = vec2(centro.x / aspecto, centro.y);
+
+  /* Lente: ponto acima do centro mostra a cidade de baixo, e
+     vice-versa — imagem invertida e reduzida, como na foto real.
+     A normal empurra um pouco mais na borda, onde a calota deita. */
+  vec2 desloc = (uv - centroUv) * INVERSAO_LENTE
+              + normal.xy * raio * 0.30;
+  vec3 refratada;
+  refratada.r = texture2D(uCidade,
+    clamp(centroUv - desloc * 1.05, 0.002, 0.998)).r;
+  refratada.g = texture2D(uCidade,
+    clamp(centroUv - desloc, 0.002, 0.998)).g;
+  refratada.b = texture2D(uCidade,
+    clamp(centroUv - desloc * 0.95, 0.002, 0.998)).b;
+  float luminancia = dot(refratada, vec3(0.299, 0.587, 0.114));
+  refratada = mix(vec3(luminancia), refratada, 1.28) * 1.22;
+
+  vec3 gota = refratada * mix(1.06, 0.72, smoothstep(0.45, 1.0, d));
+  float fresnel = fresnelSchlick(nz);
+  float escalaBrilho = clamp(raio / 0.030, 0.22, 1.0);
+  gota += vec3(0.30, 0.45, 0.75) * fresnel * 0.16 * escalaBrilho
+        * smoothstep(0.1, 0.9, q.y);
+  gota += vec3(0.95, 0.45, 0.14) * fresnel * 0.28 * escalaBrilho
+        * (1.0 - smoothstep(-0.95, -0.25, q.y));
+  float contato = smoothstep(0.80, 0.965, d)
+                * (1.0 - smoothstep(0.965, 1.0, d));
+  gota *= 1.0 - contato * 0.55;
+
+  /* Especular da lâmpada: ponto pequeno e duro no alto-esquerda do
+     domo, com halo curto. Sem isto a gota não lê como domo. */
+  vec2 posBrilho = q - vec2(-0.36, 0.40);
+  float distBrilho = dot(posBrilho, posBrilho);
+  vec3 corLampada = vec3(1.00, 0.62, 0.30);
+  gota += corLampada * escalaBrilho * (exp(-distBrilho * 26.0) * 0.28
+                      + exp(-distBrilho * 130.0) * 1.05);
+  vec2 posBrilho2 = q - vec2(0.30, -0.52);
+  gota += vec3(0.95, 0.50, 0.18)
+        * exp(-dot(posBrilho2, posBrilho2) * 40.0) * 0.18 * escalaBrilho;
+
+  float mascara = 1.0 - smoothstep(0.965, 1.0, d);
+  return mix(cor, gota, mascara);
+}
+
+/* Gotas grandes numa grade com jitter: olha as 9 células vizinhas,
+   escolhe a gota mais próxima e desenha só essa — nenhuma gota é
+   cortada na fronteira da célula e o shader continua leve. */
+vec3 gotasGrade(vec3 cor, vec2 p, vec2 uv, float aspecto,
+                vec2 celulas, float raioMin, float raioMax,
+                float probabilidade, float semente) {
+  vec2 grade = vec2(p.x / aspecto, p.y) * celulas;
+  vec2 idBase = floor(grade);
+  vec2 melhorCentro = vec2(-10.0);
+  float melhorRaio = 0.0;
+  float melhorRazao = 10.0;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      vec2 id = idBase + vec2(float(i), float(j));
+      vec2 sorteio = hash22(id + semente);
+      if (sorteio.x > probabilidade) continue;
+      vec2 sorteio2 = hash22(id + semente + 31.7);
+      vec2 centroUv = (id + vec2(0.22 + 0.56 * sorteio.y,
+                                 0.22 + 0.56 * sorteio2.x)) / celulas;
+      float raio = mix(raioMin, raioMax, sorteio2.y * sorteio2.y);
+      vec2 centro = vec2(centroUv.x * aspecto, centroUv.y);
+      float razao = length(p - centro) / raio;
+      if (razao < melhorRazao) {
+        melhorRazao = razao;
+        melhorCentro = centro;
+        melhorRaio = raio;
+      }
+    }
+  }
+  if (melhorRazao > 1.35) return cor;
+  return desenharGota(cor, p, uv, melhorCentro, melhorRaio, aspecto, 1.0);
+}
+
+/* Escalas micro e média: raio bem menor que a célula, basta olhar a
+   própria célula — 9x menos hash por pixel que a grade completa. */
+vec3 gotasGradeSimples(vec3 cor, vec2 p, vec2 uv, float aspecto,
+                       vec2 celulas, float raioMin, float raioMax,
+                       float probabilidade, float semente) {
+  vec2 grade = vec2(p.x / aspecto, p.y) * celulas;
+  vec2 id = floor(grade);
+  vec2 sorteio = hash22(id + semente);
+  if (sorteio.x > probabilidade) return cor;
+  vec2 sorteio2 = hash22(id + semente + 31.7);
+  vec2 centroUv = (id + vec2(0.28 + 0.44 * sorteio.y,
+                             0.28 + 0.44 * sorteio2.x)) / celulas;
+  float raio = mix(raioMin, raioMax, sorteio2.y * sorteio2.y);
+  vec2 centro = vec2(centroUv.x * aspecto, centroUv.y);
+  if (length(p - centro) > raio * 1.35) return cor;
+  return desenharGota(cor, p, uv, centro, raio, aspecto, 1.0);
+}
+
+void main() {
+  vec2 uv = vUv;
+  float aspecto = uResolucao.x / uResolucao.y;
+  vec2 p = vec2(uv.x * aspecto, uv.y);
+
+  /* Condensação: manchas de fbm, mais forte no topo e nos cantos,
+     onde o vidro está mais frio. Desfoca e dessatura a cidade,
+     mas sem levantar o preto — véu escuro, não névoa cinzenta. */
+  float mancha = fbm(uv * vec2(3.2, 2.6) + vec2(4.7, 1.3));
+  float canto = smoothstep(0.55, 1.05, length(uv - vec2(0.5, 0.42)));
+  float veu = clamp(0.10 + 0.52 * mancha + 0.24 * canto
+                    + 0.22 * smoothstep(0.55, 1.0, uv.y), 0.0, 1.0);
+
+  vec3 rastro = trilhas(p, aspecto);
+  veu *= 1.0 - rastro.x * 0.88;
+
+  vec3 nitida = texture2D(uCidade, uv).rgb;
+  float raioDesfoque = mix(0.0015, 0.013, veu);
+  vec3 desfocada = texture2D(uCidade, uv).rgb * 0.36;
+  desfocada += texture2D(uCidade, uv + vec2(raioDesfoque, 0.0)).rgb * 0.16;
+  desfocada += texture2D(uCidade, uv - vec2(raioDesfoque, 0.0)).rgb * 0.16;
+  desfocada += texture2D(uCidade, uv + vec2(0.0, raioDesfoque)).rgb * 0.16;
+  desfocada += texture2D(uCidade, uv - vec2(0.0, raioDesfoque)).rgb * 0.16;
+  vec3 cor = mix(nitida, desfocada, veu * 0.88);
+  float luminancia = dot(cor, vec3(0.299, 0.587, 0.114));
+  cor = mix(cor, vec3(luminancia) * vec3(0.82, 0.92, 1.10), veu * 0.35);
+  cor = mix(cor, vec3(0.005, 0.008, 0.014), veu * 0.12);
+
+  cor *= 1.0 - rastro.x * 0.22;
+  cor += vec3(0.45, 0.55, 0.75) * rastro.y * 0.035;
+  cor += vec3(0.85, 0.60, 0.35) * rastro.z * 0.030;
+
+  /* Três escalas de gota parada: microgotas na condensação, gotas
+     médias e as grandes protagonistas que refratam a cidade. */
+  float densidade = clamp(uIntensidade, 0.25, 1.4);
+  cor = gotasGradeSimples(cor, p, uv, aspecto, vec2(64.0, 42.0),
+                   0.0035, 0.0075, 0.30 * densidade, 5.0);
+  cor = gotasGradeSimples(cor, p, uv, aspecto, vec2(30.0, 20.0),
+                   0.008, 0.016, 0.38 * densidade, 23.0);
+  cor = gotasGrade(cor, p, uv, aspecto, vec2(9.0, 6.0),
+                   0.024, 0.052, 0.66 * densidade, 47.0);
+
+  /* Cabeças corredoras: teardrop alongado na vertical, no fim das
+     trilhas que limparam o véu. */
+  for (int i = 0; i < TRILHAS; i++) {
+    vec4 param = parametrosTrilha(float(i), aspecto);
+    float yCabeca = yDaCabeca(param);
+    if (yCabeca < -0.06 || yCabeca > 1.06) continue;
+    vec2 centro = vec2(xDaTrilha(param, yCabeca), yCabeca);
+    if (length(p - centro) > param.w * 1.8) continue;
+    cor = desenharGota(cor, p, uv, centro, param.w, aspecto, 1.38);
+  }
+
+  /* Reflexo do quarto no vidro plano: brilho quente da lâmpada
+     seguindo o mouse e o cartão fraco de uma porta iluminada. */
+  vec2 posLampada = vec2(uMouse.x * aspecto, uMouse.y);
+  float brilhoLampada = exp(-pow(length(p - posLampada) * 1.9, 2.0));
+  cor += vec3(1.00, 0.58, 0.26) * brilhoLampada * 0.024;
+  vec2 qPorta = abs(uv - vec2(0.13, 0.52)) - vec2(0.055, 0.30);
+  float distPorta = length(max(qPorta, vec2(0.0)))
+                  + min(max(qPorta.x, qPorta.y), 0.0);
+  cor += vec3(0.95, 0.62, 0.32)
+       * (1.0 - smoothstep(-0.01, 0.05, distPorta)) * 0.014;
+
+  /* Moldura da janela por cima de tudo: batente escuro nas bordas,
+     montante vertical fora do centro e peitoril embaixo com fio de
+     luz quente no topo. Situa o vidro numa janela real. */
+  float batente = 0.014;
+  float distBorda = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  float mascaraBatente = 1.0 - smoothstep(batente - 0.002, batente + 0.002,
+                                          distBorda);
+  float montante = 1.0 - smoothstep(0.007, 0.010, abs(uv.x - 0.665));
+  float peitoril = 1.0 - smoothstep(0.026, 0.030, uv.y);
+  vec3 corMadeira = vec3(0.006, 0.0045, 0.0035)
+                  * (0.8 + 0.4 * ruido(vec2(uv.x * 220.0, uv.y * 14.0)));
+  float mascaraMoldura = max(mascaraBatente, max(montante, peitoril));
+  cor = mix(cor, corMadeira, mascaraMoldura);
+  float fioPeitoril = exp(-abs(uv.y - 0.031) * 420.0);
+  cor += vec3(0.90, 0.52, 0.22) * fioPeitoril * 0.05
+       * (1.0 - mascaraBatente);
+
+  float vinheta = 1.0 - 0.42 * smoothstep(0.45, 1.05,
+                                         length(uv - vec2(0.5, 0.46)));
+  cor *= vinheta;
+  cor = finalizar(cor);
+  float grao = hash21(uv * uResolucao + fract(uTempo) * 371.0) - 0.5;
+  cor += grao * 0.014;
+
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+function mostrarErro(mensagem) {
+  caixaErro.textContent = mensagem;
+  caixaErro.style.display = "block";
+}
+
+function compilarShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader);
+    gl.deleteShader(shader);
+    throw new Error("Shader não compilou: " + log);
+  }
+  return shader;
+}
+
+function criarPrograma(fonteFragmento) {
+  const programa = gl.createProgram();
+  gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, FONTE_VERTICE));
+  gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, fonteFragmento));
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+    throw new Error("Programa não ligou: " + gl.getProgramInfoLog(programa));
+  }
+  return programa;
+}
+
+function coletarUniformes(programa, nomes) {
+  const mapa = {};
+  for (const nome of nomes) mapa[nome] = gl.getUniformLocation(programa, nome);
+  return mapa;
+}
+
+/* Textura onde a cidade é desenhada antes de o vidro a amostrar.
+   Sem ela não há lente: a gota precisa da imagem pronta para a
+   inverter. Recriada a cada resize com o tamanho do canvas. */
+function prepararTexturaCidade(larguraCanvas, alturaCanvas) {
+  /* A cidade é desfocada por natureza: textura a 62% chega e sobra,
+     e o passe do vidro amostra com filtro linear. */
+  const largura = Math.max(2, Math.round(larguraCanvas * 0.62));
+  const altura = Math.max(2, Math.round(alturaCanvas * 0.62));
+  larguraCidade = largura;
+  alturaCidade = altura;
+  if (!texturaCidade) {
+    texturaCidade = gl.createTexture();
+    quadroCidade = gl.createFramebuffer();
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texturaCidade);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, largura, altura, 0,
+                gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, quadroCidade);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+                          gl.TEXTURE_2D, texturaCidade, 0);
+  texturaPronta =
+    gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+}
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAXIMO);
+  const largura = Math.max(2, Math.round(window.innerWidth * dpr));
+  const altura = Math.max(2, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura;
+    canvas.height = altura;
+    prepararTexturaCidade(largura, altura);
+  }
+  gl.viewport(0, 0, largura, altura);
+}
+
+function desenhar() {
+  const largura = canvas.width;
+  const altura = canvas.height;
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, texturaPronta ? quadroCidade : null);
+  gl.viewport(0, 0, texturaPronta ? larguraCidade : largura,
+              texturaPronta ? alturaCidade : altura);
+  gl.useProgram(programaCidade);
+  gl.uniform1f(uniformesCidade.uTempo, tempoCena);
+  gl.uniform2f(uniformesCidade.uResolucao,
+               texturaPronta ? larguraCidade : largura,
+               texturaPronta ? alturaCidade : altura);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  if (!texturaPronta) return;
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, largura, altura);
+  gl.useProgram(programaVidro);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texturaCidade);
+  gl.uniform1i(uniformesVidro.uCidade, 0);
+  gl.uniform1f(uniformesVidro.uTempo, tempoCena);
+  gl.uniform2f(uniformesVidro.uResolucao, largura, altura);
+  gl.uniform2f(uniformesVidro.uMouse, mouseX, mouseY);
+  gl.uniform1f(uniformesVidro.uIntensidade, intensidade);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function quadro(agora) {
+  rafId = requestAnimationFrame(quadro);
+  const dt = tempoAnterior ? Math.min((agora - tempoAnterior) / 1000, 0.05) : 0;
+  tempoAnterior = agora;
+  if (!pausado && !movimentoReduzido.matches) {
+    tempoCena += dt * (0.35 + intensidade * 0.75);
+  }
+  mouseX += (mouseAlvoX - mouseX) * SUAVIDADE_MOUSE;
+  mouseY += (mouseAlvoY - mouseY) * SUAVIDADE_MOUSE;
+  desenhar();
+}
+
+function acordar() {
+  if (!rafId) {
+    tempoAnterior = 0;
+    rafId = requestAnimationFrame(quadro);
+  }
+}
+
+function atualizarMouse(evento) {
+  mouseAlvoX = evento.clientX / Math.max(window.innerWidth, 1);
+  mouseAlvoY = 1 - evento.clientY / Math.max(window.innerHeight, 1);
+}
+
+function alternarPausa() {
+  pausado = !pausado;
+  botaoPausar.textContent = pausado ? "Continuar" : "Pausar";
+}
+
+function iniciar() {
+  gl = canvas.getContext("webgl", { antialias: false, alpha: false })
+    || canvas.getContext("experimental-webgl");
+  if (!gl) {
+    mostrarErro("Seu navegador não liberou WebGL, então a janela não " +
+                "consegue desenhar a chuva. Tente um navegador atual " +
+                "com aceleração gráfica ligada.");
+    return;
+  }
+  try {
+    programaCidade = criarPrograma(FONTE_CIDADE);
+    programaVidro = criarPrograma(FONTE_VIDRO);
+  } catch (erro) {
+    mostrarErro("Algo falhou ao preparar a cena: " + erro.message);
+    return;
+  }
+  uniformesCidade = coletarUniformes(programaCidade, ["uTempo", "uResolucao"]);
+  uniformesVidro = coletarUniformes(programaVidro,
+    ["uTempo", "uResolucao", "uCidade", "uMouse", "uIntensidade"]);
+
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER,
+                new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+                gl.STATIC_DRAW);
+  for (const programa of [programaCidade, programaVidro]) {
+    const local = gl.getAttribLocation(programa, "aPosicao");
+    gl.enableVertexAttribArray(local);
+    gl.vertexAttribPointer(local, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  redimensionar();
+  desenhar();
+  acordar();
+
+  window.addEventListener("resize", () => { redimensionar(); desenhar(); });
+  window.addEventListener("pointermove", atualizarMouse);
+  canvas.addEventListener("pointerdown", atualizarMouse);
+  botaoPausar.addEventListener("click", alternarPausa);
+  sliderIntensidade.addEventListener("input", () => {
+    intensidade = parseFloat(sliderIntensidade.value);
+  });
+  window.addEventListener("keydown", (evento) => {
+    if (evento.code === "Space" && evento.target === document.body) {
+      evento.preventDefault();
+      alternarPausa();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    } else {
+      acordar();
+    }
+  });
+  movimentoReduzido.addEventListener("change", () => {
+    if (movimentoReduzido.matches) tempoCena = TEMPO_CONGELADO;
+    desenhar();
+  });
+}
+
+iniciar();
+</script>
+</body>
+</html>

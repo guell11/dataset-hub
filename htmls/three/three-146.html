@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ponte suspensa sobre o rio — WebGL puro</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0e2a3a;
+    color: #f2f8fb;
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+  header {
+    background: #0e2a3a;
+    border-bottom: 4px solid #e4572e;
+    padding: 12px 20px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 18px;
+  }
+  h1 { font-size: 25px; margin: 0; }
+  h1 .destaque { color: #ffb703; }
+  header p { margin: 0; color: #bcd9e8; font-size: 15px; }
+  main { flex: 1; display: flex; min-height: 320px; }
+  #cena {
+    flex: 1;
+    width: 100%;
+    display: block;
+    touch-action: none;
+    cursor: grab;
+    background: #a8d8ea;
+  }
+  #cena:active { cursor: grabbing; }
+  #cena:focus-visible { outline: 3px solid #ffb703; outline-offset: -3px; }
+  footer {
+    background: #0e2a3a;
+    padding: 10px 20px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+  }
+  .controles { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    font: inherit;
+    font-weight: 700;
+    font-size: 15px;
+    border: 2px solid #ffb703;
+    background: #ffb703;
+    color: #0e2a3a;
+    border-radius: 10px;
+    padding: 8px 15px;
+    cursor: pointer;
+  }
+  button.secundario { background: transparent; color: #f2f8fb; }
+  button[aria-pressed="true"] { background: #e4572e; border-color: #e4572e; color: #fff; }
+  button:hover { filter: brightness(1.07); }
+  button:focus-visible { outline: 3px solid #ffffff; outline-offset: 2px; }
+  footer p { margin: 0; color: #bcd9e8; font-size: 14px; }
+  @media (max-width: 520px) {
+    h1 { font-size: 21px; }
+    header p { font-size: 13px; }
+    button { font-size: 14px; padding: 7px 11px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ponte <span class="destaque">suspensa</span> sobre o rio</h1>
+  <p>WebGL puro, sem biblioteca: cabos em parábola, barco passando por baixo.</p>
+</header>
+
+<main>
+  <canvas id="cena" tabindex="0"
+    aria-label="Cena 3D de uma ponte suspensa vermelha sobre um rio azul, com um barco passando por baixo. Arraste para girar a câmera e use a roda do mouse para aproximar."></canvas>
+</main>
+
+<footer>
+  <div class="controles">
+    <button id="botaoBarco" type="button" aria-pressed="false">Pausar barco</button>
+    <button id="botaoEntardecer" type="button" class="secundario" aria-pressed="false">Entardecer</button>
+    <button id="botaoVista" type="button" class="secundario">Vista lateral</button>
+  </div>
+  <p>Arraste para orbitar · roda do mouse aproxima · setas do teclado giram a câmera.</p>
+</footer>
+
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let anguloHorizontal = 0.66;   // radianos ao redor da ponte
+let anguloVertical = 0.36;     // altura da câmera
+let distancia = 34;
+let barcoZ = 10;
+let barcoAndando = !reduzMovimento;
+let entardecer = false;
+let tempo = 0;
+let ultimoQuadro = 0;
+let arrastando = false;
+let ultimoPonteiro = { x: 0, y: 0 };
+
+const VERT = [
+  "attribute vec3 posicao;",
+  "attribute vec3 normal;",
+  "attribute vec3 cor;",
+  "uniform mat4 matriz;",
+  "varying vec3 vCor;",
+  "varying vec3 vNormal;",
+  "varying float vProfundidade;",
+  "void main() {",
+  "  vCor = cor;",
+  "  vNormal = normal;",
+  "  vec4 p = matriz * vec4(posicao, 1.0);",
+  "  vProfundidade = -p.z;",
+  "  gl_Position = p;",
+  "}"
+].join("\n");
+
+const FRAG = [
+  "precision mediump float;",
+  "varying vec3 vCor;",
+  "varying vec3 vNormal;",
+  "varying float vProfundidade;",
+  "uniform vec3 direcaoLuz;",
+  "uniform vec3 corLuz;",
+  "uniform vec3 corCeu;",
+  "void main() {",
+  "  vec3 n = normalize(vNormal);",
+  "  float difusa = max(dot(n, normalize(direcaoLuz)), 0.0);",
+  "  vec3 iluminada = vCor * corLuz * (0.48 + 0.62 * difusa);",
+  "  float neblina = smoothstep(55.0, 110.0, vProfundidade) * 0.45;",
+  "  gl_FragColor = vec4(mix(iluminada, corCeu, neblina), 1.0);",
+  "}"
+].join("\n");
+
+function compilarShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  return shader;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+gl.useProgram(programa);
+const locPosicao = gl.getAttribLocation(programa, "posicao");
+const locNormal = gl.getAttribLocation(programa, "normal");
+const locCor = gl.getAttribLocation(programa, "cor");
+const locMatriz = gl.getUniformLocation(programa, "matriz");
+const locLuz = gl.getUniformLocation(programa, "direcaoLuz");
+const locCorLuz = gl.getUniformLocation(programa, "corLuz");
+const locCeu = gl.getUniformLocation(programa, "corCeu");
+const buffer = gl.createBuffer();
+gl.enable(gl.DEPTH_TEST);
+
+// ---------- geometria: tudo vira triângulos com cor por vértice ----------
+let vertices = [];
+const cacheCor = {};
+function rgb(hex) {
+  if (!cacheCor[hex]) {
+    cacheCor[hex] = [
+      parseInt(hex.slice(1, 3), 16) / 255,
+      parseInt(hex.slice(3, 5), 16) / 255,
+      parseInt(hex.slice(5, 7), 16) / 255
+    ];
+  }
+  return cacheCor[hex];
+}
+function subtrair(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function cruzar(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function normalizar(v) {
+  const t = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / t, v[1] / t, v[2] / t];
+}
+function triangulo(a, b, c, cor) {
+  const n = normalizar(cruzar(subtrair(b, a), subtrair(c, a)));
+  const rgbCor = rgb(cor);
+  for (const p of [a, b, c]) vertices.push(p[0], p[1], p[2], n[0], n[1], n[2], rgbCor[0], rgbCor[1], rgbCor[2]);
+}
+function quad(a, b, c, d, cor) { triangulo(a, b, c, cor); triangulo(a, c, d, cor); }
+
+function caixa(cx, cy, cz, sx, sy, sz, cor, giroY) {
+  const giro = giroY || 0;
+  const cos = Math.cos(giro), sen = Math.sin(giro);
+  const cantos = [];
+  for (const [dx, dy, dz] of [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]]) {
+    const lx = dx * sx / 2, lz = dz * sz / 2;
+    cantos.push([cx + lx * cos + lz * sen, cy + dy * sy / 2, cz - lx * sen + lz * cos]);
+  }
+  const faces = [[0,1,2,3],[5,4,7,6],[4,0,3,7],[1,5,6,2],[3,2,6,7],[4,5,1,0]];
+  for (const f of faces) quad(cantos[f[0]], cantos[f[1]], cantos[f[2]], cantos[f[3]], cor);
+}
+
+// Viga entre dois pontos: é assim que cabos e pendurais são desenhados.
+function viga(p1, p2, espessura, cor) {
+  const eixo = normalizar(subtrair(p2, p1));
+  const referencia = Math.abs(eixo[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const lado = normalizar(cruzar(eixo, referencia));
+  const cima = cruzar(lado, eixo);
+  const h = espessura / 2;
+  function canto(p, s1, s2) {
+    return [p[0] + lado[0] * h * s1 + cima[0] * h * s2,
+            p[1] + lado[1] * h * s1 + cima[1] * h * s2,
+            p[2] + lado[2] * h * s1 + cima[2] * h * s2];
+  }
+  const a = [canto(p1, -1, -1), canto(p1, 1, -1), canto(p1, 1, 1), canto(p1, -1, 1)];
+  const b = [canto(p2, -1, -1), canto(p2, 1, -1), canto(p2, 1, 1), canto(p2, -1, 1)];
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4;
+    quad(a[i], a[j], b[j], b[i], cor);
+  }
+}
+
+function cone(cx, baseY, cz, raio, altura, cor) {
+  const segmentos = 9;
+  const topo = [cx, baseY + altura, cz];
+  for (let i = 0; i < segmentos; i++) {
+    const a1 = (i / segmentos) * Math.PI * 2;
+    const a2 = ((i + 1) / segmentos) * Math.PI * 2;
+    triangulo(
+      [cx + Math.cos(a1) * raio, baseY, cz + Math.sin(a1) * raio],
+      [cx + Math.cos(a2) * raio, baseY, cz + Math.sin(a2) * raio],
+      topo, cor);
+  }
+}
+
+// ---------- a cena ----------
+function alturaCaboPrincipal(x) {
+  // Parábola entre as torres (x=-9..9): topo 13,2, meio afunda até 7,5.
+  const t = x / 9;
+  return 7.5 + 5.7 * t * t;
+}
+function desenharCabo(z) {
+  let anterior = null;
+  for (let x = -18.5; x <= 18.51; x += 0.925) {
+    let y;
+    if (x < -9) y = 13.2 + (6.9 - 13.2) * ((-x - 9) / 9.5) - Math.sin(((-x - 9) / 9.5) * Math.PI) * 0.7;
+    else if (x > 9) y = 13.2 + (6.9 - 13.2) * ((x - 9) / 9.5) - Math.sin(((x - 9) / 9.5) * Math.PI) * 0.7;
+    else y = alturaCaboPrincipal(x);
+    const ponto = [x, y, z];
+    if (anterior) viga(anterior, ponto, 0.17, "#d94f30");
+    anterior = ponto;
+  }
+  for (let x = -8; x <= 8; x += 2) {
+    viga([x, alturaCaboPrincipal(x), z], [x, 6.3, z], 0.07, "#37474f");
+  }
+}
+
+function construirCena() {
+  vertices = [];
+  // Rio (faixa central) + margens de areia + gramado dos dois lados.
+  caixa(0, -0.25, 0, 14, 0.5, 120, "#2a9d8f");
+  caixa(0, 0.02, 0, 13.4, 0.06, 120, "#2196c9");
+  for (let i = 0; i < 9; i++) {
+    const z = -32 + ((i * 8 + tempo * 1.1) % 64);
+    caixa((i % 3 - 1) * 3.4, 0.07, z, 3.6, 0.04, 0.32, "#7fd1e8");
+  }
+  caixa(-7.6, 0.12, 0, 1.6, 0.5, 120, "#e9d8a6");
+  caixa(7.6, 0.12, 0, 1.6, 0.5, 120, "#e9d8a6");
+  caixa(-23, 0.05, 0, 30, 0.7, 120, "#57a773");
+  caixa(23, 0.05, 0, 30, 0.7, 120, "#4c9a68");
+  // Morros ao fundo para fechar o horizonte.
+  cone(-20, 0.3, -33, 10, 5.5, "#3e7d52");
+  cone(24, 0.3, -40, 10, 5, "#35704a");
+
+  // Árvores nas margens, posições fixas para não poluir.
+  const arvores = [[-11,-13],[-13,-5],[-10.5,4],[-14,11],[-11.5,17],[11,-15],[13.5,-7],[10.5,6],[14,13],[11.5,-20],[-15,-18],[15,19]];
+  for (const [x, z] of arvores) {
+    caixa(x, 1.1, z, 0.32, 1.5, 0.32, "#7a4a2b");
+    cone(x, 1.6, z, 1.25, 2.6, "#2d6a4f");
+    cone(x, 3.1, z, 0.85, 1.9, "#40916c");
+  }
+
+  // Tabuleiro da ponte + acostamentos + faixas + guarda-corpo.
+  caixa(0, 6, 0, 38, 0.55, 4.8, "#455a64");
+  caixa(0, 6.31, -2.05, 38, 0.08, 0.65, "#cfd8dc");
+  caixa(0, 6.31, 2.05, 38, 0.08, 0.65, "#cfd8dc");
+  for (let x = -17.5; x <= 17.5; x += 2.5) caixa(x, 6.3, 0, 1.2, 0.05, 0.22, "#ffd60a");
+  for (const z of [-2.42, 2.42]) {
+    viga([-19, 7.15, z], [19, 7.15, z], 0.09, "#eceff1");
+    for (let x = -18; x <= 18; x += 3) caixa(x, 6.75, z, 0.09, 0.85, 0.09, "#b0bec5");
+  }
+  // Blocos de ancoragem nas pontas.
+  caixa(-18.8, 3, -2.4, 1.8, 6.1, 1.4, "#90a4ae");
+  caixa(-18.8, 3, 2.4, 1.8, 6.1, 1.4, "#90a4ae");
+  caixa(18.8, 3, -2.4, 1.8, 6.1, 1.4, "#90a4ae");
+  caixa(18.8, 3, 2.4, 1.8, 6.1, 1.4, "#90a4ae");
+
+  // Torres: duas pernas + travessas, com capitel laranja.
+  for (const x of [-9, 9]) {
+    for (const z of [-2.4, 2.4]) {
+      caixa(x, 6.6, z, 0.95, 13.2, 0.95, "#f1ead9");
+      caixa(x, 13.45, z, 1.2, 0.5, 1.2, "#e4572e");
+    }
+    caixa(x, 9.6, 0, 0.8, 0.8, 5.7, "#f1ead9");
+    caixa(x, 12.6, 0, 0.8, 0.8, 5.7, "#f1ead9");
+  }
+  desenharCabo(-2.4);
+  desenharCabo(2.4);
+
+  // Dois carrinhos atravessando em sentidos opostos.
+  const carro1X = -19 + ((tempo * 5.2) % 38);
+  const carro2X = 19 - ((tempo * 4.1 + 14) % 38);
+  desenharCarro(carro1X, -1.1, "#ffb703", 1);
+  desenharCarro(carro2X, 1.1, "#f4f6f8", -1);
+
+  desenharBarco();
+
+}
+
+function desenharCarro(x, z, cor, sentido) {
+  caixa(x, 6.72, z, 2.3, 0.62, 1.15, cor);
+  caixa(x - sentido * 0.12, 7.22, z, 1.25, 0.55, 1.02, "#264653");
+  for (const dx of [-0.78, 0.78]) {
+    for (const dz of [-0.58, 0.58]) caixa(x + dx, 6.48, z + dz, 0.42, 0.42, 0.16, "#212121");
+  }
+}
+
+function desenharBarco() {
+  const balanco = Math.sin(tempo * 1.6) * 0.09;
+  const y = 0.55 + balanco;
+  const z = barcoZ;
+  // Esteira de espuma atrás do barco (ele navega para -z).
+  caixa(0, 0.09, z + 4.6, 1.7, 0.04, 3.6, "#bdeaf6");
+  caixa(0, 0.09, z + 7.6, 2.6, 0.04, 2.4, "#8fd8ee");
+  // Casco vermelho com proa em cunha (caixa girada 45°) e faixa branca.
+  caixa(0, y, z, 2.3, 1.15, 5.6, "#c1121f");
+  caixa(0, y, z - 3.15, 1.63, 1.15, 1.63, "#c1121f", Math.PI / 4);
+  caixa(0, y + 0.52, z, 2.36, 0.22, 5.66, "#ffffff");
+  caixa(0, y + 0.66, z + 0.4, 2.0, 0.14, 4.4, "#8a5a3b");
+  // Cabine branca, janelas escuras, teto verde-azulado.
+  caixa(0, y + 1.35, z + 0.55, 1.7, 1.25, 2.5, "#ffffff");
+  caixa(0, y + 2.08, z + 0.55, 1.95, 0.22, 2.8, "#2a9d8f");
+  for (const lado of [-0.87, 0.87]) {
+    for (const dz of [-0.65, 0.15, 0.95]) caixa(lado, y + 1.55, z + 0.55 + dz - 0.15, 0.05, 0.5, 0.55, "#173f5f");
+  }
+  caixa(0, y + 1.55, z - 0.73, 1.25, 0.55, 0.05, "#173f5f");
+  // Chaminé e mastro com bandeirinha.
+  caixa(0, y + 2.55, z + 1.55, 0.5, 0.95, 0.5, "#263238");
+  caixa(0, y + 2.95, z + 1.55, 0.56, 0.2, 0.56, "#e4572e");
+  viga([0, y + 0.7, z - 2.1], [0, y + 3.6, z - 2.1], 0.09, "#7a4a2b");
+  caixa(0.42, y + 3.38, z - 2.1, 0.85, 0.42, 0.05, "#ffb703");
+}
+
+// ---------- matrizes ----------
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2);
+  return [f / aspecto, 0, 0, 0, 0, f, 0, 0, 0, 0, (longe + perto) / (perto - longe), -1, 0, 0, (2 * longe * perto) / (perto - longe), 0];
+}
+function olharDe(olho, alvo) {
+  const frente = normalizar(subtrair(alvo, olho));
+  const lado = normalizar(cruzar(frente, [0, 1, 0]));
+  const cima = cruzar(lado, frente);
+  return [
+    lado[0], cima[0], -frente[0], 0,
+    lado[1], cima[1], -frente[1], 0,
+    lado[2], cima[2], -frente[2], 0,
+    -(lado[0] * olho[0] + lado[1] * olho[1] + lado[2] * olho[2]),
+    -(cima[0] * olho[0] + cima[1] * olho[1] + cima[2] * olho[2]),
+    frente[0] * olho[0] + frente[1] * olho[1] + frente[2] * olho[2], 1
+  ];
+}
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let col = 0; col < 4; col++) {
+    for (let lin = 0; lin < 4; lin++) {
+      for (let k = 0; k < 4; k++) r[col * 4 + lin] += a[k * 4 + lin] * b[col * 4 + k];
+    }
+  }
+  return r;
+}
+
+function ajustarCanvas() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const largura = Math.round(canvas.clientWidth * dpr);
+  const altura = Math.round(canvas.clientHeight * dpr);
+  if (largura > 0 && (canvas.width !== largura || canvas.height !== altura)) {
+    canvas.width = largura;
+    canvas.height = altura;
+  }
+}
+window.addEventListener("resize", ajustarCanvas);
+
+function desenhar() {
+  ajustarCanvas();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  const ceu = entardecer ? [0.98, 0.62, 0.38] : [0.66, 0.85, 0.92];
+  gl.clearColor(ceu[0], ceu[1], ceu[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  construirCena();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.DYNAMIC_DRAW);
+  const passo = 9 * 4;
+  gl.enableVertexAttribArray(locPosicao);
+  gl.vertexAttribPointer(locPosicao, 3, gl.FLOAT, false, passo, 0);
+  gl.enableVertexAttribArray(locNormal);
+  gl.vertexAttribPointer(locNormal, 3, gl.FLOAT, false, passo, 3 * 4);
+  gl.enableVertexAttribArray(locCor);
+  gl.vertexAttribPointer(locCor, 3, gl.FLOAT, false, passo, 6 * 4);
+
+  const aspecto = canvas.width / Math.max(1, canvas.height);
+  // Em tela estreita a câmera recua para a ponte inteira continuar no quadro.
+  const recuo = Math.max(1, Math.min(2.6, 1.58 / aspecto));
+  const d = distancia * recuo;
+  const olho = [
+    Math.sin(anguloHorizontal) * Math.cos(anguloVertical) * d,
+    5 + Math.sin(anguloVertical) * d,
+    Math.cos(anguloHorizontal) * Math.cos(anguloVertical) * d
+  ];
+  const matriz = multiplicar(perspectiva(0.78, aspecto, 0.1, 220), olharDe(olho, [0, 5, 0]));
+  gl.uniformMatrix4fv(locMatriz, false, matriz);
+  gl.uniform3fv(locLuz, entardecer ? [-0.75, 0.35, 0.45] : [0.45, 0.85, 0.4]);
+  gl.uniform3fv(locCorLuz, entardecer ? [1.12, 0.82, 0.66] : [1.0, 1.0, 0.98]);
+  gl.uniform3fv(locCeu, ceu);
+  gl.drawArrays(gl.TRIANGLES, 0, vertices.length / 9);
+}
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { ultimoQuadro = agora; return; }
+  const delta = Math.min(0.05, (agora - ultimoQuadro) / 1000 || 0.016);
+  ultimoQuadro = agora;
+  tempo += delta;
+  if (barcoAndando) {
+    barcoZ -= delta * 2.1;
+    if (barcoZ < -25) barcoZ = 25;
+  }
+  desenhar();
+}
+
+// ---------- interação ----------
+canvas.addEventListener("pointerdown", function (evento) {
+  arrastando = true;
+  ultimoPonteiro = { x: evento.clientX, y: evento.clientY };
+  canvas.setPointerCapture(evento.pointerId);
+});
+canvas.addEventListener("pointermove", function (evento) {
+  if (!arrastando) return;
+  anguloHorizontal -= (evento.clientX - ultimoPonteiro.x) * 0.005;
+  anguloVertical += (evento.clientY - ultimoPonteiro.y) * 0.004;
+  anguloVertical = Math.max(0.08, Math.min(1.25, anguloVertical));
+  ultimoPonteiro = { x: evento.clientX, y: evento.clientY };
+});
+canvas.addEventListener("pointerup", function () { arrastando = false; });
+canvas.addEventListener("wheel", function (evento) {
+  evento.preventDefault();
+  distancia = Math.max(20, Math.min(52, distancia + evento.deltaY * 0.03));
+}, { passive: false });
+canvas.addEventListener("keydown", function (evento) {
+  if (evento.key === "ArrowLeft") anguloHorizontal -= 0.12;
+  else if (evento.key === "ArrowRight") anguloHorizontal += 0.12;
+  else if (evento.key === "ArrowUp") anguloVertical = Math.min(1.25, anguloVertical + 0.08);
+  else if (evento.key === "ArrowDown") anguloVertical = Math.max(0.08, anguloVertical - 0.08);
+  else return;
+  evento.preventDefault();
+});
+
+const botaoBarco = document.getElementById("botaoBarco");
+function sincronizarBotaoBarco() {
+  botaoBarco.textContent = barcoAndando ? "Pausar barco" : "Mover barco";
+  botaoBarco.setAttribute("aria-pressed", String(!barcoAndando));
+}
+botaoBarco.addEventListener("click", function () {
+  barcoAndando = !barcoAndando;
+  sincronizarBotaoBarco();
+});
+const botaoEntardecer = document.getElementById("botaoEntardecer");
+botaoEntardecer.addEventListener("click", function () {
+  entardecer = !entardecer;
+  botaoEntardecer.textContent = entardecer ? "Voltar ao dia" : "Entardecer";
+  botaoEntardecer.setAttribute("aria-pressed", String(entardecer));
+});
+document.getElementById("botaoVista").addEventListener("click", function () {
+  anguloHorizontal = 0.08;
+  anguloVertical = 0.2;
+  distancia = 38;
+});
+
+sincronizarBotaoBarco();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

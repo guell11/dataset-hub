@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Baleia do Fundo — Plâncton</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#041e33;font-family:Verdana,Geneva,sans-serif;color:#eaf6fb}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{position:fixed;background:#06283d;border:2px solid #0e4a66;border-radius:8px;padding:10px 14px;z-index:5}
+#hud{top:12px;left:12px;min-width:230px}
+#hud h1{font-size:17px;letter-spacing:.4px;color:#bfeaff;margin-bottom:6px}
+.row{display:flex;justify-content:space-between;gap:18px;font-size:14px;line-height:1.55}
+.row b{color:#7fe7c4}
+#healthWrap{height:12px;background:#0a1620;border:1px solid #0e4a66;border-radius:4px;margin-top:6px;overflow:hidden}
+#healthBar{height:100%;width:100%;background:#39d98a}
+#help{top:12px;right:12px;font-size:13px;line-height:1.6;text-align:right}
+#help b{color:#ffd97a}
+#msg{top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;display:none;max-width:88vw;padding:22px 30px}
+#msgText{font-size:22px;line-height:1.45;margin-bottom:14px}
+#restartBtn{background:#0e7a5f;color:#fff;border:2px solid #39d98a;border-radius:8px;padding:10px 22px;font-size:16px;cursor:pointer}
+#restartBtn:hover{background:#0a5f4a}
+#touch{position:fixed;left:0;right:0;bottom:0;z-index:6;display:none;justify-content:space-between;padding:12px;pointer-events:none}
+.tgroup{display:flex;gap:10px;pointer-events:auto}
+.tbtn{width:62px;height:62px;background:#06283d;border:2px solid #0e4a66;border-radius:8px;color:#bfeaff;font-size:24px;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none}
+.tbtn:active{background:#0e4a66}
+@media(pointer:coarse){#touch{display:flex}#help{display:none}}
+@media(max-width:820px){#help{display:none}}
+@media(max-width:560px){#hud{min-width:180px;max-width:calc(100vw - 24px);padding:8px 10px}.row{font-size:12px}#hud h1{font-size:15px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="panel" id="hud">
+<h1>🐋 Baleia do Fundo</h1>
+<div class="row"><span>Plâncton</span><b id="hudScore">0 / 30</b></div>
+<div class="row"><span>Tempo</span><b id="hudTime">150s</b></div>
+<div class="row"><span>Profundidade</span><b id="hudDepth">0 m</b></div>
+<div class="row"><span>Velocidade</span><b id="hudSpeed">0 m/s</b></div>
+<div id="healthWrap"><div id="healthBar"></div></div>
+</div>
+<div class="panel" id="help"><b>A</b> esquerda · <b>D</b> direita<br><b>W</b> sobe · <b>S</b> desce<br><b>Espaço</b> impulso · <b>R</b> reinicia<br>Come 30 plânctons. Evita águas-vivas!</div>
+<div class="panel" id="msg"><div id="msgText"></div><button id="restartBtn">Nadar de novo (R)</button></div>
+<div id="touch">
+<div class="tgroup"><button class="tbtn" data-k="a">◀</button><button class="tbtn" data-k="d">▶</button></div>
+<div class="tgroup"><button class="tbtn" data-k="s">▼</button><button class="tbtn" data-k="w">▲</button><button class="tbtn" data-k="boost">≫</button></div>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const canvas=$("glcanvas");
+const gl=canvas.getContext("webgl",{antialias:true})||canvas.getContext("experimental-webgl");
+const instExt=gl?gl.getExtension("ANGLE_instanced_arrays"):null;
+if(gl)gl.getExtension("OES_element_index_uint");
+if(!gl){$("msgText").textContent="O teu navegador não ligou o WebGL — sem ele a baleia não nada.";$("msg").style.display="block";throw new Error("WebGL indisponível");}
+const REDUCED=window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- ruído / terreno ---------- */
+function hash2(x,z){const s=Math.sin(x*127.1+z*311.7)*43758.5453;return s-Math.floor(s);}
+function vnoise(x,z){const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+const u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+return hash2(xi,zi)*(1-u)*(1-v)+hash2(xi+1,zi)*u*(1-v)+hash2(xi,zi+1)*(1-u)*v+hash2(xi+1,zi+1)*u*v;}
+function fbm(x,z){let a=0.5,f=1,s=0;for(let i=0;i<5;i++){s+=a*vnoise(x*f,z*f);f*=2.03;a*=0.5;}return s;}
+function terrainH(x,z){
+const d=Math.sqrt(x*x+z*z);
+let h=-17+fbm(x*0.016+7,z*0.016+3)*13+fbm(x*0.07,z*0.07)*2.2;
+h+=Math.max(0,d-150)*0.16;                       /* borda da bacia sobe */
+h-=Math.exp(-(x*x+z*z)/9000)*3;                  /* vale central */
+return h;
+}
+function rand(a,b){return a+Math.random()*(b-a);}
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+function lerp(a,b,t){return a+(b-a)*t;}
+
+/* ---------- matrizes ---------- */
+function perspective(fov,asp,n,f){const t=1/Math.tan(fov/2),m=new Float32Array(16);
+m[0]=t/asp;m[5]=t;m[10]=(f+n)/(n-f);m[11]=-1;m[14]=2*f*n/(n-f);return m;}
+function lookAt(e,c,up){let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];
+let l=Math.hypot(zx,zy,zz)||1;zx/=l;zy/=l;zz/=l;
+let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;
+l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+const m=new Float32Array(16);
+m[0]=xx;m[1]=yx;m[2]=zx;m[4]=xy;m[5]=yy;m[6]=zy;m[8]=xz;m[9]=yz;m[10]=zz;
+m[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);m[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);m[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);m[15]=1;return m;}
+function mul(a,b){const o=new Float32Array(16);
+for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function modelMat(x,y,z,yaw,pitch,roll,sx,sy,sz){
+const cy=Math.cos(yaw),sy2=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch),cr=Math.cos(roll),sr=Math.sin(roll);
+const ry=[cy,0,-sy2,0, 0,1,0,0, sy2,0,cy,0, 0,0,0,1];
+const rx=[1,0,0,0, 0,cp,sp,0, 0,-sp,cp,0, 0,0,0,1];
+const rz=[cr,sr,0,0, -sr,cr,0,0, 0,0,1,0, 0,0,0,1];
+let m=mul(new Float32Array(ry),new Float32Array(rx));m=mul(m,new Float32Array(rz));
+const sc=new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, x,y,z,1]);
+return mul(sc,m);}
+const IDENT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+
+/* ---------- shaders ---------- */
+const VS=[
+"attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;attribute vec3 aMisc;",
+"attribute vec4 iPos;attribute float iRot;",
+"uniform mat4 uMVP;uniform mat4 uModel;uniform float uTime;uniform float uInst;uniform float uBob;",
+"varying vec3 vWorld;varying vec3 vNor;varying vec3 vCol;varying float vEmis;",
+"void main(){vec3 p=aPos;vec3 n=aNor;",
+"float bend=aMisc.x;",
+"p.x+=sin(uTime*3.2-p.z*0.5)*bend*1.15;",
+"p.y+=sin(uTime*3.2-p.z*0.5-1.2)*bend*0.4;",
+"p.x+=sin(uTime*1.3+iPos.x*0.35+iPos.z*0.21)*aMisc.z*0.85;",
+"p.z+=cos(uTime*1.1+iPos.z*0.3+iPos.x*0.17)*aMisc.z*0.5;",
+"if(uInst>0.5){float c=cos(iRot),s=sin(iRot);",
+"p=vec3(p.x*c+p.z*s,p.y,-p.x*s+p.z*c)*iPos.w+iPos.xyz;",
+"n=vec3(n.x*c+n.z*s,n.y,-n.x*s+n.z*c);}",
+"p.y+=sin(uTime*2.0+iRot*7.0)*uBob*0.45;",
+"vec4 w=uModel*vec4(p,1.0);vWorld=w.xyz;",
+"vNor=mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*n;",
+"vCol=aCol;vEmis=aMisc.y;",
+"gl_Position=uMVP*vec4(p,1.0);}"].join("\n");
+const FS=[
+"precision highp float;",
+"varying vec3 vWorld;varying vec3 vNor;varying vec3 vCol;varying float vEmis;",
+"uniform vec3 uCam;uniform vec3 uSunDir;uniform vec3 uFogColor;uniform float uFogDensity;",
+"uniform float uAlpha;uniform float uMode;uniform float uTime;uniform float uCaustic;",
+"vec3 aces(vec3 x){return clamp(x*(2.51*x+0.03)/(x*(2.43*x+0.59)+0.14),0.0,1.0);}",
+"float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}",
+"void main(){vec3 V=normalize(uCam-vWorld);vec3 col;",
+"if(uMode>0.5&&uMode<1.5){", /* céu / fundo do oceano */
+"vec3 d=normalize(vWorld-uCam);float h=clamp(d.y,-1.0,1.0);",
+"col=mix(vec3(0.008,0.05,0.11),vec3(0.05,0.32,0.48),smoothstep(-0.7,0.55,h));",
+"col=mix(col,vec3(0.35,0.72,0.82),smoothstep(0.35,0.95,h)*0.8);",
+"float s=max(dot(d,uSunDir),0.0);",
+"col+=vec3(1.0,0.95,0.8)*(pow(s,220.0)*1.6+pow(s,10.0)*0.28);",
+"}else if(uMode>1.5){", /* superfície da água vista de baixo */
+"vec3 N=normalize(vec3(sin(vWorld.x*0.35+uTime*1.2)*0.22,1.0,cos(vWorld.z*0.3-uTime)*0.22));",
+"float fres=pow(1.0-abs(dot(N,V)),2.0);",
+"col=mix(vec3(0.10,0.45,0.58),vec3(0.75,0.95,0.95),fres*0.85);",
+"float sp=hash(floor(vWorld.xz*2.6)+floor(uTime*2.0));",
+"col+=vec3(1.0)*smoothstep(0.93,1.0,sp)*0.35;", /* espuma/brilho */
+"float s=max(dot(reflect(-V,N),uSunDir),0.0);col+=vec3(1.0,0.97,0.85)*pow(s,60.0)*0.9;",
+"float dist=length(uCam-vWorld);float f=1.0-exp(-uFogDensity*uFogDensity*dist*dist);",
+"col=mix(col,uFogColor,clamp(f,0.0,1.0));",
+"}else{",
+"vec3 N=normalize(vNor);if(!gl_FrontFacing)N=-N;",
+"float diff=max(dot(N,uSunDir),0.0);",
+"vec3 hemi=mix(vec3(0.03,0.10,0.16),vec3(0.30,0.55,0.62),N.y*0.5+0.5);",
+"col=vCol*(hemi+vec3(1.0,0.96,0.86)*diff*0.95);",
+"vec3 H=normalize(V+uSunDir);",
+"col+=vec3(0.8,0.95,1.0)*pow(max(dot(N,H),0.0),42.0)*0.28;",
+"if(uCaustic>0.5){vec2 q=vWorld.xz*0.55;",
+"float ca=sin(q.x+uTime*0.9)+sin(q.y*1.3-uTime*0.7)+sin((q.x+q.y)*0.7+uTime*0.5);",
+"ca=pow(clamp(ca/3.0*0.5+0.5,0.0,1.0),3.0);",
+"col+=vec3(0.45,0.8,0.85)*ca*max(N.y,0.0)*0.35;}",
+"col+=vCol*vEmis*1.7;",
+"float dist=length(uCam-vWorld);float f=1.0-exp(-uFogDensity*uFogDensity*dist*dist);",
+"col=mix(col,uFogColor,clamp(f,0.0,1.0));",
+"}",
+"col=aces(col*1.25);col=pow(col,vec3(0.92));",
+"gl_FragColor=vec4(col,uAlpha);}"].join("\n");
+const PVS=[
+"attribute vec3 aPos;attribute vec3 aCol;attribute float aSize;",
+"uniform mat4 uMVP;uniform float uPx;varying vec3 vCol;",
+"void main(){vCol=aCol;vec4 mv=uMVP*vec4(aPos,1.0);",
+"gl_PointSize=clamp(uPx*aSize/max(mv.w,1.0),1.0,4.0);",
+"gl_Position=mv;}"].join("\n");
+const PFS=[
+"precision mediump float;varying vec3 vCol;uniform float uAlpha;",
+"void main(){vec2 d=gl_PointCoord-0.5;float r=length(d);",
+"if(r>0.5)discard;float a=(1.0-smoothstep(0.12,0.5,r))*uAlpha;",
+"gl_FragColor=vec4(vCol,a);}"].join("\n");
+function makeProgram(vs,fs){
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){$("msgText").textContent="O navegador não compilou um shader do oceano. Tenta outro navegador ou atualiza o driver gráfico.";$("msg").style.display="block";throw new Error(gl.getShaderInfoLog(s));}return s;}
+const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(p);
+if(!gl.getProgramParameter(p,gl.LINK_STATUS)){$("msgText").textContent="O navegador não ligou o programa gráfico do oceano. Tenta outro navegador ou atualiza o driver gráfico.";$("msg").style.display="block";throw new Error(gl.getProgramInfoLog(p));}
+const loc={prog:p};
+const na=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);
+for(let i=0;i<na;i++){const inf=gl.getActiveAttrib(p,i);loc[inf.name]=gl.getAttribLocation(p,inf.name);}
+const nu=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+for(let i=0;i<nu;i++){const inf=gl.getActiveUniform(p,i);loc[inf.name]=gl.getUniformLocation(p,inf.name);}
+return loc;}
+const prog=makeProgram(VS,FS);
+const pprog=makeProgram(PVS,PFS);
+
+/* ---------- construtor de malha ---------- */
+function Mesh(){this.pos=[];this.col=[];this.misc=[];this.idx=[];}
+Mesh.prototype.vert=function(x,y,z,c,bend,emis,sway){
+this.pos.push(x,y,z);this.col.push(c[0],c[1],c[2]);
+this.misc.push(bend||0,emis||0,sway||0);return this.pos.length/3-1;};
+Mesh.prototype.tri=function(a,b,c){this.idx.push(a,b,c);};
+Mesh.prototype.quad=function(a,b,c,d,e,f){if(f===undefined)this.idx.push(a,b,c,a,c,d);else this.idx.push(a,b,c,d,e,f);};
+function hex(h){return[parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255];}
+function mixc(a,b,t){return[lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];}
+function scalec(c,s){return[c[0]*s,c[1]*s,c[2]*s];}
+
+/* elipsoide denso, cor por função opcional */
+function addEllipsoid(m,cx,cy,cz,rx,ry,rz,seg,rings,colorFn,bendFn,emis){
+const base=m.pos.length/3;
+for(let j=0;j<=rings;j++){const phi=j/rings*Math.PI;
+for(let i=0;i<=seg;i++){const th=i/seg*Math.PI*2;
+const x=cx+rx*Math.sin(phi)*Math.cos(th),y=cy+ry*Math.cos(phi),z=cz+rz*Math.sin(phi)*Math.sin(th);
+const c=typeof colorFn==="function"?colorFn(x,y,z,th,phi):colorFn;
+m.vert(x,y,z,c,bendFn?bendFn(x,y,z):0,emis||0,0);}}
+for(let j=0;j<rings;j++)for(let i=0;i<seg;i++){
+const a=base+j*(seg+1)+i,b=a+1,c2=a+seg+1,d=c2+1;m.quad(a,b,c2,b,d,c2);}}
+/* cilindro afunilado entre dois pontos, com chanfro nas pontas */
+function addTube(m,p0,p1,r0,r1,seg,color,emis,bend){
+const ax=p1[0]-p0[0],ay=p1[1]-p0[1],az=p1[2]-p0[2];
+const al=Math.hypot(ax,ay,az)||1;const ux=ax/al,uy=ay/al,uz=az/al;
+let tx=0,ty=1,tz=0;if(Math.abs(uy)>0.9){tx=1;ty=0;}
+let bx=uy*tz-uz*ty,by=uz*tx-ux*tz,bz=ux*ty-uy*tx;
+const bl=Math.hypot(bx,by,bz)||1;bx/=bl;by/=bl;bz/=bl;
+const cx2=uy*bz-uz*by,cy2=uz*bx-ux*bz,cz2=ux*by-uy*bx;
+const rings=[[0,r0*0.55],[0.12,r0],[0.88,r1],[1,r1*0.55]];
+const base=m.pos.length/3;
+rings.forEach(function(rg){
+for(let i=0;i<=seg;i++){const th=i/seg*Math.PI*2,co=Math.cos(th)*rg[1],si=Math.sin(th)*rg[1];
+m.vert(p0[0]+ax*rg[0]+bx*co+cx2*si,p0[1]+ay*rg[0]+by*co+cy2*si,p0[2]+az*rg[0]+bz*co+cz2*si,
+scalec(color,0.9+0.2*Math.cos(th)),bend||0,emis||0,0);}});
+for(let j=0;j<rings.length-1;j++)for(let i=0;i<seg;i++){
+const a=base+j*(seg+1)+i,b=a+1,c2=a+seg+1,d=c2+1;m.quad(a,b,c2,b,d,c2);}
+const cap0=m.vert(p0[0],p0[1],p0[2],scalec(color,0.85),bend||0,emis||0,0);
+const cap1=m.vert(p1[0],p1[1],p1[2],scalec(color,0.85),bend||0,emis||0,0);
+const last=base+(rings.length-1)*(seg+1);
+for(let i=0;i<seg;i++){m.tri(cap0,base+i+1,base+i);m.tri(cap1,last+i,last+i+1);}}
+/* lâmina fina afunilada (barbatana / kelp), grelha com espessura visual dupla face */
+function addBlade(m,pts,widthFn,colorFn,bendFn,swayFn,dir){
+const base=m.pos.length/3;const n=pts.length;const dv=dir||[1,0,0];
+for(let j=0;j<n;j++){const p=pts[j],w=widthFn(j/(n-1));
+const c=colorFn(j/(n-1));
+m.vert(p[0]-w*dv[0],p[1]-w*dv[1],p[2]-w*dv[2],c,bendFn?bendFn(j/(n-1)):0,0,swayFn?swayFn(j/(n-1)):0);
+m.vert(p[0],p[1]+w*0.18,p[2],scalec(c,1.12),bendFn?bendFn(j/(n-1)):0,0,swayFn?swayFn(j/(n-1)):0);
+m.vert(p[0]+w*dv[0],p[1]+w*dv[1],p[2]+w*dv[2],c,bendFn?bendFn(j/(n-1)):0,0,swayFn?swayFn(j/(n-1)):0);}
+for(let j=0;j<n-1;j++){const a=base+j*3;m.quad(a,a+3,a+1,a+1,a+3,a+4);m.quad(a+1,a+4,a+2,a+2,a+4,a+5);}}
+function finalize(m){
+const nv=m.pos.length/3;const nor=new Float32Array(nv*3);
+for(let i=0;i<m.idx.length;i+=3){
+const a=m.idx[i]*3,b=m.idx[i+1]*3,c=m.idx[i+2]*3;
+const ux=m.pos[b]-m.pos[a],uy=m.pos[b+1]-m.pos[a+1],uz=m.pos[b+2]-m.pos[a+2];
+const vx=m.pos[c]-m.pos[a],vy=m.pos[c+1]-m.pos[a+1],vz=m.pos[c+2]-m.pos[a+2];
+const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+[a,b,c].forEach(function(k){nor[k]+=nx;nor[k+1]+=ny;nor[k+2]+=nz;});}
+for(let i=0;i<nv;i++){const l=Math.hypot(nor[i*3],nor[i*3+1],nor[i*3+2]);
+if(l<1e-6){nor[i*3]=0;nor[i*3+1]=1;nor[i*3+2]=0;}
+else{nor[i*3]/=l;nor[i*3+1]/=l;nor[i*3+2]/=l;}}
+function buf(data){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);return b;}
+const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+const use32=nv>65535;
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,use32?new Uint32Array(m.idx):new Uint16Array(m.idx),gl.STATIC_DRAW);
+return{pos:buf(m.pos),nor:buf(nor),col:buf(m.col),misc:buf(m.misc),idx:ib,count:m.idx.length,use32:use32};}
+
+/* ---------- baleia modelada por partes ---------- */
+function buildWhale(){
+const m=new Mesh();
+const top=hex("#2e546e"),side=hex("#4a7d99"),belly=hex("#c9dde2"),dark=hex("#17303f");
+/* perfil: [z, raio, deslocY] cabeça em -Z, cauda em +Z */
+const prof=[[-6.6,0.25,0.1],[-6.3,1.15,0.05],[-5.6,1.75,0],[-4.4,2.15,-0.05],[-2.6,2.4,-0.1],
+[-0.6,2.45,-0.12],[1.4,2.25,-0.05],[3.0,1.8,0.05],[4.2,1.25,0.15],[5.1,0.72,0.25],[5.8,0.42,0.32],[6.3,0.3,0.36]];
+const SEG=30;const base=0;
+prof.forEach(function(pr){
+for(let i=0;i<=SEG;i++){const th=i/SEG*Math.PI*2;
+const co=Math.cos(th),si=Math.sin(th);
+let x=co*pr[1]*0.94;
+let y=si*pr[1]*(si>0?0.96:0.84)+pr[2];
+const z=pr[0];
+const bend=clamp((z-1.5)/5.2,0,1);const bendW=bend*bend;
+let c;
+const bellyT=clamp((-si-0.05)/0.55,0,1);
+c=mixc(mixc(side,top,clamp(si,0,1)),belly,bellyT);
+c=scalec(c,0.92+0.16*fbm(z*0.8+9+co*1.4,si*1.4));          /* manchas, sem costura */
+if(z>-6.4&&z<-5.2&&si<0.15&&si>-0.75)c=mixc(c,dark,0.75); /* boca */
+if(z>-5.4&&z<-2.2&&si<-0.35)c=scalec(c,0.9+0.14*Math.sin(z*7)); /* sulcos da garganta */
+m.vert(x,y,z,c,bendW,0,0);}});
+for(let j=0;j<prof.length-1;j++)for(let i=0;i<SEG;i++){
+const a=base+j*(SEG+1)+i,b=a+1,c2=a+SEG+1,d=c2+1;m.quad(a,b,c2,b,d,c2);}
+const nose=m.vert(0,prof[0][2],prof[0][0]-0.35,dark,0,0,0);
+const tailC=m.vert(0,prof[prof.length-1][2],prof[prof.length-1][0]+0.3,top,1,0,0);
+const lastRing=base+(prof.length-1)*(SEG+1);
+for(let i=0;i<SEG;i++){m.tri(nose,base+i+1,base+i);m.tri(tailC,lastRing+i,lastRing+i+1);}
+/* barbatana dorsal pequena */
+addBlade(m,[[0,1.55,3.4],[0,2.15,4.1],[0,1.7,4.9]],function(t){return 0.34*(1-t*0.6);},
+function(){return top;},function(){return 0.35;},null,[0,0,1]);
+/* barbatanas peitorais longas, varridas para trás */
+[-1,1].forEach(function(s){
+const pts=[];for(let j=0;j<=6;j++){const t=j/6;
+pts.push([s*(1.7+t*3.6),-0.9-t*1.1+Math.sin(t*Math.PI)*0.25,-3.4+t*2.6]);}
+addBlade(m,pts,function(t){return 0.85*Math.sin(Math.PI*Math.min(1,t*1.15))*(1-t*0.55)+0.05;},
+function(t){return mixc(side,belly,t*0.45);},function(t){return 0.12+t*0.2;},null,[0,0,1]);});
+/* cauda: dois lóbulos largos */
+[-1,1].forEach(function(s){
+const pts=[];for(let j=0;j<=6;j++){const t=j/6;
+pts.push([s*t*3.4,0.36+Math.sin(t*Math.PI)*0.18,6.1+t*1.5-t*t*0.4]);}
+addBlade(m,pts,function(t){return 1.05*Math.sin(Math.PI*(0.15+t*0.8))*(1-t*0.35);},
+function(t){return mixc(top,side,t*0.6);},function(){return 1;},null,[0,0,1]);});
+/* olhos */
+[-1,1].forEach(function(s){
+addEllipsoid(m,s*1.62,-0.28,-5.35,0.17,0.17,0.17,10,8,hex("#0a141c"),null,0.15);});
+/* cracas claras no topo da cabeça */
+function profAt(z){for(let j=1;j<prof.length;j++){if(z<=prof[j][0]){
+const t=(z-prof[j-1][0])/(prof[j][0]-prof[j-1][0]);
+return[lerp(prof[j-1][1],prof[j][1],t),lerp(prof[j-1][2],prof[j][2],t)];}}
+return[prof[prof.length-1][1],prof[prof.length-1][2]];}
+for(let i=0;i<14;i++){const a=rand(-0.55,0.55),z=rand(-5.6,-4.2),pr=profAt(z);
+addEllipsoid(m,Math.sin(a)*pr[0]*0.92,Math.cos(a)*pr[0]*0.94+pr[1],z,0.14,0.1,0.14,7,5,hex("#d8d2c2"),null,0);}
+return finalize(m);}
+
+/* ---------- cenário ---------- */
+function buildTerrain(){
+const m=new Mesh();const SIZE=440,SEG=128;
+const sand=hex("#3d6b66"),sand2=hex("#5d8a76"),rock=hex("#2c4a58"),algae=hex("#2e7d5b"),deep=hex("#17394a");
+for(let j=0;j<=SEG;j++)for(let i=0;i<=SEG;i++){
+const x=-SIZE/2+i/SEG*SIZE,z=-SIZE/2+j/SEG*SIZE;
+const h=terrainH(x,z);
+const slope=Math.abs(terrainH(x+3,z)-h)+Math.abs(terrainH(x,z+3)-h);
+let c=mixc(deep,sand,clamp((h+20)/16,0,1));
+c=mixc(c,sand2,fbm(x*0.05,z*0.05)*0.7);
+c=mixc(c,algae,clamp(fbm(x*0.03+20,z*0.03)-0.45,0,1)*0.9);
+c=mixc(c,rock,clamp(slope*0.55-0.25,0,1));
+m.vert(x,h,z,c,0,0,0);}
+for(let j=0;j<SEG;j++)for(let i=0;i<SEG;i++){
+const a=j*(SEG+1)+i,b=a+1,c2=a+SEG+1,d=c2+1;m.quad(a,c2,b,b,c2,d);}
+return finalize(m);}
+function buildRockGeo(){
+const m=new Mesh();const c1=hex("#33505e"),c2=hex("#527a72");
+addEllipsoid(m,0,0,0,1,0.78,1,16,12,function(x,y,z){
+const n=fbm(x*2.2+5,z*2.2+y*1.7);
+return mixc(c1,c2,n);},null,0);
+/* desloca vértices para erodir */
+for(let i=0;i<m.pos.length;i+=3){
+const x=m.pos[i],y=m.pos[i+1],z=m.pos[i+2];
+const d=0.78+fbm(x*2.6+11,z*2.6+y*2)*0.55;
+m.pos[i]=x*d;m.pos[i+1]=y*d-(y<0?0.25:0);m.pos[i+2]=z*d;}
+return finalize(m);}
+function buildKelpGeo(){
+const m=new Mesh();const pts=[];
+for(let j=0;j<=8;j++){const t=j/8;pts.push([Math.sin(t*2.4)*0.5,t*8,Math.cos(t*1.9)*0.35]);}
+addBlade(m,pts,function(t){return 0.55*(1-t*0.65)+0.06;},
+function(t){return mixc(hex("#14532d"),hex("#3fae6a"),t);},null,
+function(t){return t*t;});
+addTube(m,[0,0,0],[0.15,2.4,0.1],0.09,0.05,6,hex("#1d6b43"),0,0);
+return finalize(m);}
+function buildOrbGeo(){
+const m=new Mesh();
+addEllipsoid(m,0,0,0,0.55,0.55,0.55,12,9,function(x,y,z){
+return mixc(hex("#19e3a2"),hex("#b6ffd9"),clamp(y+0.5,0,1));},null,1.15);
+return finalize(m);}
+function buildJellyGeo(){
+const m=new Mesh();const dome=hex("#e56bb1"),rim=hex("#ffb3d9");
+addEllipsoid(m,0,0,0,1.5,1.15,1.5,20,12,function(x,y,z){
+return mixc(rim,dome,clamp(y/1.15*0.5+0.5,0,1));},null,0.55);
+/* saia ondulada */
+const SEG=24,base=m.pos.length/3;
+for(let i=0;i<=SEG;i++){const th=i/SEG*Math.PI*2;
+m.vert(Math.cos(th)*1.45,-0.25,Math.sin(th)*1.45,rim,0,0.5,0);
+m.vert(Math.cos(th)*1.6,-0.85+Math.sin(th*6)*0.16,Math.sin(th)*1.6,dome,0,0.45,0);}
+for(let i=0;i<SEG;i++){const a=base+i*2;m.quad(a,a+2,a+1,a+1,a+2,a+3);}
+/* tentáculos */
+for(let i=0;i<9;i++){const th=i/9*Math.PI*2;
+const x=Math.cos(th)*0.85,z=Math.sin(th)*0.85;
+addTube(m,[x,-0.6,z],[x*1.25,-3.6,z*1.25],0.09,0.03,5,hex("#f28ac2"),0.5,0);}
+addTube(m,[0,-0.4,0],[0.2,-2.6,0.1],0.3,0.12,8,hex("#c94f92"),0.6,0);
+return finalize(m);}
+const coralPts=[];
+function buildCoral(){
+const m=new Mesh();
+const cols=[hex("#e2703a"),hex("#c94f7c"),hex("#7c5cbf"),hex("#e8a13a")];
+for(let c=0;c<26;c++){
+let cx=0,cz=0;
+for(let t=0;t<20;t++){const a=rand(0,Math.PI*2),d=rand(28,150);
+cx=Math.cos(a)*d;cz=Math.sin(a)*d;
+if(Math.hypot(cx,cz-60)>17)break;}
+const cy=terrainH(cx,cz);coralPts.push({x:cx,y:cy,z:cz});
+const col=cols[c%cols.length];
+const branches=5+Math.floor(rand(0,4));
+for(let b=0;b<branches;b++){
+const ba=rand(0,Math.PI*2),lean=rand(0.4,1.6),h=rand(1.6,3.6);
+const tip=[cx+Math.cos(ba)*lean,cy+h,cz+Math.sin(ba)*lean];
+addTube(m,[cx,cy-0.2,cz],tip,0.3,0.13,7,col,0.12,0);
+addEllipsoid(m,tip[0],tip[1],tip[2],0.3,0.3,0.3,8,6,scalec(col,1.35),null,0.35);
+const mid=[(cx+tip[0])/2,(cy+tip[1])/2,(cz+tip[2])/2];
+addTube(m,mid,[mid[0]+rand(-1,1),mid[1]+rand(0.7,1.4),mid[2]+rand(-1,1)],0.16,0.07,6,col,0.12,0);}
+/* anémona emissiva ao lado */
+addEllipsoid(m,cx+rand(-2,2),cy+0.3,cz+rand(-2,2),0.8,0.45,0.8,12,8,hex("#2ee6a8"),null,0.7);}
+return finalize(m);}
+function buildSurface(){
+const m=new Mesh();const SIZE=440,SEG=40;
+for(let j=0;j<=SEG;j++)for(let i=0;i<=SEG;i++){
+m.vert(-SIZE/2+i/SEG*SIZE,30,-SIZE/2+j/SEG*SIZE,hex("#ffffff"),0,0,0);}
+for(let j=0;j<SEG;j++)for(let i=0;i<SEG;i++){
+const a=j*(SEG+1)+i,b=a+1,c2=a+SEG+1,d=c2+1;m.quad(a,b,c2,b,d,c2);}
+return finalize(m);}
+function buildSky(){
+const m=new Mesh();
+addEllipsoid(m,0,0,0,380,380,380,24,16,hex("#ffffff"),null,0);
+return finalize(m);}
+function buildRays(){
+const m=new Mesh();
+for(let i=0;i<6;i++){
+const x=rand(-90,90),z=rand(-90,90);
+addTube(m,[x+18,30,z],[x,-14,z+6],3.2,7.5,10,hex("#bfeaff"),0.4,0);}
+return finalize(m);}
+function buildShadow(){
+const m=new Mesh();const SEG=24;
+m.vert(0,0,0,hex("#02141f"),0,0,0);
+for(let i=0;i<=SEG;i++){const th=i/SEG*Math.PI*2;
+m.vert(Math.cos(th)*3.4,0,Math.sin(th)*6.4,hex("#02141f"),0,0,0);}
+for(let i=0;i<SEG;i++)m.tri(0,i+2,i+1);
+return finalize(m);}
+
+const whaleMesh=buildWhale();
+const terrainMesh=buildTerrain();
+const rockGeo=buildRockGeo();
+const kelpGeo=buildKelpGeo();
+const orbGeo=buildOrbGeo();
+const jellyGeo=buildJellyGeo();
+const coralMesh=buildCoral();
+const surfaceMesh=buildSurface();
+const skyMesh=buildSky();
+const raysMesh=buildRays();
+const shadowMesh=buildShadow();
+
+/* ---------- instâncias ---------- */
+function makeInstances(list){
+const data=new Float32Array(list.length*4),rots=new Float32Array(list.length);
+list.forEach(function(it,i){data[i*4]=it.x;data[i*4+1]=it.y;data[i*4+2]=it.z;data[i*4+3]=it.s;rots[i]=it.r;});
+function buf(d,dyn){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,d,dyn?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);return b;}
+return{list:list,posBuf:buf(data,false),rotBuf:buf(rots,false),data:data,rots:rots};}
+const rocks=[];
+for(let i=0;i<90;i++){let x=0,z=0;
+for(let t=0;t<20;t++){const a=rand(0,Math.PI*2),d=rand(24,165);
+x=Math.cos(a)*d;z=Math.sin(a)*d;if(Math.hypot(x,z-60)>16)break;}
+const s=rand(1.6,5.2);
+rocks.push({x:x,y:terrainH(x,z)+s*0.25,z:z,s:s,r:rand(0,6.28)});}
+const rockInst=makeInstances(rocks);
+const kelps=[];
+for(let i=0;i<240;i++){let x=0,z=0;
+for(let t=0;t<20;t++){const a=rand(0,Math.PI*2),d=rand(18,168);
+x=Math.cos(a)*d;z=Math.sin(a)*d;if(Math.hypot(x,z-60)>11)break;}
+kelps.push({x:x,y:terrainH(x,z)-0.2,z:z,s:rand(0.7,1.5),r:rand(0,6.28)});}
+const kelpInst=makeInstances(kelps);
+const GOAL=30,TIME_LIMIT=150;
+let plankton=[];
+function spawnPlankton(near){
+let cand=null;
+for(let t=0;t<10;t++){
+const a=rand(0,Math.PI*2),d=near?rand(20,60):rand(12,130);
+const x=clamp(state.x+Math.cos(a)*d,-160,160),z=clamp(state.z+Math.sin(a)*d,-160,160);
+const y=clamp(terrainH(x,z)+rand(4,15),-12,22);
+cand={x:x,y:y,z:z,s:rand(0.8,1.25),r:rand(0,6.28),taken:false};
+const inRock=rocks.some(function(r){const dx=x-r.x,dy=y-r.y,dz=z-r.z,rr=r.s+1.6;
+return dx*dx+dy*dy+dz*dz<rr*rr;});
+if(!inRock)break;}
+return cand;}
+let planktonInst=null;
+function refreshPlankton(){
+if(planktonInst&&planktonInst.list.length===plankton.length){
+planktonInst.list=plankton;
+plankton.forEach(function(it,i){planktonInst.data[i*4]=it.x;planktonInst.data[i*4+1]=it.y;
+planktonInst.data[i*4+2]=it.z;planktonInst.data[i*4+3]=it.s;planktonInst.rots[i]=it.r;});
+gl.bindBuffer(gl.ARRAY_BUFFER,planktonInst.posBuf);
+gl.bufferSubData(gl.ARRAY_BUFFER,0,planktonInst.data);
+gl.bindBuffer(gl.ARRAY_BUFFER,planktonInst.rotBuf);
+gl.bufferSubData(gl.ARRAY_BUFFER,0,planktonInst.rots);
+}else planktonInst=makeInstances(plankton);}
+
+/* águas-vivas */
+let jellies=[];
+function resetJellies(){jellies=[];
+for(let i=0;i<9;i++){let x=0,z=0;
+for(let t=0;t<20;t++){const a=rand(0,Math.PI*2),d=rand(35,140);
+x=Math.cos(a)*d;z=Math.sin(a)*d;if(Math.hypot(x,z-60)>30)break;}
+jellies.push({x:x,y:rand(-6,14),z:z,ph:rand(0,6.28),s:rand(0.85,1.35)});}}
+
+/* ---------- estado / física ---------- */
+const state={x:0,y:2,z:60,yaw:0,pitch:0,roll:0,speed:11,score:0,health:100,time:TIME_LIMIT,
+mode:"nadando",invuln:0,sting:0};
+const keys={a:false,d:false,w:false,s:false,boost:false};
+function forwardOf(){const cp=Math.cos(state.pitch);
+return[-cp*Math.sin(state.yaw),Math.sin(state.pitch),-cp*Math.cos(state.yaw)];}
+function reset(){
+state.x=0;state.y=2;state.z=60;state.yaw=0;state.pitch=0;state.roll=0;
+state.speed=11;state.score=0;state.health=100;state.time=TIME_LIMIT;
+state.mode="nadando";state.invuln=0;state.sting=0;
+plankton=[];for(let i=0;i<44;i++)plankton.push(spawnPlankton(false));
+refreshPlankton();resetJellies();
+$("msg").style.display="none";updateHud();}
+function endGame(win,text){
+if(state.mode!=="nadando")return;
+state.mode=win?"vitoria":"derrota";
+$("msgText").textContent=text;
+$("msg").style.display="block";}
+function step(dt){
+if(state.mode!=="nadando")return;
+const turn=(keys.a?1:0)-(keys.d?1:0);   /* A vira à esquerda, D à direita */
+state.yaw+=turn*1.15*dt;
+const pitchIn=(keys.w?1:0)-(keys.s?1:0);
+state.pitch=clamp(state.pitch+pitchIn*1.1*dt,-0.65,0.65);
+if(!keys.w&&!keys.s)state.pitch*=Math.pow(0.4,dt);
+state.roll=lerp(state.roll,turn*0.5,1-Math.pow(0.02,dt));
+const targetSpeed=keys.boost?18:11;
+state.speed=lerp(state.speed,targetSpeed,1-Math.pow(0.1,dt));
+const f=forwardOf();
+state.x+=f[0]*state.speed*dt;state.y+=f[1]*state.speed*dt;state.z+=f[2]*state.speed*dt;
+/* limites da bacia e da coluna de água */
+const dc=Math.hypot(state.x,state.z);
+if(dc>168){state.x*=168/dc;state.z*=168/dc;}
+const floor=terrainH(state.x,state.z)+3.2;
+if(state.y<floor)state.y=floor;
+if(state.y>24)state.y=24;
+/* colisão com rochas: empurra para fora e abranda */
+rocks.forEach(function(r){
+const dx=state.x-r.x,dy=state.y-r.y,dz=state.z-r.z;
+const rr=r.s+2.6,d2=dx*dx+dy*dy+dz*dz;
+if(d2<rr*rr&&d2>0.001){const d=Math.sqrt(d2);
+state.x=r.x+dx/d*rr;state.y=r.y+dy/d*rr;state.z=r.z+dz/d*rr;
+state.speed=Math.max(6,state.speed*0.92);}});
+/* kelp e coral empurram de leve: nada de atravessar o cenário */
+kelps.forEach(function(k){
+if(state.y>k.y+8*k.s||state.y<k.y-2)return;
+const dx=state.x-k.x,dz=state.z-k.z,d2=dx*dx+dz*dz;
+if(d2<1.2&&d2>0.0001){const d=Math.sqrt(d2);
+state.x=k.x+dx/d*1.1;state.z=k.z+dz/d*1.1;}});
+coralPts.forEach(function(c){
+if(state.y>c.y+4.2||state.y<c.y-1)return;
+const dx=state.x-c.x,dz=state.z-c.z,d2=dx*dx+dz*dz;
+if(d2<3.2&&d2>0.0001){const d=Math.sqrt(d2);
+state.x=c.x+dx/d*1.8;state.z=c.z+dz/d*1.8;}});
+/* plâncton */
+let changed=false;
+const hx=state.x+f[0]*5.2,hy=state.y+f[1]*5.2,hz=state.z+f[2]*5.2;
+plankton.forEach(function(p){
+if(p.taken)return;
+let dx=hx-p.x,dy=hy-p.y,dz=hz-p.z;
+let d2=dx*dx+dy*dy+dz*dz;
+if(d2<64&&d2>24){const d=Math.sqrt(d2),pull=Math.min(d,3.5*dt)/d;
+p.x+=dx*pull;p.y+=dy*pull;p.z+=dz*pull;changed=true;
+dx=hx-p.x;dy=hy-p.y;dz=hz-p.z;d2=dx*dx+dy*dy+dz*dz;}
+if(d2<24){p.taken=true;state.score++;changed=true;
+const np=spawnPlankton(true);p.x=np.x;p.y=np.y;p.z=np.z;p.taken=false;
+if(state.score>=GOAL)endGame(true,"🎉 Barriga cheia! Comeste "+GOAL+" plânctons com "+Math.ceil(state.time)+"s de sobra. A baleia agradece.");}});
+if(changed)refreshPlankton();
+/* águas-vivas */
+state.invuln=Math.max(0,state.invuln-dt);
+state.sting=Math.max(0,state.sting-dt);
+jellies.forEach(function(j){
+j.y+=Math.sin(perf*0.7+j.ph)*dt*0.7;
+j.x+=Math.cos(perf*0.23+j.ph)*dt*0.8;
+const dx=state.x-j.x,dy=state.y-j.y,dz=state.z-j.z;
+if(state.invuln<=0&&dx*dx+dy*dy+dz*dz<16){
+state.health-=20;state.invuln=2;state.sting=0.6;state.speed=6;
+if(state.health<=0){state.health=0;
+endGame(false,"🪼 Picadas demais! As águas-vivas venceram desta vez.");}}});
+state.time-=dt;
+if(state.time<=0&&state.mode==="nadando"){state.time=0;
+endGame(false,"⏰ O tempo acabou com "+state.score+" de "+GOAL+" plânctons. Tenta outra vez!");}
+updateHud();}
+function updateHud(){
+$("hudScore").textContent=state.score+" / "+GOAL;
+$("hudTime").textContent=Math.ceil(state.time)+"s";
+$("hudDepth").textContent=Math.max(0,Math.round(30-state.y))+" m";
+$("hudSpeed").textContent=state.speed.toFixed(1)+" m/s";
+$("healthBar").style.width=state.health+"%";
+$("healthBar").style.background=state.sting>0?"#ff5a5a":(state.health>40?"#39d98a":"#ffb03a");}
+
+/* ---------- partículas: neve marinha + bolhas ---------- */
+const P_COUNT=REDUCED?0:420;
+const pPos=new Float32Array(P_COUNT*3),pCol=new Float32Array(P_COUNT*3),pSize=new Float32Array(P_COUNT);
+const pVel=new Float32Array(P_COUNT*3);
+for(let i=0;i<P_COUNT;i++){
+pPos[i*3]=rand(-90,90);pPos[i*3+1]=rand(-14,28);pPos[i*3+2]=rand(-90,90);
+const bubble=i>340;
+const c=bubble?[0.75,0.95,1]:[0.55,0.85,0.8];
+pCol[i*3]=c[0];pCol[i*3+1]=c[1];pCol[i*3+2]=c[2];
+pSize[i]=bubble?rand(2.2,3.4):rand(1.2,2.6);
+pVel[i*3]=rand(-0.25,0.25);pVel[i*3+1]=bubble?rand(1.6,3):rand(-0.35,-0.08);pVel[i*3+2]=rand(-0.25,0.25);}
+function dynBuf(data){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);return b;}
+const pPosBuf=dynBuf(pPos),pColBuf=dynBuf(pCol),pSizeBuf=dynBuf(pSize);
+function updateParticles(dt){
+if(!P_COUNT)return;
+for(let i=0;i<P_COUNT;i++){
+pPos[i*3]+=pVel[i*3]*dt;pPos[i*3+1]+=pVel[i*3+1]*dt;pPos[i*3+2]+=pVel[i*3+2]*dt;
+if(pPos[i*3+1]>29)pPos[i*3+1]=-13;
+if(pPos[i*3+1]<-15)pPos[i*3+1]=27;
+let dx=pPos[i*3]-state.x,dz=pPos[i*3+2]-state.z;
+if(dx>95)pPos[i*3]-=190;if(dx<-95)pPos[i*3]+=190;
+if(dz>95)pPos[i*3+2]-=190;if(dz<-95)pPos[i*3+2]+=190;}
+gl.bindBuffer(gl.ARRAY_BUFFER,pPosBuf);
+gl.bufferSubData(gl.ARRAY_BUFFER,0,pPos);}
+
+/* ---------- desenho ---------- */
+let perf=0;
+const SUN=[0.52,0.66,0.34];const sl=Math.hypot(SUN[0],SUN[1],SUN[2]);
+SUN[0]/=sl;SUN[1]/=sl;SUN[2]/=sl;
+const FOG=[0.02,0.20,0.32];
+function bindAttrib(loc,buf,size){
+if(loc===undefined||loc<0)return;
+gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+if(instExt)instExt.vertexAttribDivisorANGLE(loc,0);}
+function drawMesh(mesh,model,vp,cam,opts){
+opts=opts||{};
+gl.useProgram(prog.prog);
+const mvp=opts.inst?vp:mul(vp,model);
+gl.uniformMatrix4fv(prog.uMVP,false,mvp);
+gl.uniformMatrix4fv(prog.uModel,false,opts.inst?IDENT:model);
+gl.uniform3fv(prog.uCam,cam);gl.uniform3fv(prog.uSunDir,SUN);
+gl.uniform3fv(prog.uFogColor,FOG);
+gl.uniform1f(prog.uFogDensity,0.0075);
+gl.uniform1f(prog.uTime,perf);
+gl.uniform1f(prog.uAlpha,opts.alpha!==undefined?opts.alpha:1);
+gl.uniform1f(prog.uMode,opts.mode||0);
+gl.uniform1f(prog.uCaustic,opts.caustic?1:0);
+gl.uniform1f(prog.uInst,opts.inst?1:0);
+gl.uniform1f(prog.uBob,opts.bob?1:0);
+bindAttrib(prog.aPos,mesh.pos,3);bindAttrib(prog.aNor,mesh.nor,3);
+bindAttrib(prog.aCol,mesh.col,3);bindAttrib(prog.aMisc,mesh.misc,3);
+if(opts.inst&&instExt){
+bindAttrib(prog.iPos,opts.inst.posBuf,4);bindAttrib(prog.iRot,opts.inst.rotBuf,1);
+instExt.vertexAttribDivisorANGLE(prog.iPos,1);
+instExt.vertexAttribDivisorANGLE(prog.iRot,1);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.idx);
+instExt.drawElementsInstancedANGLE(gl.TRIANGLES,mesh.count,
+mesh.use32?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,0,opts.inst.list.length);
+instExt.vertexAttribDivisorANGLE(prog.iPos,0);
+instExt.vertexAttribDivisorANGLE(prog.iRot,0);
+gl.disableVertexAttribArray(prog.iPos);gl.disableVertexAttribArray(prog.iRot);
+}else if(opts.inst){ /* reserva sem extensão: um a um, mesmo visual */
+gl.uniform1f(prog.uInst,0);
+if(prog.iPos>=0)gl.disableVertexAttribArray(prog.iPos);
+if(prog.iRot>=0)gl.disableVertexAttribArray(prog.iRot);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.idx);
+opts.inst.list.forEach(function(it){
+if(prog.iPos>=0)gl.vertexAttrib4f(prog.iPos,it.x,it.y,it.z,it.s);
+if(prog.iRot>=0)gl.vertexAttrib1f(prog.iRot,it.r);
+const mm=modelMat(it.x,it.y,it.z,it.r,0,0,it.s,it.s,it.s);
+gl.uniformMatrix4fv(prog.uMVP,false,mul(vp,mm));
+gl.uniformMatrix4fv(prog.uModel,false,mm);
+gl.drawElements(gl.TRIANGLES,mesh.count,mesh.use32?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,0);});
+}else{
+if(prog.iPos>=0){gl.disableVertexAttribArray(prog.iPos);gl.vertexAttrib4f(prog.iPos,0,0,0,1);}
+if(prog.iRot>=0){gl.disableVertexAttribArray(prog.iRot);gl.vertexAttrib1f(prog.iRot,0);}
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.idx);
+gl.drawElements(gl.TRIANGLES,mesh.count,mesh.use32?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT,0);}}
+let camPos=[0,8,80];
+function frame(now){
+requestAnimationFrame(frame);
+const dt=Math.min(0.05,frame.last?(now-frame.last)/1000:0.016);
+frame.last=now;
+if(document.hidden)return;
+perf+=dt;
+step(dt);updateParticles(dt);
+const dpr=Math.min(window.devicePixelRatio||1,1.75);
+const w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
+if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+gl.viewport(0,0,canvas.width,canvas.height);
+gl.clearColor(FOG[0],FOG[1],FOG[2],1);
+gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+const f=forwardOf();
+/* câmera ATRÁS da baleia, a olhar para a frente do movimento */
+const camTarget=[state.x-f[0]*17,state.y-f[1]*17+5.5,state.z-f[2]*17];
+const camK=1-Math.pow(0.0005,dt);
+camPos=[lerp(camPos[0],camTarget[0],camK),lerp(camPos[1],camTarget[1],camK),lerp(camPos[2],camTarget[2],camK)];
+const camFloor=terrainH(camPos[0],camPos[2])+2;
+if(camPos[1]<camFloor)camPos[1]=camFloor;
+if(camPos[1]>27)camPos[1]=27;
+const look=[state.x+f[0]*12,state.y+f[1]*12+1,state.z+f[2]*12];
+const asp=canvas.width/Math.max(1,canvas.height);
+const proj=perspective(asp<1?1.25:1.05,asp,0.5,700);
+const vp=mul(proj,lookAt(camPos,look,[0,1,0]));
+/* céu/fundo primeiro, sem escrever profundidade */
+gl.depthMask(false);
+drawMesh(skyMesh,modelMat(camPos[0],camPos[1],camPos[2],0,0,0,1,1,1),vp,camPos,{mode:1});
+gl.depthMask(true);
+drawMesh(terrainMesh,IDENT,vp,camPos,{caustic:true});
+gl.disable(gl.CULL_FACE);
+drawMesh(coralMesh,IDENT,vp,camPos,{});
+gl.enable(gl.CULL_FACE);
+gl.disable(gl.CULL_FACE);
+drawMesh(kelpGeo,IDENT,vp,camPos,{inst:kelpInst});
+gl.enable(gl.CULL_FACE);
+drawMesh(rockGeo,IDENT,vp,camPos,{inst:rockInst});
+/* sombra de contato suave no fundo */
+const shY=terrainH(state.x,state.z)+0.25;
+const shA=clamp(0.42-(state.y-shY)*0.016,0.05,0.42);
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+drawMesh(shadowMesh,modelMat(state.x,shY,state.z,state.yaw,0,0,1,1,1),vp,camPos,{alpha:shA});
+gl.depthMask(true);
+/* águas-vivas a pulsar */
+gl.disable(gl.CULL_FACE);
+jellies.forEach(function(j){
+const pulse=1+Math.sin(perf*2.4+j.ph)*0.13;
+drawMesh(jellyGeo,modelMat(j.x,j.y,j.z,j.ph,0,0,j.s*pulse,j.s*(2-pulse),j.s*pulse),vp,camPos,{alpha:0.92});});
+/* plâncton brilhante instanciado */
+drawMesh(orbGeo,IDENT,vp,camPos,{inst:planktonInst,bob:1});
+/* baleia: pisca quando invulnerável após picada */
+const blink=state.invuln>0&&(Math.floor(perf*10)%2===0);
+drawMesh(whaleMesh,modelMat(state.x,state.y,state.z,state.yaw,state.pitch,state.roll,1,1,1),
+vp,camPos,{alpha:blink?0.45:1});
+gl.enable(gl.CULL_FACE);
+gl.disable(gl.BLEND);
+/* superfície com fresnel e espuma, dupla face */
+gl.disable(gl.CULL_FACE);
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+drawMesh(surfaceMesh,IDENT,vp,camPos,{mode:2,alpha:0.94});
+/* raios de luz aditivos, alpha baixo */
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);gl.depthMask(false);
+drawMesh(raysMesh,IDENT,vp,camPos,{alpha:0.04});
+gl.depthMask(true);gl.disable(gl.BLEND);gl.enable(gl.CULL_FACE);
+/* partículas pequenas, nunca cobrem a cena */
+if(P_COUNT){
+gl.useProgram(pprog.prog);
+gl.uniformMatrix4fv(pprog.uMVP,false,vp);
+gl.uniform1f(pprog.uPx,canvas.height*0.012);
+gl.uniform1f(pprog.uAlpha,0.5);
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+bindAttrib(pprog.aPos,pPosBuf,3);bindAttrib(pprog.aCol,pColBuf,3);bindAttrib(pprog.aSize,pSizeBuf,1);
+gl.drawArrays(gl.POINTS,0,P_COUNT);
+gl.depthMask(true);gl.disable(gl.BLEND);
+gl.disableVertexAttribArray(pprog.aPos);gl.disableVertexAttribArray(pprog.aCol);
+gl.disableVertexAttribArray(pprog.aSize);}}
+/* ---------- entrada ---------- */
+const KEYMAP={a:"a",d:"d",w:"w",s:"s"," ":"boost",arrowleft:"a",arrowright:"d",arrowup:"w",arrowdown:"s",shift:"boost"};
+window.addEventListener("keydown",function(e){
+const k=KEYMAP[e.key.toLowerCase()];
+if(k){keys[k]=true;e.preventDefault();}
+if(e.key.toLowerCase()==="r"&&!e.repeat)reset();});
+function limparTeclas(){Object.keys(keys).forEach(function(k){keys[k]=false;});}
+window.addEventListener("blur",limparTeclas);
+document.addEventListener("visibilitychange",function(){if(document.hidden)limparTeclas();});
+canvas.addEventListener("webglcontextlost",function(e){e.preventDefault();limparTeclas();$("msgText").textContent="O navegador perdeu o contexto gráfico. Recarrega a página para voltar ao oceano.";$("msg").style.display="block";});
+window.addEventListener("keyup",function(e){
+const k=KEYMAP[e.key.toLowerCase()];if(k)keys[k]=false;});
+document.querySelectorAll(".tbtn").forEach(function(btn){
+const k=btn.dataset.k;
+function on(e){e.preventDefault();keys[k]=true;}
+function off(e){e.preventDefault();keys[k]=false;}
+btn.addEventListener("pointerdown",on);
+btn.addEventListener("pointerup",off);
+btn.addEventListener("pointerleave",off);
+btn.addEventListener("pointercancel",off);});
+$("restartBtn").addEventListener("click",reset);
+reset();
+requestAnimationFrame(frame);
+window.__jogo={state:state,keys:keys,step:step,reset:reset,forwardOf:forwardOf,
+getCam:function(){return camPos;}};
+</script>
+</body>
+</html>

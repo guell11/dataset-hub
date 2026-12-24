@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copo de cerveja gelado — hiper-realismo em WebGL</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17100b;
+    font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  /* HUD sólido e compacto: nada de pill translúcida com cara de IA.
+     Fica no canto, longe do copo, e encolhe em tela estreita. */
+  #hud { position: fixed; left: 16px; bottom: 16px; width: 228px;
+    background: #20150d; color: #f0dfc4; border: 1px solid #4a3420;
+    border-radius: 12px; padding: 12px 14px 10px;
+    box-shadow: 0 10px 28px rgba(0,0,0,.55); }
+  #hud h1 { margin: 0 0 2px; font-size: 17px; font-weight: normal;
+    letter-spacing: .02em; color: #f6e7c9; }
+  #hud p { margin: 0 0 10px; font-size: 12px; line-height: 1.45; color: #c9ab7d; }
+  #hud label { display: flex; justify-content: space-between; align-items: baseline;
+    font-size: 12px; color: #e8d3ab; margin: 7px 0 2px; }
+  #hud output { font-size: 11px; color: #a98a5f; }
+  #hud input[type="range"] { width: 100%; margin: 0; accent-color: #d99a35; height: 18px; }
+  #hud .dica { margin: 8px 0 0; font-size: 11px; color: #8f7350; }
+  #falha { position: fixed; inset: 0; display: none; place-items: center;
+    color: #f0dfc4; background: #17100b; padding: 24px; text-align: center; }
+  @media (max-width: 560px) {
+    #hud { left: 10px; right: 10px; bottom: 10px; width: auto; padding: 9px 12px 7px; }
+    #hud p { display: none; }
+    #hud h1 { font-size: 15px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #hud { box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Copo de cerveja gelado em 3D, arraste para girar"></canvas>
+
+<section id="hud" aria-label="Controles da cena">
+  <h1>Cerveja de boteco, gelada</h1>
+  <p>Vidro suando, espuma celular fina, âmbar com bolha subindo.
+     Luz de janela à esquerda, mesa de madeira escura.</p>
+  <label for="espuma">Espuma <output id="espumaValor">55%</output></label>
+  <input id="espuma" type="range" min="0" max="100" value="55">
+  <label for="condensacao">Condensação <output id="condensacaoValor">70%</output></label>
+  <input id="condensacao" type="range" min="0" max="100" value="70">
+  <p class="dica">Arraste para girar · rodinha ou pinça para aproximar</p>
+</section>
+<div id="falha">Seu navegador não liberou WebGL, então o copo não pôde ser desenhado.</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Copo de cerveja gelado — WebGL puro, um arquivo só, zero biblioteca.
+   Estratégia: interseções analíticas (frustum, esfera, cápsula, plano)
+   em vez de raymarch pesado. O opaco (mesa, cerveja, espuma) é resolvido
+   primeiro; o vidro entra como camada transparente por cima, com Fresnel,
+   reflexo de ambiente procedural e condensação na parede. Assim a parede
+   do copo continua legível sem esconder o âmbar atrás dela.
+   Todos os smoothstep têm edge0 < edge1 (forma definida em GLSL ES);
+   onde a máscara precisa inverter, usa-se 1.0 - smoothstep(min, max, x).
+   ===================================================================== */
+
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false })
+        || canvas.getContext("experimental-webgl");
+if (!gl) document.getElementById("falha").style.display = "grid";
+
+const VERT = `
+attribute vec2 posicao;
+void main() { gl_Position = vec4(posicao, 0.0, 1.0); }
+`;
+
+const FRAG = `
+precision highp float;
+uniform vec2  uRes;
+uniform float uTempo;
+uniform float uYaw;
+uniform float uPitch;
+uniform float uDist;
+uniform float uEspuma;      /* 0..1, altura e volume do colarinho */
+uniform float uCondensacao; /* 0..1, névoa e gotas na parede      */
+
+const float PI = 3.14159265;
+const vec3 LUZ_JANELA = vec3(-0.55, 0.72, 0.42);  /* janela à esquerda */
+const vec3 LUZ_BAR    = vec3( 0.72, 0.30, 0.35);  /* brilho quente     */
+
+/* ---------- ruído determinístico, sem textura externa ---------- */
+float hash1(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+float hash2(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float hash3(vec3 p) {
+  return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash2(i), hash2(i + vec2(1, 0)), u.x),
+             mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.55;
+  for (int i = 0; i < 5; i++) {
+    v += a * ruido(p);
+    p = p * 2.03 + vec2(17.3, 9.1);
+    a *= 0.52;
+  }
+  return v;
+}
+/* Voronoi com volta em x: a parede do copo fecha sem emenda visível.
+   Devolve F1 em .x e o id da célula em .y. Escala alta = célula fina. */
+vec2 voronoiVolta(vec2 p, float voltaX) {
+  vec2 ip = floor(p), fp = fract(p);
+  float f1 = 8.0, id = 0.0;
+  for (int j = -1; j <= 1; j++)
+  for (int i = -1; i <= 1; i++) {
+    vec2 g = vec2(float(i), float(j));
+    vec2 celula = ip + g;
+    vec2 semente = vec2(hash2(vec2(mod(celula.x, voltaX), celula.y)),
+                        hash2(vec2(mod(celula.x, voltaX) + 41.0, celula.y + 13.0)));
+    vec2 r = g + semente - fp;
+    float d = dot(r, r);
+    if (d < f1) { f1 = d; id = hash2(vec2(mod(celula.x, voltaX), celula.y + 7.0)); }
+  }
+  return vec2(sqrt(f1), id);
+}
+vec2 voronoi(vec2 p) { return voronoiVolta(p, 10000.0); }
+
+/* ---------- ambiente procedural: cards com borda p/ reflexo ---------- */
+vec3 ambiente(vec3 d) {
+  float altura = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.055, 0.038, 0.026), vec3(0.16, 0.11, 0.07),
+                 pow(altura, 1.6));
+  /* card da janela: retângulo claro à esquerda, borda definida */
+  vec3 janela = normalize(vec3(-0.72, 0.42, 0.30));
+  float card = smoothstep(0.86, 0.94, dot(d, janela));
+  cor += vec3(1.15, 1.05, 0.88) * card * 1.9;
+  /* caixilho escuro cruzando o card: é a borda que anda no vidro */
+  float caixilho = smoothstep(0.012, 0.05, abs(d.y - 0.42))
+                 * smoothstep(0.012, 0.05, abs(d.x + 0.72));
+  cor *= mix(0.35, 1.0, caixilho * card + (1.0 - card));
+  /* faixas quentes do bar à direita: luminárias e prateleira */
+  float faixa = smoothstep(0.90, 0.985, dot(d, normalize(vec3(0.78, 0.34, 0.20))));
+  cor += vec3(1.0, 0.55, 0.20) * faixa * 1.25;
+  float faixa2 = smoothstep(0.93, 0.99, dot(d, normalize(vec3(0.55, 0.62, -0.45))));
+  cor += vec3(1.0, 0.68, 0.32) * faixa2 * 0.8;
+  return cor;
+}
+
+/* ---------- PBR enxuto: GGX + Schlick, F0 físico ---------- */
+float fresnelSchlick(float cosT, float f0) {
+  float m = clamp(1.0 - cosT, 0.0, 1.0);
+  return f0 + (1.0 - f0) * pow(m, 5.0);
+}
+vec3 especularGGX(vec3 n, vec3 v, vec3 l, float rugosidade, vec3 f0) {
+  vec3 h = normalize(v + l);
+  float ndv = max(dot(n, v), 0.0);
+  float ndl = max(dot(n, l), 0.0);
+  float ndh = max(dot(n, h), 0.0);
+  float a = max(rugosidade * rugosidade, 0.0016);
+  float a2 = a * a;
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  float D = a2 / (PI * den * den);
+  float k = a * 0.5;
+  float G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+  vec3 F = f0 + (1.0 - f0) * pow(clamp(1.0 - dot(h, v), 0.0, 1.0), 5.0);
+  return D * G * F / max(4.0 * ndv * ndl, 0.001) * ndl;
+}
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               0.0, 1.0);
+}
+
+/* ---------- interseções analíticas ---------- */
+/* Frustum vertical (copo, cerveja, espuma): raio varia linear com y. */
+bool frustum(vec3 ro, vec3 rd, float y0, float y1, float r0, float r1,
+             out float tPerto, out float tLonge, out vec3 normal) {
+  float k = (r1 - r0) / (y1 - y0);
+  float base = r0 - k * y0;
+  float a = dot(rd.xz, rd.xz) - k * k * rd.y * rd.y;
+  float b = 2.0 * (dot(ro.xz, rd.xz) - k * rd.y * (base + k * ro.y));
+  float c = dot(ro.xz, ro.xz) - (base + k * ro.y) * (base + k * ro.y);
+  float disc = b * b - 4.0 * a * c;
+  tPerto = 1e9; tLonge = 1e9; normal = vec3(0.0, 1.0, 0.0);
+  if (disc < 0.0 || abs(a) < 1e-6) return false;
+  float raiz = sqrt(disc);
+  float tA = (-b - raiz) / (2.0 * a);
+  float tB = (-b + raiz) / (2.0 * a);
+  if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
+  /* corta o intervalo infinito do cone pelo trecho [y0, y1] */
+  float tEntra = tA, tSai = tB;
+  if (abs(rd.y) > 1e-6) {
+    float ty0 = (y0 - ro.y) / rd.y;
+    float ty1 = (y1 - ro.y) / rd.y;
+    tEntra = max(tEntra, min(ty0, ty1));
+    tSai = min(tSai, max(ty0, ty1));
+  } else if (ro.y < y0 || ro.y > y1) {
+    return false;
+  }
+  if (tSai < max(tEntra, 0.0)) return false;
+  tPerto = tEntra; tLonge = tSai;
+  vec3 p = ro + rd * tPerto;
+  float r = base + k * p.y;
+  normal = normalize(vec3(p.x, -k * r, p.z));
+  if (abs(p.y - y1) < 0.002 && rd.y < 0.0) normal = vec3(0.0, 1.0, 0.0);
+  if (abs(p.y - y0) < 0.002 && rd.y > 0.0) normal = vec3(0.0, -1.0, 0.0);
+  return tPerto > 0.0;
+}
+bool esfera(vec3 ro, vec3 rd, vec3 centro, float raio, out float t, out vec3 n) {
+  vec3 oc = ro - centro;
+  float b = dot(oc, rd);
+  float c = dot(oc, oc) - raio * raio;
+  float disc = b * b - c;
+  t = 1e9; n = vec3(0.0, 1.0, 0.0);
+  if (disc < 0.0) return false;
+  t = -b - sqrt(disc);
+  if (t < 0.0) return false;
+  n = (ro + rd * t - centro) / raio;
+  return true;
+}
+/* Cápsula vertical: escorrido de espuma descendo pela parede. */
+bool capsula(vec3 ro, vec3 rd, vec3 a, vec3 b, float raio,
+             out float t, out vec3 n) {
+  vec3 ba = b - a, oa = ro - a;
+  float baba = dot(ba, ba);
+  float bard = dot(ba, rd);
+  float baoa = dot(ba, oa);
+  float rdoa = dot(rd, oa);
+  float oaoa = dot(oa, oa);
+  float A = baba - bard * bard;
+  float B = baba * rdoa - baoa * bard;
+  float C = baba * oaoa - baoa * baoa - raio * raio * baba;
+  float h = B * B - A * C;
+  t = 1e9; n = vec3(0.0, 1.0, 0.0);
+  if (h < 0.0 || A < 1e-6) return false;
+  t = (-B - sqrt(h)) / A;
+  float y = baoa + t * bard;
+  if (y > 0.0 && y < baba && t > 0.0) {
+    n = (oa + rd * t - ba * y / baba) / raio;
+    return true;
+  }
+  vec3 centro = (y <= 0.0) ? a : b;
+  return esfera(ro, rd, centro, raio, t, n);
+}
+
+/* ---------- fundo de bar desfocado, com contraste ---------- */
+vec3 fundoBar(vec3 rd) {
+  float az = atan(rd.x, -rd.z);
+  float el = rd.y;
+  vec3 cor = mix(vec3(0.028, 0.019, 0.013), vec3(0.085, 0.055, 0.033),
+                 smoothstep(-0.25, 0.75, el));
+  /* prateleiras: faixas horizontais suaves com garrafas como manchas */
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i);
+    float prateleiraY = 0.16 + fi * 0.30;
+    float faixa = 1.0 - smoothstep(0.015, 0.09, abs(el - prateleiraY));
+    cor = mix(cor, vec3(0.11, 0.07, 0.04), faixa * 0.7);
+    float garrafas = ruido(vec2(az * 9.0 + fi * 31.0, fi * 7.0));
+    float vulto = smoothstep(0.55, 0.85, garrafas)
+                * (1.0 - smoothstep(0.02, 0.16, abs(el - prateleiraY - 0.11)));
+    cor += vec3(0.10, 0.07, 0.035) * vulto;
+    float rotulo = smoothstep(0.78, 0.95, ruido(vec2(az * 14.0 + fi * 57.0, 3.0)))
+                 * (1.0 - smoothstep(0.01, 0.07, abs(el - prateleiraY - 0.09)));
+    cor += vec3(0.16, 0.11, 0.05) * rotulo;
+  }
+  /* bokeh quente: discos macios, nunca brancos estourados */
+  for (int i = 0; i < 14; i++) {
+    float fi = float(i);
+    vec2 centro = vec2(hash1(fi * 3.7) * 2.4 - 1.2, hash1(fi * 9.3) * 0.85 - 0.05);
+    float d = length(vec2(az, el) - centro);
+    float raio = 0.028 + hash1(fi * 5.1) * 0.055;
+    float disco = 1.0 - smoothstep(raio * 0.55, raio, d);
+    cor += vec3(0.85, 0.48, 0.18) * disco * (0.05 + hash1(fi * 7.9) * 0.09);
+  }
+  /* clarão da janela à esquerda, contido: separa a silhueta do copo */
+  float janela = pow(max(dot(rd, normalize(vec3(-0.78, 0.38, -0.25))), 0.0), 6.0);
+  cor += vec3(0.55, 0.48, 0.36) * janela * 0.38;
+  return cor;
+}
+
+/* ---------- mesa de madeira escura: veio quebrado, sem listra lavada ---------- */
+vec3 madeira(vec3 p, vec3 v, out float rugosidade) {
+  vec2 q = p.xz;
+  /* veio alongado em x, torcido por fbm: anel irregular, não régua */
+  float torcao = fbm(q * vec2(0.35, 1.1)) * 4.2
+               + fbm(q * vec2(0.10, 0.4) + 7.0) * 2.2;
+  float veio = 0.5 + 0.5 * sin((q.y * 2.3 + torcao) * 6.2831);
+  veio = pow(veio, 1.7);
+  float fibra = fbm(vec2(q.x * 2.2, q.y * 42.0));       /* fibra fina */
+  float poro = ruido(q * vec2(90.0, 160.0));            /* poro aberto */
+  vec3 escura = vec3(0.052, 0.030, 0.017);
+  vec3 clara  = vec3(0.155, 0.095, 0.052);
+  vec3 albedo = mix(escura, clara, veio * 0.45 + fibra * 0.45);
+  albedo *= 0.82 + poro * 0.30;
+  /* nós: dois centros fixos com anéis concêntricos deformados */
+  for (int i = 0; i < 2; i++) {
+    vec2 no = (i == 0) ? vec2(-1.85, 0.85) : vec2(2.3, -0.7);
+    float d = length((q - no) * vec2(1.0, 1.7));
+    float anel = 0.5 + 0.5 * sin(d * 34.0 - fbm(q * 3.0) * 5.0);
+    float mascara = 1.0 - smoothstep(0.05, 0.42, d);
+    albedo = mix(albedo, vec3(0.07, 0.04, 0.022) * (0.7 + anel * 0.7),
+                 mascara * 0.8);
+  }
+  /* emenda de tábua: linha rara e macia, não grade regular */
+  float emenda = 1.0 - smoothstep(0.0, 0.025,
+                     abs(fract(q.y / 1.35 + 0.5) - 0.5) * 1.35);
+  albedo *= 1.0 - emenda * 0.38;
+  /* desgaste: roughness varia com veio, fibra e mancha de uso */
+  float mancha = fbm(q * 0.8 + 3.0);
+  rugosidade = clamp(0.34 + veio * 0.30 + fibra * 0.18 + mancha * 0.22
+                     - emenda * 0.05, 0.28, 0.92);
+  /* anel úmido onde o copo sua sobre a mesa */
+  float rBase = length(q);
+  float anelUmido = (1.0 - smoothstep(0.62, 0.78, rBase))
+                  * smoothstep(0.40, 0.60, rBase);
+  albedo *= 1.0 - anelUmido * 0.35;
+  rugosidade = mix(rugosidade, 0.16, anelUmido * 0.8);
+  return albedo;
+}
+vec3 sombrearMesa(vec3 p, vec3 rd) {
+  vec3 n = vec3(0.0, 1.0, 0.0);
+  vec3 v = -rd;
+  float rugosidade;
+  vec3 albedo = madeira(p, v, rugosidade);
+  vec3 l = normalize(LUZ_JANELA);
+  float ndl = max(dot(n, l), 0.0);
+  vec3 cor = albedo * (0.14 + ndl * 1.05) * vec3(1.05, 0.97, 0.86);
+  cor += albedo * max(dot(n, normalize(LUZ_BAR)), 0.0) * vec3(0.55, 0.30, 0.13);
+  cor += especularGGX(n, v, l, rugosidade, vec3(0.04)) * vec3(1.1, 1.0, 0.88) * 1.4;
+  cor += ambiente(reflect(rd, n)) * fresnelSchlick(max(dot(n, v), 0.0), 0.04)
+       * (1.0 - rugosidade) * 0.55;
+  /* sombra de contato: núcleo duro deslocado p/ longe da janela + penumbra */
+  vec2 sombraC = vec2(0.42, 0.16);
+  vec2 sp = (p.xz - sombraC) / vec2(1.18, 0.78);
+  float dSombra = length(sp);
+  float penumbra = 1.0 - smoothstep(0.55, 1.25, dSombra);
+  float nucleo = 1.0 - smoothstep(0.30, 0.72, dSombra);
+  float aoBase = 1.0 - smoothstep(0.58, 0.92, length(p.xz));
+  cor *= 1.0 - penumbra * 0.50 - nucleo * 0.45;
+  cor *= 1.0 - aoBase * 0.45;
+  /* cáustica âmbar: luz atravessa a cerveja e pousa à direita da base */
+  vec2 cp = (p.xz - vec2(0.95, 0.30)) / vec2(0.85, 0.5);
+  float caustica = (1.0 - smoothstep(0.15, 1.0, length(cp)))
+                 * (0.45 + fbm(p.xz * vec2(6.0, 11.0) + uTempo * 0.05) * 0.9);
+  cor += vec3(0.85, 0.42, 0.10) * caustica * 0.16 * (1.0 - nucleo);
+  return cor;
+}
+
+/* ---------- espuma: cúpula baixa de esferas celulares finas ---------- */
+vec3 sombrearEspuma(vec3 p, vec3 n, vec3 rd, float tinta) {
+  vec3 v = -rd;
+  /* célula fina na superfície: contraste baixo, nada de craquelé gigante */
+  vec2 uv = (abs(n.y) > 0.55) ? p.xz * 34.0 : vec2(atan(p.z, p.x) * 11.0, p.y * 34.0);
+  vec2 cel = voronoi(uv);
+  float parede = smoothstep(0.02, 0.30, cel.x);
+  float estourada = step(0.86, cel.y) * (1.0 - smoothstep(0.0, 0.16, cel.x));
+  vec3 creme = mix(vec3(0.86, 0.73, 0.53), vec3(1.0, 0.92, 0.76), tinta);
+  creme *= 0.78 + parede * 0.30;
+  creme *= 0.82 + smoothstep(1.55, 1.95, p.y) * 0.28;
+  creme = mix(creme, vec3(0.55, 0.42, 0.26), estourada * 0.55);
+  /* wrap lighting: subsurface falso, espuma translúcida contra a janela */
+  vec3 l = normalize(LUZ_JANELA);
+  float wrap = clamp((dot(n, l) + 0.65) / 1.65, 0.0, 1.0);
+  vec3 cor = creme * (0.16 + wrap * wrap * 0.92) * vec3(1.06, 0.99, 0.88);
+  float contra = pow(clamp(dot(rd, -l) * 0.5 + 0.5, 0.0, 1.0), 3.0);
+  cor += creme * contra * 0.35 * vec3(1.0, 0.82, 0.55);
+  cor += creme * max(dot(n, normalize(LUZ_BAR)), 0.0) * vec3(0.4, 0.22, 0.1);
+  cor += especularGGX(n, v, l, 0.55, vec3(0.03)) * 0.35;
+  return cor;
+}
+
+/* ---------- cerveja âmbar: absorção Beer-Lambert + bolhas subindo ---------- */
+vec3 sombrearCerveja(vec3 ro, vec3 rd, float tPerto, float tLonge, vec3 n) {
+  vec3 p = ro + rd * tPerto;
+  float caminho = max(tLonge - tPerto, 0.0);
+  /* sigma por canal: azul morre rápido, vermelho atravessa -> âmbar */
+  vec3 sigma = vec3(0.65, 1.70, 4.00);
+  vec3 transmissao = exp(-sigma * caminho);
+  vec3 atras = mix(vec3(0.36, 0.16, 0.04), vec3(0.88, 0.47, 0.11),
+                   clamp(p.y / 1.7, 0.0, 1.0));
+  vec3 cor = atras * transmissao * 1.55;
+  /* espalhamento interno: centro denso vira laranja escuro, não rosa */
+  cor += vec3(0.26, 0.12, 0.03) * (1.0 - transmissao.g)
+       * (0.45 + smoothstep(0.1, 1.7, p.y) * 0.55);
+  /* contraluz da janela atravessando o líquido */
+  float contra = pow(clamp(dot(rd, normalize(vec3(0.55, -0.25, -0.42))) * 0.5 + 0.5,
+                           0.0, 1.0), 2.5);
+  cor += vec3(0.95, 0.52, 0.14) * contra * transmissao * 0.65;
+  /* gradiente vertical: fundo mais escuro e denso, topo dourado */
+  cor *= 0.58 + smoothstep(0.10, 1.65, p.y) * 0.55;
+  /* bolhas: esferas analíticas dentro do volume, crescem ao subir */
+  float melhorBolha = 1e9;
+  vec3 brilhoBolha = vec3(0.0);
+  for (int i = 0; i < 44; i++) {
+    float fi = float(i);
+    float semente = hash1(fi * 1.37);
+    float subida = fract(semente + uTempo * (0.05 + hash1(fi * 2.9) * 0.075));
+    float y = 0.24 + subida * 1.28;
+    float ang = hash1(fi * 4.3) * 6.2831 + sin(uTempo * 1.6 + fi) * 0.05;
+    float raioColuna = sqrt(hash1(fi * 6.1)) * 0.50;
+    vec3 centro = vec3(cos(ang) * raioColuna
+                       + sin(uTempo * 2.2 + fi * 1.7) * 0.012 * subida,
+                       y, sin(ang) * raioColuna);
+    float raio = 0.004 + subida * 0.009 + hash1(fi * 8.7) * 0.003;
+    float t; vec3 nb;
+    if (esfera(ro, rd, centro, raio, t, nb)
+        && t > tPerto && t < tLonge && t < melhorBolha) {
+      melhorBolha = t;
+      float aro = fresnelSchlick(max(dot(nb, -rd), 0.0), 0.02);
+      float ponto = pow(max(dot(nb, normalize(LUZ_JANELA)), 0.0), 6.0);
+      brilhoBolha = vec3(1.0, 0.85, 0.55) * (aro * 0.55 + ponto * 0.35);
+    }
+  }
+  cor += brilhoBolha * (0.22 + transmissao.g * 0.55);
+  /* menisco: linha clara onde o líquido encontra a parede, no topo */
+  float menisco = smoothstep(1.58, 1.665, p.y);
+  cor += vec3(1.0, 0.78, 0.42) * menisco * 0.28;
+  /* reflexo especular contido na superfície frontal do líquido */
+  cor += especularGGX(n, -rd, normalize(LUZ_JANELA), 0.12, vec3(0.02)) * 0.5;
+  return cor;
+}
+
+/* ---------- condensação na parede do vidro ---------- */
+float aceleraGota(float c) { return c * c * (3.0 - 2.0 * c) * 0.6 + c * 0.4; }
+vec3 condensacao(vec3 p, vec3 n, vec3 rd, vec3 corAtras, float fresnel) {
+  float theta = atan(p.z, p.x);
+  float volta = 64.0;
+  vec2 uv = vec2(theta / 6.2831 * volta, p.y * 22.0);
+  float faixa = smoothstep(0.10, 0.45, p.y) * (1.0 - smoothstep(1.72, 1.92, p.y));
+  float intensidade = uCondensacao * faixa;
+  if (intensidade < 0.01) return corAtras;
+  /* névoa em manchas: onde o vapor pegou, o vidro embaça */
+  float mancha = fbm(vec2(theta * 2.6, p.y * 2.2) + 4.0);
+  float nevoa = smoothstep(0.32, 0.78, mancha) * intensidade;
+  /* microgotas: célula fina, lente com ponto de luz deslocado */
+  vec2 cel = voronoiVolta(uv, volta);
+  float gota = 1.0 - smoothstep(0.10, 0.42, cel.x);
+  float gotaGrande = step(0.82, cel.y) * (1.0 - smoothstep(0.05, 0.55, cel.x));
+  /* gotas que descem e limpam o rastro atrás de si */
+  float rastro = 0.0, bead = 0.0;
+  for (int i = 0; i < 7; i++) {
+    float fi = float(i);
+    float coluna = hash1(fi * 11.3) * 6.2831;
+    float dTheta = abs(mod(theta - coluna + PI, 6.2831) - PI);
+    float ciclo = fract(hash1(fi * 5.9) + uTempo * (0.018 + hash1(fi * 3.1) * 0.02));
+    float yGota = 1.78 - ciclo * aceleraGota(ciclo) * 1.45;
+    float largura = 0.030 + hash1(fi * 7.7) * 0.018;
+    float naColuna = 1.0 - smoothstep(largura * 0.5, largura, dTheta);
+    float acima = smoothstep(yGota, yGota + 0.06, p.y)
+                * (1.0 - smoothstep(yGota + 0.55, yGota + 0.95, p.y));
+    rastro = max(rastro, naColuna * acima);
+    float dBead = length(vec2(dTheta * 0.72, p.y - yGota));
+    bead = max(bead, 1.0 - smoothstep(0.012, 0.045, dBead));
+  }
+  nevoa *= 1.0 - rastro * 0.55;
+  vec3 cor = corAtras;
+  /* embacado clareia e dessatura o que está atrás */
+  vec3 embacado = mix(corAtras, vec3(0.52, 0.48, 0.42), 0.48);
+  cor = mix(cor, embacado, nevoa * 0.50);
+  /* gota funciona como lente: escurece a borda, acende o centro */
+  float lente = gota * intensidade;
+  cor *= 1.0 - lente * 0.18;
+  cor += vec3(1.05, 0.98, 0.86) * (lente * lente * 0.13
+       + gotaGrande * intensidade * 0.16 + bead * intensidade * 0.65);
+  cor += ambiente(reflect(rd, n)) * (lente * 0.30 + bead * 0.5) * intensidade;
+  return cor;
+}
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;
+  /* câmera orbital: alvo no meio do copo, protagonista grande e centrado */
+  vec3 alvo = vec3(0.0, 0.98, 0.0);
+  float cp = cos(uPitch), sp = sin(uPitch);
+  vec3 ro = alvo + uDist * vec3(sin(uYaw) * cp, sp, cos(uYaw) * cp);
+  vec3 frente = normalize(alvo - ro);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 rd = normalize(frente * 1.55 + uv.x * direita + uv.y * cima);
+
+  float nivelCerveja = 1.66;
+  float topoEspuma = nivelCerveja + 0.05 + uEspuma * 0.22;
+
+  /* ----- opaco: fundo, mesa, cerveja, espuma ----- */
+  vec3 cor = fundoBar(rd);
+  float tOpaco = 1e9;
+
+  if (rd.y < -0.001) {
+    float tMesa = -ro.y / rd.y;
+    if (tMesa > 0.0 && tMesa < tOpaco) {
+      vec3 p = ro + rd * tMesa;
+      vec3 corMesa = sombrearMesa(p, rd);
+      float neblina = 1.0 - exp(-tMesa * 0.11);
+      cor = mix(corMesa, cor, clamp(neblina, 0.0, 0.93));
+      tOpaco = tMesa;
+    }
+  }
+
+  float tCerveja, tCervejaLonge; vec3 nCerveja;
+  if (frustum(ro, rd, 0.20, nivelCerveja, 0.575, 0.695,
+              tCerveja, tCervejaLonge, nCerveja) && tCerveja < tOpaco) {
+    cor = sombrearCerveja(ro, rd, tCerveja, tCervejaLonge, nCerveja);
+    tOpaco = tCerveja;
+  }
+
+  /* corpo da espuma: cilindro baixo, sem cúpula alta de cérebro */
+  float tEspuma, tEspumaLonge; vec3 nEspuma;
+  if (frustum(ro, rd, nivelCerveja - 0.04, topoEspuma, 0.685, 0.70,
+              tEspuma, tEspumaLonge, nEspuma) && tEspuma < tOpaco) {
+    vec3 p = ro + rd * tEspuma;
+    cor = sombrearEspuma(p, nEspuma, rd, 0.45);
+    tOpaco = tEspuma;
+  }
+  /* bolhas da espuma: muitas esferas pequenas e irregulares no topo
+     e na faixa lateral — célula fina de verdade, tamanhos variados */
+  float tBound; vec3 nBound;
+  bool pertoEspuma = esfera(ro, rd, vec3(0.0, topoEspuma - 0.05, 0.0), 0.92,
+                            tBound, nBound);
+  for (int i = 0; i < 96; i++) {
+    if (!pertoEspuma) break;
+    float fi = float(i);
+    float s1 = hash1(fi * 1.91), s2 = hash1(fi * 3.47), s3 = hash1(fi * 5.83);
+    vec3 centro; float raio;
+    if (i < 68) {           /* calota do topo, quase plana */
+      float ang = s1 * 6.2831;
+      float rr = sqrt(s2) * 0.60;
+      raio = 0.024 + s3 * 0.058;
+      float dome = (1.0 - rr * rr / 0.49) * (0.04 + uEspuma * 0.09);
+      centro = vec3(cos(ang) * rr, topoEspuma - raio * 0.42 + dome,
+                    sin(ang) * rr);
+    } else {                /* faixa lateral encostada na parede interna */
+      float ang = s1 * 6.2831;
+      raio = 0.028 + s3 * 0.05;
+      centro = vec3(cos(ang) * (0.685 - raio * 0.35),
+                    topoEspuma - 0.02 - s2 * 0.16,
+                    sin(ang) * (0.685 - raio * 0.35));
+    }
+    float t; vec3 n;
+    if (esfera(ro, rd, centro, raio, t, n) && t < tOpaco) {
+      cor = sombrearEspuma(ro + rd * t, n, rd, s3);
+      tOpaco = t;
+    }
+  }
+  /* escorridos: cápsulas finas descendo por fora, a partir da borda */
+  for (int i = 0; i < 5; i++) {
+    float fi = float(i);
+    float ang = 0.15 + fi * 1.28 + hash1(fi * 9.1) * 0.45;
+    float comprimento = (0.18 + hash1(fi * 4.9) * 0.42) * (0.35 + uEspuma);
+    vec3 dir = vec3(cos(ang), 0.0, sin(ang));
+    vec3 a = dir * 0.740 + vec3(0.0, 1.845, 0.0);
+    vec3 b = dir * 0.720 + vec3(0.0, 1.845 - comprimento, 0.0);
+    float t; vec3 n;
+    if (capsula(ro, rd, a, b, 0.026 + hash1(fi * 6.3) * 0.014, t, n)
+        && t < tOpaco) {
+      cor = sombrearEspuma(ro + rd * t, n, rd, 0.7);
+      tOpaco = t;
+    }
+  }
+
+  /* ----- vidro: camada transparente legível sobre o opaco ----- */
+  float tVidro, tVidroLonge; vec3 nVidro;
+  bool bateuVidro = frustum(ro, rd, 0.03, 1.92, 0.635, 0.760,
+                            tVidro, tVidroLonge, nVidro);
+  if (bateuVidro && tVidro < tOpaco) {
+    vec3 p = ro + rd * tVidro;
+    vec3 v = -rd;
+    float cosT = max(dot(nVidro, v), 0.0);
+    float fresnel = fresnelSchlick(cosT, 0.04);
+    /* reflexo do ambiente com card de janela: a faixa vertical que
+       desenha a parede do copo mesmo onde o fundo é escuro */
+    vec3 reflexo = ambiente(reflect(rd, nVidro));
+    float alfa = clamp(0.10 + fresnel * 0.85, 0.0, 0.92);
+    /* base grossa: vidro esverdeado denso perto do fundo */
+    float baseGrossa = 1.0 - smoothstep(0.05, 0.30, p.y);
+    vec3 tintaVidro = mix(vec3(0.92, 0.97, 0.94), vec3(0.45, 0.62, 0.52),
+                          baseGrossa * 0.8);
+    vec3 corVidro = cor * tintaVidro + reflexo * (0.10 + fresnel * 1.20);
+    corVidro += especularGGX(nVidro, v, normalize(LUZ_JANELA), 0.06,
+                             vec3(0.04)) * 1.6;
+    corVidro += especularGGX(nVidro, v, normalize(LUZ_BAR), 0.10,
+                             vec3(0.04)) * vec3(1.0, 0.6, 0.3) * 0.8;
+    /* lacing: rendado de espuma grudado na parede acima do líquido */
+    float faixaLace = smoothstep(1.68, 1.76, p.y)
+                    * (1.0 - smoothstep(1.84, 1.92, p.y));
+    vec2 celLace = voronoiVolta(vec2(atan(p.z, p.x) / 6.2831 * 60.0, p.y * 34.0), 60.0);
+    float lace = faixaLace * smoothstep(0.55, 0.85, celLace.y)
+               * (1.0 - smoothstep(0.10, 0.45, celLace.x)) * uEspuma;
+    corVidro = mix(corVidro, vec3(0.92, 0.83, 0.64), lace * 0.75);
+    cor = mix(cor, corVidro, alfa);
+    cor = condensacao(p, nVidro, rd, cor, fresnel);
+  }
+  /* parede interna: segunda superfície faint, dá espessura ao vidro */
+  float tInterna, tInternaLonge; vec3 nInterna;
+  if (frustum(ro, rd, 0.20, 1.90, 0.585, 0.705, tInterna, tInternaLonge, nInterna)
+      && tInterna < tOpaco && (!bateuVidro || tInterna > tVidro)) {
+    vec3 p = ro + rd * tInterna;
+    float fresnel = fresnelSchlick(max(dot(nInterna, -rd), 0.0), 0.04);
+    cor += ambiente(reflect(rd, nInterna)) * fresnel * 0.35;
+    cor += vec3(0.9, 0.95, 0.9) * pow(fresnel, 2.0) * 0.18;
+  }
+  /* borda do copo: anel fino bem aceso, é o que fecha a silhueta */
+  float tBorda, tBordaLonge; vec3 nBorda;
+  if (frustum(ro, rd, 1.90, 1.965, 0.752, 0.762, tBorda, tBordaLonge, nBorda)
+      && tBorda < tOpaco + 0.02) {
+    vec3 p = ro + rd * tBorda;
+    float fresnel = fresnelSchlick(max(dot(nBorda, -rd), 0.0), 0.04);
+    vec3 corBorda = ambiente(reflect(rd, nBorda)) * (0.5 + fresnel * 1.6)
+                  + especularGGX(nBorda, -rd, normalize(LUZ_JANELA), 0.05,
+                                 vec3(0.04)) * 2.0;
+    cor = mix(cor, corBorda, clamp(0.35 + fresnel * 0.8, 0.0, 0.95));
+  }
+  /* fundo grosso assentado: disco de vidro com reflexo e sombra própria */
+  float tFundo, tFundoLonge; vec3 nFundo;
+  if (frustum(ro, rd, 0.0, 0.12, 0.60, 0.64, tFundo, tFundoLonge, nFundo)
+      && tFundo < tOpaco) {
+    vec3 p = ro + rd * tFundo;
+    float fresnel = fresnelSchlick(max(dot(nFundo, -rd), 0.0), 0.04);
+    vec3 corFundo = mix(cor, vec3(0.10, 0.16, 0.13), 0.5)
+                  + ambiente(reflect(rd, nFundo)) * (0.3 + fresnel);
+    cor = mix(cor, corFundo, clamp(0.45 + fresnel * 0.6, 0.0, 0.92));
+  }
+
+  /* vinheta discreta + ACES + gamma: contraste de foto, sem estourar */
+  float vinheta = 1.0 - smoothstep(0.55, 1.45, length(uv)) * 0.32;
+  cor *= vinheta * 1.18;
+  cor = aces(cor);
+  cor = pow(cor, vec3(0.4545));
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+function compilar(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(shader));
+    document.getElementById("falha").style.display = "grid";
+  }
+  return shader;
+}
+
+let programa = null;
+const uniformes = {};
+if (gl) {
+  programa = gl.createProgram();
+  gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  gl.useProgram(programa);
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const posicao = gl.getAttribLocation(programa, "posicao");
+  gl.enableVertexAttribArray(posicao);
+  gl.vertexAttribPointer(posicao, 2, gl.FLOAT, false, 0, 0);
+  for (const nome of ["uRes", "uTempo", "uYaw", "uPitch", "uDist",
+                      "uEspuma", "uCondensacao"]) {
+    uniformes[nome] = gl.getUniformLocation(programa, nome);
+  }
+}
+
+/* ---------- estado, órbita e controles ---------- */
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const estado = {
+  yaw: -0.42, pitch: 0.13, dist: 3.45,
+  yawAlvo: -0.42, pitchAlvo: 0.13, distAlvo: 3.45,
+  espuma: 0.55, condensacao: 0.70,
+  arrastando: false, ultimoToque: -10
+};
+const ponteiros = new Map();
+let distanciaPinca = 0;
+
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  estado.arrastando = true;
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!ponteiros.has(e.pointerId)) return;
+  const anterior = ponteiros.get(e.pointerId);
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  estado.ultimoToque = performance.now() / 1000;
+  if (ponteiros.size === 1) {
+    estado.yawAlvo -= (e.clientX - anterior.x) * 0.0055;
+    estado.pitchAlvo += (e.clientY - anterior.y) * 0.004;
+    estado.pitchAlvo = Math.max(-0.12, Math.min(0.85, estado.pitchAlvo));
+  } else if (ponteiros.size === 2) {
+    const [a, b] = [...ponteiros.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (distanciaPinca > 0) {
+      estado.distAlvo = Math.max(2.7, Math.min(6.5,
+        estado.distAlvo * distanciaPinca / d));
+    }
+    distanciaPinca = d;
+  }
+});
+function soltar(e) {
+  ponteiros.delete(e.pointerId);
+  if (ponteiros.size < 2) distanciaPinca = 0;
+  if (ponteiros.size === 0) estado.arrastando = false;
+}
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  estado.ultimoToque = performance.now() / 1000;
+  estado.distAlvo = Math.max(2.7, Math.min(6.5,
+    estado.distAlvo * Math.exp(e.deltaY * 0.0011)));
+}, { passive: false });
+
+function ligarSlider(id, saida, chave) {
+  const input = document.getElementById(id);
+  const output = document.getElementById(saida);
+  input.addEventListener("input", () => {
+    estado[chave] = input.value / 100;
+    output.textContent = input.value + "%";
+  });
+}
+ligarSlider("espuma", "espumaValor", "espuma");
+ligarSlider("condensacao", "condensacaoValor", "condensacao");
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", redimensionar);
+redimensionar();
+
+let inicio = performance.now();
+let tempoAcumulado = 0;
+let ultimoQuadro = inicio;
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (!gl || document.hidden) { ultimoQuadro = agora; return; }
+  const dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  if (!reduzMovimento) tempoAcumulado += dt;
+  const ocioso = agora / 1000 - estado.ultimoToque > 3.5;
+  if (!estado.arrastando && ocioso && !reduzMovimento) {
+    estado.yawAlvo += dt * 0.07; /* giro lento de vitrine */
+  }
+  const suavizar = 1 - Math.exp(-dt * 7);
+  estado.yaw += (estado.yawAlvo - estado.yaw) * suavizar;
+  estado.pitch += (estado.pitchAlvo - estado.pitch) * suavizar;
+  estado.dist += (estado.distAlvo - estado.dist) * suavizar;
+
+  gl.uniform2f(uniformes.uRes, canvas.width, canvas.height);
+  gl.uniform1f(uniformes.uTempo, tempoAcumulado);
+  gl.uniform1f(uniformes.uYaw, estado.yaw);
+  gl.uniform1f(uniformes.uPitch, estado.pitch);
+  gl.uniform1f(uniformes.uDist, estado.dist);
+  gl.uniform1f(uniformes.uEspuma, estado.espuma);
+  gl.uniform1f(uniformes.uCondensacao, estado.condensacao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

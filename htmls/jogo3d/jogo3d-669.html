@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Jet Ski no Lago Vulcânico</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#1a2b33;font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;top:0;left:0;right:0;z-index:5;display:flex;gap:8px;flex-wrap:wrap;padding:8px;background:#14232b;color:#f4f1e6;border-bottom:3px solid #e86a17}
+.stat{background:#223845;border:1px solid #3d5a68;border-radius:8px;padding:5px 10px;font-size:13px;line-height:1.25;min-width:86px}
+.stat b{display:block;font-size:17px;color:#ffd166}
+#msg{position:fixed;left:50%;top:22%;transform:translateX(-50%);z-index:6;background:#14232b;color:#f4f1e6;border:3px solid #e86a17;border-radius:14px;padding:18px 22px;text-align:center;max-width:min(92vw,460px);display:none}
+#msg h1{font-size:26px;margin-bottom:8px;color:#ffd166}
+#msg p{font-size:15px;line-height:1.45;margin-bottom:12px}
+#restartBtn{background:#e86a17;color:#fff;border:0;border-radius:9px;padding:11px 20px;font-size:16px;font-weight:700;cursor:pointer}
+#touch{position:fixed;left:0;right:0;bottom:0;z-index:5;display:flex;justify-content:space-between;padding:10px;pointer-events:none}
+.pad{display:flex;gap:10px;pointer-events:auto}
+.tbtn{width:64px;height:64px;border-radius:14px;border:2px solid #3d5a68;background:#14232b;color:#f4f1e6;font-size:24px;font-weight:800;touch-action:none;user-select:none;-webkit-user-select:none}
+.tbtn.on{background:#e86a17}
+@media(max-width:640px){.stat{min-width:70px;font-size:11px;padding:4px 7px}.stat b{font-size:15px}.tbtn{width:56px;height:56px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="hud">
+  <div class="stat">Velocidade<b id="hudSpeed">0 km/h</b></div>
+  <div class="stat">Portão<b id="hudGate">0/8</b></div>
+  <div class="stat">Tempo<b id="hudTime">50s</b></div>
+  <div class="stat">Casco<b id="hudHull">100%</b></div>
+  <div class="stat">Turbo termal<b id="hudBoost">0%</b></div>
+  <div class="stat">Comandos<b style="font-size:13px;color:#f4f1e6">W acelerar · A/D virar · S frear · Espaço turbo · R reiniciar</b></div>
+</div>
+<div id="msg"><h1 id="msgTitle">Jet Ski Vulcânico</h1><p id="msgText"></p><button id="restartBtn">Jogar de novo (R)</button></div>
+<div id="touch">
+  <div class="pad"><button class="tbtn" id="btnLeft" aria-label="Esquerda">◀</button><button class="tbtn" id="btnRight" aria-label="Direita">▶</button></div>
+  <div class="pad"><button class="tbtn" id="btnBrake" aria-label="Frear">▼</button><button class="tbtn" id="btnGas" aria-label="Acelerar">▲</button></div>
+</div>
+<script>
+"use strict";
+// ---------- utilidades e ruído ----------
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t);};
+let seed=669123;
+const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+function hash2(x,z){const s=Math.sin(x*127.1+z*311.7)*43758.5453;return s-Math.floor(s);}
+function noise2(x,z){
+  const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+  const u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+  return lerp(lerp(hash2(xi,zi),hash2(xi+1,zi),u),lerp(hash2(xi,zi+1),hash2(xi+1,zi+1),u),v)*2-1;
+}
+function fbm(x,z){
+  let a=0,amp=0.55,f=1;
+  for(let i=0;i<5;i++){a+=amp*noise2(x*f,z*f);f*=2.13;amp*=0.52;}
+  return a;
+}
+// Lago em canal reto rumo a -Z; margens vulcânicas sobem dos dois lados.
+function terrainH(x,z){
+  const side=smooth(26,78,Math.abs(x));
+  let h=-3.2+side*(16+13*Math.max(0,fbm(x*0.016+9,z*0.016))+7*fbm(x*0.05,z*0.05));
+  h+=smooth(70,150,Math.abs(x))*34;                       // cones laterais distantes
+  h+=smooth(-330,-390,z)*26+smooth(55,110,z)*20;          // fundo da cratera e atrás da largada
+  h+=side*2.2*fbm(x*0.16,z*0.16);
+  return h;
+}
+function biomeColor(x,z,h,slope){
+  let c;
+  if(h<0.4)c=[0.23,0.20,0.18];                            // basalto molhado
+  else if(h<2.2)c=[0.45,0.38,0.30];                       // areia vulcânica
+  else if(slope>0.55)c=[0.30,0.27,0.26];                  // rocha íngreme
+  else if(h>20)c=[0.55,0.52,0.50];                        // cinza clara no alto
+  else c=[0.28,0.42,0.24];                                // capim de encosta
+  const sulfur=Math.max(0,fbm(x*0.09+40,z*0.09-17)-0.35)*1.6*(h<7?1:0);
+  c=[lerp(c[0],0.85,sulfur),lerp(c[1],0.68,sulfur),lerp(c[2],0.16,sulfur)];
+  const v=0.92+0.16*hash2(Math.floor(x*2),Math.floor(z*2));
+  return [c[0]*v,c[1]*v,c[2]*v];
+}
+// ---------- matrizes ----------
+function perspective(fov,asp,n,f){const t=1/Math.tan(fov/2),d=1/(n-f);return [t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)*d,-1, 0,0,2*f*n*d,0];}
+function lookAt(e,c,up){
+  let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];let l=Math.hypot(zx,zy,zz);zx/=l;zy/=l;zz/=l;
+  let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+  const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+  return [xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0, -(xx*e[0]+xy*e[1]+xz*e[2]),-(yx*e[0]+yy*e[1]+yz*e[2]),-(zx*e[0]+zy*e[1]+zz*e[2]),1];
+}
+function mul(a,b){const o=new Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function modelMat(x,y,z,ry,rx,rz,s){
+  const cy=Math.cos(ry),sy=Math.sin(ry),cx=Math.cos(rx),sx=Math.sin(rx),cz=Math.cos(rz),sz=Math.sin(rz);
+  const Y=[cy,0,-sy,0, 0,1,0,0, sy,0,cy,0, 0,0,0,1];
+  const X=[1,0,0,0, 0,cx,sx,0, 0,-sx,cx,0, 0,0,0,1];
+  const Z=[cz,sz,0,0, -sz,cz,0,0, 0,0,1,0, 0,0,0,1];
+  const m=mul(Y,mul(X,Z));
+  m[0]*=s;m[1]*=s;m[2]*=s;m[4]*=s;m[5]*=s;m[6]*=s;m[8]*=s;m[9]*=s;m[10]*=s;
+  m[12]=x;m[13]=y;m[14]=z;return m;
+}
+// ---------- WebGL ----------
+const canvas=document.getElementById("glcanvas");
+const gl=canvas.getContext("webgl",{antialias:true});
+if(!gl){document.getElementById("msgTitle").textContent="WebGL indisponível";document.getElementById("msgText").textContent="Este jogo precisa de WebGL para desenhar o lago vulcânico.";document.getElementById("msg").style.display="block";throw new Error("sem WebGL");}
+const instExt=gl.getExtension("ANGLE_instanced_arrays");
+gl.getExtension("OES_element_index_uint");
+const VS_MAIN=`
+attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;
+uniform mat4 uMVP;uniform mat4 uModel;uniform float uTime;uniform float uMode;uniform vec3 uCam;
+varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;
+void main(){
+  vec3 p=aPos;
+  if(uMode>0.5&&uMode<1.5){p.y+=sin(p.x*0.55+uTime*1.7)*0.09+cos(p.z*0.42-uTime*1.25)*0.09;}
+  vec4 w=uModel*vec4(p,1.0);vWorld=w.xyz;
+  vNor=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*aNor);
+  vCol=aCol;gl_Position=uMVP*vec4(p,1.0);
+}`;
+const FS_MAIN=`
+precision highp float;
+varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;
+uniform vec3 uCam;uniform float uTime;uniform float uMode;uniform float uAlpha;
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+  vec3 n=normalize(vNor);
+  vec3 sunDir=normalize(vec3(-0.42,0.34,-0.72));
+  vec3 viewDir=normalize(uCam-vWorld);
+  float diff=max(dot(n,sunDir),0.0);
+  float hemi=0.38+0.30*max(n.y,0.0);
+  vec3 col=vCol*(hemi+0.95*diff)*vec3(1.06,0.98,0.88);
+  float grain=0.94+0.12*hash(floor(vWorld.xz*3.0)+floor(vWorld.yy*3.0));
+  col*=grain;
+  if(uMode>0.5&&uMode<1.5){
+    vec3 wn=normalize(vec3(sin(vWorld.x*0.8+uTime*1.9)*0.16,1.0,cos(vWorld.z*0.7-uTime*1.5)*0.16));
+    float fres=pow(1.0-max(dot(wn,viewDir),0.0),3.0);
+    col=mix(vec3(0.03,0.34,0.40),vec3(0.55,0.78,0.82),0.25+0.65*fres);
+    float shore=smoothstep(30.0,40.0,abs(vWorld.x));
+    float foam=shore*smoothstep(0.55,0.95,sin(vWorld.z*1.4-uTime*2.2+sin(vWorld.x*2.0))*0.5+0.5);
+    col=mix(col,vec3(0.95),foam*0.75);
+    float spec=pow(max(dot(reflect(-sunDir,wn),viewDir),0.0),90.0);
+    col+=spec*vec3(1.0,0.85,0.6)*0.8;
+  }else{
+    float spec=pow(max(dot(reflect(-sunDir,n),viewDir),0.0),28.0);
+    col+=spec*0.12;
+  }
+  float dist=length(uCam-vWorld);
+  float fog=1.0-exp(-dist*0.0038);
+  col=mix(col,vec3(0.74,0.82,0.86),clamp(fog,0.0,0.85));
+  gl_FragColor=vec4(aces(col*1.12),uAlpha);
+}`;
+const VS_INST=`
+attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;
+attribute vec4 aInst;attribute vec3 aInstCol;
+uniform mat4 uVP;uniform float uTime;
+varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;
+void main(){
+  float rot=fract(sin(dot(aInst.xz,vec2(12.9898,78.233)))*43758.5453)*6.2831;
+  float sway=sin(uTime*1.6+aInst.x*0.35+aInst.z*0.22)*0.05*max(aPos.y,0.0);
+  vec3 p=aPos*aInst.w;p.x+=sway;
+  float c=cos(rot),s=sin(rot);
+  p=vec3(c*p.x+s*p.z,p.y,-s*p.x+c*p.z);
+  vec3 n=vec3(c*aNor.x+s*aNor.z,aNor.y,-s*aNor.x+c*aNor.z);
+  vWorld=p+aInst.xyz;vNor=n;vCol=aCol*aInstCol;
+  gl_Position=uVP*vec4(vWorld,1.0);
+}`;
+const VS_SKY=`
+attribute vec3 aPos;varying vec3 vDir;
+uniform mat4 uVP;uniform vec3 uCam;
+void main(){vDir=aPos;vec4 p=uVP*vec4(uCam+aPos*420.0,1.0);gl_Position=p.xyww;}`;
+const FS_SKY=`
+precision highp float;varying vec3 vDir;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+  vec3 d=normalize(vDir);
+  float t=clamp(d.y,0.0,1.0);
+  vec3 col=mix(vec3(0.86,0.82,0.72),vec3(0.30,0.55,0.78),pow(t,0.55));
+  vec3 sunDir=normalize(vec3(-0.42,0.34,-0.72));
+  float s=max(dot(d,sunDir),0.0);
+  col+=vec3(1.0,0.78,0.45)*(pow(s,350.0)*2.4+pow(s,18.0)*0.35);
+  float cloud=smoothstep(0.75,0.98,sin(d.x*9.0+sin(d.z*7.0)*2.0)*sin(d.z*6.0+1.7))*smoothstep(0.08,0.35,d.y)*0.18;
+  col=mix(col,vec3(1.0),cloud);
+  gl_FragColor=vec4(aces(col*1.05),1.0);
+}`;
+const VS_PTS=`
+attribute vec3 aPos;attribute float aSize;attribute vec3 aCol;
+uniform mat4 uVP;varying vec3 vCol;
+void main(){vCol=aCol;vec4 mv=uVP*vec4(aPos,1.0);gl_Position=mv;
+  gl_PointSize=clamp(aSize*140.0/max(mv.w,1.0),1.0,4.0);}`;
+const FS_PTS=`
+precision highp float;varying vec3 vCol;
+void main(){vec2 q=gl_PointCoord-0.5;if(dot(q,q)>0.25)discard;
+  gl_FragColor=vec4(vCol,0.32);}`;
+function makeProgram(vs,fs){
+  function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+  const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  const loc={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for(let i=0;i<n;i++){const u=gl.getActiveUniform(p,i);loc[u.name]=gl.getUniformLocation(p,u.name);}
+  const at={};const m=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);
+  for(let i=0;i<m;i++){const a=gl.getActiveAttrib(p,i);at[a.name]=gl.getAttribLocation(p,a.name);}
+  return {p,loc,at};
+}
+const progMain=makeProgram(VS_MAIN,FS_MAIN);
+const progInst=makeProgram(VS_INST,FS_MAIN);
+const progSky=makeProgram(VS_SKY,FS_SKY);
+const progPts=makeProgram(VS_PTS,FS_PTS);
+// ---------- construtor de malhas ----------
+function Mesh(){this.pos=[];this.nor=[];this.col=[];this.idx=[];}
+Mesh.prototype.vert=function(x,y,z,nx,ny,nz,c){this.pos.push(x,y,z);this.nor.push(nx,ny,nz);this.col.push(c[0],c[1],c[2]);return this.pos.length/3-1;};
+Mesh.prototype.quad=function(a,b,c,d){
+  const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=d[0]-a[0],vy=d[1]-a[1],vz=d[2]-a[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  const base=this.pos.length/3;
+  [a,b,c,d].forEach(p=>this.vert(p[0],p[1],p[2],nx,ny,nz,p[3]));
+  this.idx.push(base,base+1,base+2,base,base+2,base+3);
+};
+Mesh.prototype.tri=function(a,b,c){
+  const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  const base=this.pos.length/3;
+  [a,b,c].forEach(p=>this.vert(p[0],p[1],p[2],nx,ny,nz,p[3]));
+  this.idx.push(base,base+1,base+2);
+};
+// caixa afunilada/chanfrada: topo menor que a base, rotacionável em Y
+Mesh.prototype.box=function(cx,cy,cz,sx,sy,sz,c,ry,taper){
+  ry=ry||0;taper=(taper===undefined?0.82:taper);
+  const cs=Math.cos(ry),sn=Math.sin(ry);
+  const P=(x,y,z)=>[cx+x*cs+z*sn,cy+y,cz-x*sn+z*cs,c];
+  const hx=sx/2,hz=sz/2,hy=sy/2,tx=hx*taper,tz=hz*taper;
+  const b=[P(-hx,-hy,-hz),P(hx,-hy,-hz),P(hx,-hy,hz),P(-hx,-hy,hz)];
+  const t=[P(-tx,hy,-tz),P(tx,hy,-tz),P(tx,hy,tz),P(-tx,hy,tz)];
+  this.quad(b[3],b[2],b[1],b[0]);this.quad(t[0],t[1],t[2],t[3]);
+  for(let i=0;i<4;i++){const j=(i+1)%4;this.quad(b[i],b[j],t[j],t[i]);}
+};
+Mesh.prototype.cyl=function(cx,cy,cz,r0,r1,h,c,seg,ry){
+  seg=seg||12;ry=ry||0;
+  for(let i=0;i<seg;i++){
+    const a0=ry+i/seg*Math.PI*2,a1=ry+(i+1)/seg*Math.PI*2;
+    const p=(a,r,y)=>[cx+Math.cos(a)*r,cy+y,cz+Math.sin(a)*r,c];
+    this.quad(p(a0,r0,-h/2),p(a1,r0,-h/2),p(a1,r1,h/2),p(a0,r1,h/2));
+    this.tri([cx,cy+h/2,cz,c],p(a0,r1,h/2),p(a1,r1,h/2));
+    this.tri([cx,cy-h/2,cz,c],p(a1,r0,-h/2),p(a0,r0,-h/2));
+  }
+};
+Mesh.prototype.sphere=function(cx,cy,cz,r,c,sy,rough){
+  sy=sy||1;rough=rough||0;const seg=12,rings=8;const grid=[];
+  for(let j=0;j<=rings;j++){
+    grid.push([]);
+    for(let i=0;i<=seg;i++){
+      const th=i/seg*Math.PI*2,ph=j/rings*Math.PI;
+      let rr=r*(1+rough*noise2(Math.cos(th)*2+cx,Math.sin(th)*2+ph*3));
+      const x=cx+Math.sin(ph)*Math.cos(th)*rr,y=cy+Math.cos(ph)*rr*sy,z=cz+Math.sin(ph)*Math.sin(th)*rr;
+      const nx=Math.sin(ph)*Math.cos(th),ny=Math.cos(ph),nz=Math.sin(ph)*Math.sin(th);
+      grid[j].push(this.vert(x,y,z,nx,ny,nz,c));
+    }
+  }
+  for(let j=0;j<rings;j++)for(let i=0;i<seg;i++){
+    const a=grid[j][i],b=grid[j][i+1],d=grid[j+1][i],e=grid[j+1][i+1];
+    this.idx.push(a,d,b,b,d,e);
+  }
+};
+Mesh.prototype.wedge=function(cx,cy,cz,w,len,h,c,dirX){
+  // rampa lateral: sobe do centro do lago para a margem (dirX = lado alto)
+  const x0=cx-dirX*w/2,x1=cx+dirX*w/2,z0=cz-len/2,z1=cz+len/2;
+  const A=[x0,cy,z0,c],B=[x0,cy,z1,c],C=[x1,cy,z1,c],D=[x1,cy,z0,c];
+  const C2=[x1,cy+h,z1,c],D2=[x1,cy+h,z0,c];
+  this.quad(A,B,C2,D2);            // face inclinada jogável
+  this.quad(D,C,C2,D2);            // parede alta
+  this.tri(B,C,C2);this.tri(A,D2,D);
+  this.quad(A,D,C,B);
+};
+function upload(mesh){
+  function buf(data,type){const b=gl.createBuffer();gl.bindBuffer(type,b);
+    gl.bufferData(type,data,gl.STATIC_DRAW);return b;}
+  return {
+    pos:buf(new Float32Array(mesh.pos),gl.ARRAY_BUFFER),
+    nor:buf(new Float32Array(mesh.nor),gl.ARRAY_BUFFER),
+    col:buf(new Float32Array(mesh.col),gl.ARRAY_BUFFER),
+    idx:buf(new Uint32Array(mesh.idx),gl.ELEMENT_ARRAY_BUFFER),
+    count:mesh.idx.length
+  };
+}
+function bindMesh(prog,m){
+  const a=prog.at;
+  function attr(loc,buf,size){if(loc===undefined||loc<0)return;gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);}
+  attr(a.aPos,m.pos,3);attr(a.aNor,m.nor,3);attr(a.aCol,m.col,3);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,m.idx);
+}
+function drawMesh(prog,m,vp,model,mode,alpha,time,cam){
+  gl.useProgram(prog.p);bindMesh(prog,m);
+  gl.uniformMatrix4fv(prog.loc.uMVP,false,mul(vp,model));
+  gl.uniformMatrix4fv(prog.loc.uModel,false,model);
+  gl.uniform1f(prog.loc.uTime,time);gl.uniform1f(prog.loc.uMode,mode);
+  gl.uniform1f(prog.loc.uAlpha,alpha);gl.uniform3fv(prog.loc.uCam,cam);
+  gl.drawElements(gl.TRIANGLES,m.count,gl.UNSIGNED_INT,0);
+}
+// ---------- cenário ----------
+const world=new Mesh();
+(function buildTerrain(){
+  const NX=120,NZ=170,X0=-150,X1=150,Z0=-400,Z1=90;
+  const grid=[];
+  for(let j=0;j<=NZ;j++){
+    grid.push([]);
+    for(let i=0;i<=NX;i++){
+      const x=lerp(X0,X1,i/NX),z=lerp(Z0,Z1,j/NZ),h=terrainH(x,z);
+      const e=1.6,dx=terrainH(x+e,z)-terrainH(x-e,z),dz=terrainH(x,z+e)-terrainH(x,z-e);
+      let nx=-dx/(2*e),ny=1,nz=-dz/(2*e);const l=Math.hypot(nx,ny,nz);nx/=l;ny/=l;nz/=l;
+      const slope=clamp(Math.hypot(dx,dz)/(2*e),0,1.4);
+      grid[j].push(world.vert(x,h,z,nx,ny,nz,biomeColor(x,z,h,slope)));
+    }
+  }
+  for(let j=0;j<NZ;j++)for(let i=0;i<NX;i++){
+    const a=grid[j][i],b=grid[j][i+1],d=grid[j+1][i],e=grid[j+1][i+1];
+    world.idx.push(a,d,b,b,d,e);
+  }
+})();
+const gates=[];
+for(let i=0;i<8;i++)gates.push({x:[0,-9,8,-12,11,-7,6,0][i],z:-38-i*36,w:9});
+const finishZ=-38-8*36;
+const ramps=[{x:-19,z:-92,dir:-1},{x:19,z:-164,dir:1},{x:-19,z:-236,dir:-1},{x:19,z:-300,dir:1}];
+const springs=[{x:-23,z:-64},{x:23,z:-128},{x:-23,z:-200},{x:23,z:-268},{x:-23,z:-332}];
+const rocks=[{x:-15,z:-70,r:2.2},{x:16,z:-118,r:2.6},{x:-17,z:-186,r:2.4},{x:15,z:-252,r:2.2},{x:-14,z:-318,r:2.6}];
+(function buildProps(){
+  const orange=[0.92,0.42,0.09],white=[0.96,0.94,0.90],teal=[0.05,0.55,0.60];
+  gates.forEach((g,i)=>{
+    [-1,1].forEach(s=>{
+      world.cyl(g.x+s*g.w,0.55,g.z,0.85,0.55,1.5,i%2?teal:orange,12);
+      world.cyl(g.x+s*g.w,1.65,g.z,0.30,0.30,0.8,white,8);
+    });
+  });
+  // arco de chegada nas margens, nada no meio da rota
+  [-1,1].forEach(s=>{world.box(s*24,4.5,finishZ,1.4,9,1.4,[0.16,0.16,0.18],0,0.9);});
+  world.box(0,9.4,finishZ,50,1.5,1.2,[0.10,0.10,0.12],0,1);
+  for(let i=0;i<12;i++)world.box(-22+i*4,9.4,finishZ-0.65,2,1.5,0.12,i%2?white:[0.08,0.08,0.08],0,1);
+  ramps.forEach(r=>{
+    world.wedge(r.x,0.05,r.z,11,16,2.6,[0.16,0.45,0.62],r.dir);
+    for(let i=0;i<4;i++)world.box(r.x-r.dir*3.6+i*r.dir*2.4,0.35+i*0.62,r.z,0.7,0.18,15.4,[0.98,0.80,0.15],0,1);
+  });
+  springs.forEach(s=>{
+    world.cyl(s.x,0.12,s.z,5.2,5.2,0.24,[0.85,0.68,0.16],20);
+    world.cyl(s.x,0.30,s.z,3.9,3.9,0.22,[0.35,0.78,0.72],20);
+    for(let i=0;i<7;i++){const a=i/7*Math.PI*2;
+      world.cyl(s.x+Math.cos(a)*4.7,0.55,s.z+Math.sin(a)*4.7,0.5,0.12,1.3,[0.92,0.78,0.25],6);}
+  });
+  rocks.forEach(r=>world.sphere(r.x,0.1,r.z,r.r,[0.24,0.22,0.22],0.75,0.35));
+  // postes de luz e bandeiras só nas margens
+  for(let z=-20;z>finishZ-10;z-=34){[-1,1].forEach(s=>{
+    world.cyl(s*27.5,2.6,z,0.16,0.12,5.2,[0.20,0.20,0.22],8);
+    world.box(s*27.5,5.5,z,0.9,0.55,0.12,s<0?orange:teal,0,1);
+  });}
+})();
+const worldBuf=upload(world);
+const waterMesh=new Mesh();
+(function buildWater(){
+  const NX=72,NZ=150,X0=-56,X1=56,Z0=-392,Z1=70,grid=[];
+  for(let j=0;j<=NZ;j++){grid.push([]);
+    for(let i=0;i<=NX;i++){
+      const x=lerp(X0,X1,i/NX),z=lerp(Z0,Z1,j/NZ);
+      grid[j].push(waterMesh.vert(x,0,z,0,1,0,[0.05,0.36,0.42]));
+    }}
+  for(let j=0;j<NZ;j++)for(let i=0;i<NX;i++){
+    const a=grid[j][i],b=grid[j][i+1],d=grid[j+1][i],e=grid[j+1][i+1];
+    waterMesh.idx.push(a,d,b,b,d,e);
+  }
+})();
+const waterBuf=upload(waterMesh);
+// céu: esfera grande desenhada primeiro
+const skyMesh=new Mesh();skyMesh.sphere(0,0,0,1,[1,1,1],1,0);
+const skyBuf=upload(skyMesh);
+// sombra de contato: disco escuro achatado
+const shadowMesh=new Mesh();shadowMesh.cyl(0,0,0,1,1,0.04,[0.02,0.05,0.06],20);
+const shadowBuf=upload(shadowMesh);
+// ---------- instanciados: junco, cristal de enxofre, rocha, pinheiro morto ----------
+function reedGeo(){const m=new Mesh();
+  for(let i=0;i<5;i++){const a=i/5*Math.PI*2;
+    m.cyl(Math.cos(a)*0.22,0.75,Math.sin(a)*0.22,0.05,0.01,1.5,[0.30,0.48,0.22],5);}
+  return m;}
+function crystalGeo(){const m=new Mesh();
+  m.cyl(0,0.6,0,0.34,0.02,1.2,[0.95,0.78,0.25],6);
+  m.cyl(0.35,0.35,0.15,0.20,0.02,0.7,[0.88,0.68,0.18],6);
+  return m;}
+function rockGeo(){const m=new Mesh();m.sphere(0,0.35,0,0.8,[0.32,0.29,0.27],0.8,0.4);return m;}
+function pineGeo(){const m=new Mesh();
+  m.cyl(0,1.4,0,0.20,0.10,2.8,[0.30,0.20,0.14],7);
+  m.cyl(0,3.4,0,1.35,0.15,2.6,[0.16,0.34,0.20],9);
+  m.cyl(0,4.8,0,0.95,0.10,2.0,[0.20,0.40,0.24],9);
+  return m;}
+function scatter(count,minAbsX,maxAbsX,minH,maxH){
+  const list=[];let guard=0;
+  while(list.length<count&&guard<count*30){
+    guard++;
+    const side=rnd()<0.5?-1:1;
+    const x=side*(minAbsX+rnd()*(maxAbsX-minAbsX));
+    const z=60-rnd()*450,h=terrainH(x,z);
+    if(h<minH||h>maxH)continue;
+    list.push({x,y:h-0.1,z,s:0.7+rnd()*1.5,c:0.8+rnd()*0.45});
+  }
+  return list;
+}
+const instSets=[
+  {geo:reedGeo(),list:scatter(1600,27,40,-0.5,2.5)},
+  {geo:crystalGeo(),list:scatter(900,28,70,0,14)},
+  {geo:rockGeo(),list:scatter(1100,28,110,-0.5,26)},
+  {geo:pineGeo(),list:scatter(700,38,130,2,30)}
+];
+instSets.forEach(set=>{
+  set.buf=upload(set.geo);
+  const data=new Float32Array(set.list.length*4),cols=new Float32Array(set.list.length*3);
+  set.list.forEach((it,i)=>{data.set([it.x,it.y,it.z,it.s],i*4);cols.set([it.c,it.c,it.c],i*3);});
+  set.instBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,set.instBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+  set.colBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,set.colBuf);
+  gl.bufferData(gl.ARRAY_BUFFER,cols,gl.STATIC_DRAW);
+});
+function drawInstanced(vp,time,cam){
+  if(!instExt)return;
+  gl.useProgram(progInst.p);
+  gl.uniformMatrix4fv(progInst.loc.uVP,false,vp);
+  gl.uniform1f(progInst.loc.uTime,time);
+  gl.uniform1f(progInst.loc.uMode,0);gl.uniform1f(progInst.loc.uAlpha,1);
+  gl.uniform3fv(progInst.loc.uCam,cam);
+  instSets.forEach(set=>{
+    bindMesh(progInst,set.buf);
+    const la=progInst.at.aInst,lc=progInst.at.aInstCol;
+    gl.bindBuffer(gl.ARRAY_BUFFER,set.instBuf);gl.enableVertexAttribArray(la);
+    gl.vertexAttribPointer(la,4,gl.FLOAT,false,0,0);instExt.vertexAttribDivisorANGLE(la,1);
+    gl.bindBuffer(gl.ARRAY_BUFFER,set.colBuf);gl.enableVertexAttribArray(lc);
+    gl.vertexAttribPointer(lc,3,gl.FLOAT,false,0,0);instExt.vertexAttribDivisorANGLE(lc,1);
+    instExt.drawElementsInstancedANGLE(gl.TRIANGLES,set.buf.count,gl.UNSIGNED_INT,0,set.list.length);
+    instExt.vertexAttribDivisorANGLE(la,0);instExt.vertexAttribDivisorANGLE(lc,0);gl.disableVertexAttribArray(la);gl.disableVertexAttribArray(lc);
+  });
+}
+// ---------- jet ski por partes chanfradas + piloto ----------
+function buildJetSki(){
+  const m=new Mesh();
+  const hull=[0.05,0.42,0.55],deck=[0.96,0.45,0.08],dark=[0.10,0.11,0.13],seat=[0.13,0.13,0.16];
+  m.box(0,0.32,0.15,1.25,0.55,3.1,hull,0,0.72);            // casco afunilado
+  m.box(0,0.62,-0.55,1.05,0.34,1.7,deck,0,0.55);           // proa inclinada (taper)
+  m.box(0,0.66,0.55,0.95,0.30,1.5,deck,0,0.85);            // convés
+  m.box(0,0.88,0.78,0.62,0.26,1.25,seat,0,0.9);            // banco
+  m.box(0,0.95,-0.28,0.55,0.55,0.6,dark,0,0.8);            // coluna do guidão
+  m.box(0,1.32,-0.30,1.25,0.09,0.12,dark,0,1);             // barra do guidão
+  m.box(-0.55,1.32,-0.30,0.30,0.10,0.14,dark,0,1);
+  m.box(0.55,1.32,-0.30,0.30,0.10,0.14,dark,0,1);
+  m.box(-0.62,0.45,1.15,0.16,0.34,0.9,hull,0,0.7);         // estabilizadores
+  m.box(0.62,0.45,1.15,0.16,0.34,0.9,hull,0,0.7);
+  m.box(0,0.72,-1.28,0.5,0.16,0.35,[0.98,0.85,0.20],0,0.8);// bico amarelo
+  // piloto: tronco inclinado, capacete, braços ao guidão, pernas flexionadas
+  const suit=[0.08,0.30,0.62],skin=[0.85,0.60,0.42];
+  m.box(0,1.45,0.55,0.62,0.85,0.42,suit,0,0.82);
+  m.sphere(0,2.12,0.42,0.30,[0.95,0.50,0.08],1,0);         // capacete
+  m.box(0,2.10,0.16,0.46,0.16,0.12,dark,0,1);              // viseira
+  [-1,1].forEach(s=>{
+    m.box(s*0.48,1.55,0.05,0.20,0.20,1.05,suit,s*0.18,0.85); // braço
+    m.sphere(s*0.52,1.34,-0.30,0.12,skin,1,0);               // mão
+    m.box(s*0.42,0.95,0.35,0.24,0.24,0.95,suit,0,0.9);       // coxa
+    m.box(s*0.50,0.62,0.78,0.20,0.55,0.22,skin,0,0.9);       // canela
+  });
+  m.box(0,1.62,0.82,0.66,0.55,0.14,[0.95,0.75,0.12],0,0.9);  // colete salva-vidas
+  return m;
+}
+const skiBuf=upload(buildJetSki());
+// marcador do próximo portão: anel flutuante
+const ringMesh=new Mesh();
+(function buildRing(){const c=[0.98,0.80,0.15],seg=28;
+  for(let i=0;i<seg;i++){const a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+    const P=(a,r,y)=>[Math.cos(a)*r,y,Math.sin(a)*r,c];
+    ringMesh.quad(P(a0,1,-0.05),P(a1,1,-0.05),P(a1,1,0.05),P(a0,1,0.05));
+    ringMesh.quad(P(a0,0.86,0.05),P(a1,0.86,0.05),P(a1,1,0.05),P(a0,1,0.05));
+    ringMesh.quad(P(a1,0.86,-0.05),P(a0,0.86,-0.05),P(a0,0.86,0.05),P(a1,0.86,0.05));
+  }})();
+const ringBuf=upload(ringMesh);
+// ---------- partículas (spray, vapor termal, respingo) ----------
+const MAXP=900;
+const particles=[];
+const pPos=new Float32Array(MAXP*3),pSize=new Float32Array(MAXP),pCol=new Float32Array(MAXP*3);
+const pPosBuf=gl.createBuffer(),pSizeBuf=gl.createBuffer(),pColBuf=gl.createBuffer();
+function spawnParticle(x,y,z,vx,vy,vz,life,size,c){
+  if(particles.length>=MAXP)particles.shift();
+  particles.push({x,y,z,vx,vy,vz,life,maxLife:life,size,c});
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];p.life-=dt;
+    if(p.life<=0){particles.splice(i,1);continue;}
+    p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=3.2*dt;
+    if(p.y<0.05)p.y=0.05;
+  }
+}
+function drawParticles(vp){
+  if(!particles.length)return;
+  particles.forEach((p,i)=>{
+    pPos.set([p.x,p.y,p.z],i*3);pSize[i]=p.size;pCol.set(p.c,i*3);
+  });
+  gl.useProgram(progPts.p);
+  gl.uniformMatrix4fv(progPts.loc.uVP,false,vp);
+  function attr(loc,buf,data,size){
+    gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+  }
+  attr(progPts.at.aPos,pPosBuf,pPos,3);
+  attr(progPts.at.aSize,pSizeBuf,pSize,1);
+  attr(progPts.at.aCol,pColBuf,pCol,3);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.drawArrays(gl.POINTS,0,particles.length);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+}
+// ---------- estado e física ----------
+let px=0,py=0,pz=26,vy=0,heading=0,speed=0,lean=0;
+let gateIdx=0,timeLeft=50,hull=100,boost=0,gameState="jogando",hitCooldown=0,airborne=false;
+const keys={};
+function reset(){
+  px=0;py=0;pz=26;vy=0;heading=0;speed=0;lean=0;
+  gateIdx=0;timeLeft=50;hull=100;boost=0;gameState="jogando";hitCooldown=0;airborne=false;
+  particles.length=0;
+  document.getElementById("msg").style.display="none";
+}
+function endGame(win,text){
+  gameState=win?"vitoria":"derrota";
+  document.getElementById("msgTitle").textContent=win?"Você venceu! 🏆":"Fim de corrida";
+  document.getElementById("msgText").textContent=text;
+  document.getElementById("msg").style.display="block";
+}
+function step(dt){
+  if(gameState!=="jogando")return;
+  timeLeft-=dt;hitCooldown=Math.max(0,hitCooldown-dt);
+  const gas=(keys.KeyW||keys.ArrowUp||keys.gas)?1:0;
+  const brake=(keys.KeyS||keys.ArrowDown||keys.brake)?1:0;
+  const left=(keys.KeyA||keys.ArrowLeft||keys.left)?1:0;
+  const right=(keys.KeyD||keys.ArrowRight||keys.right)?1:0;
+  const steer=right-left;                       // D positivo = direita da tela (câmera atrás, rumo -Z)
+  const turbo=(keys.Space&&boost>0)?1:0;
+  if(turbo)boost=Math.max(0,boost-38*dt);
+  const maxSpeed=turbo?36:27;
+  if(gas)speed+=11*dt;                          // aceleração sensata
+  if(brake)speed-=16*dt;
+  if(turbo)speed+=14*dt;
+  speed-=speed*0.35*dt;                         // arrasto da água
+  speed=clamp(speed,0,maxSpeed);
+  const turnRate=steer*(0.55+0.75*clamp(speed/27,0,1))*(airborne?0.35:1);
+  heading+=turnRate*dt;
+  lean=lerp(lean,-steer*0.42*clamp(speed/20,0,1),1-Math.exp(-7*dt));
+  const fx=Math.sin(heading),fz=-Math.cos(heading);
+  const prevZ=pz,prevX=px;
+  px+=fx*speed*dt;pz+=fz*speed*dt;
+  // vertical: rampa lateral lança, gravidade traz de volta
+  if(airborne){
+    vy-=17*dt;py+=vy*dt;
+    if(py<=0){py=0;vy=0;airborne=false;
+      for(let i=0;i<26;i++)spawnParticle(px,0.2,pz,(rnd()-0.5)*5,2+rnd()*3,(rnd()-0.5)*5,0.7,2.2,[0.9,0.97,1]);
+    }
+  }else{
+    py=Math.sin(performance.now()*0.004+speed*0.2)*0.05*clamp(speed/15,0,1);
+    ramps.forEach(r=>{
+      if(Math.abs(px-r.x)<5.5&&Math.abs(pz-r.z)<8&&speed>9){
+        const climb=(px-r.x)*r.dir;             // subindo para a margem
+        if(climb>2.2&&fx*r.dir>0.12){airborne=true;vy=6.5+speed*0.16;py=1.6;boost=clamp(boost+22,0,100);}
+      }
+    });
+  }
+  // fontes termais: encostar carrega turbo e solta vapor
+  springs.forEach(s=>{
+    const d=Math.hypot(px-s.x,pz-s.z);
+    if(d<6.5){boost=clamp(boost+26*dt,0,100);
+      if(rnd()<0.6)spawnParticle(s.x+(rnd()-0.5)*4,0.6,s.z+(rnd()-0.5)*4,0,2.4+rnd()*2,0,1.1,2.6,[0.95,0.98,0.96]);}
+  });
+  // margens: colisão suave com dano
+  if(Math.abs(px)>28.5){
+    px=Math.sign(px)*28.5;
+    if(hitCooldown<=0&&speed>7){hull-=9;hitCooldown=0.9;}
+    speed*=0.55;heading-=Math.sign(px)*0.35*dt*8;
+  }
+  rocks.forEach(r=>{
+    const dx=px-r.x,dz=pz-r.z,d=Math.hypot(dx,dz);
+    if(d<r.r+1.1&&py<1.2){
+      px=r.x+dx/(d||1)*(r.r+1.15);pz=r.z+dz/(d||1)*(r.r+1.15);
+      if(hitCooldown<=0){hull-=12;hitCooldown=0.9;}
+      speed*=0.45;
+    }
+  });
+  // portões em ordem: cruzar o plano do portão entre as boias
+  if(gateIdx<gates.length){
+    const g=gates[gateIdx];
+    if(prevZ>g.z&&pz<=g.z){
+      if(Math.abs(px-g.x)<=g.w){gateIdx++;timeLeft+=2;boost=clamp(boost+12,0,100);}
+      else timeLeft-=3;
+    }
+  }else if(prevZ>finishZ&&pz<=finishZ){
+    endGame(true,"Você cruzou os 8 portões do lago vulcânico com "+Math.ceil(timeLeft)+"s de sobra e o casco a "+Math.round(hull)+"%. As rampas e as fontes termais fizeram a diferença!");
+    return;
+  }
+  if(pz>44){pz=44;speed*=0.6;}
+  if(timeLeft<=0){timeLeft=0;endGame(false,"O tempo acabou no portão "+(gateIdx+1)+" de 8. Use as fontes termais para carregar o turbo e as rampas laterais para ganhar impulso.");return;}
+  if(hull<=0){hull=0;endGame(false,"O casco não aguentou as rochas e as margens de basalto. Desvie das pedras escuras e vire com antecedência.");return;}
+  // spray atrás do jet ski
+  if(speed>6&&!airborne){
+    for(let i=0;i<3;i++)
+      spawnParticle(px-fx*1.7+(rnd()-0.5)*0.7,0.25,pz-fz*1.7+(rnd()-0.5)*0.7,
+        -fx*speed*0.35+(rnd()-0.5)*2,1.6+rnd()*2.2,-fz*speed*0.35+(rnd()-0.5)*2,
+        0.65,2.0,[0.88,0.96,1]);
+  }
+  // vapor ambiente das fontes, mesmo longe do player
+  springs.forEach(s=>{if(rnd()<0.25)
+    spawnParticle(s.x+(rnd()-0.5)*5,0.7,s.z+(rnd()-0.5)*5,0,2+rnd()*1.8,0,1.4,2.8,[0.94,0.97,0.95]);});
+}
+// ---------- HUD e entrada ----------
+const el=id=>document.getElementById(id);
+function updateHud(){
+  el("hudSpeed").textContent=Math.round(speed*3.6)+" km/h";
+  el("hudGate").textContent=Math.min(gateIdx,8)+"/8";
+  el("hudTime").textContent=Math.ceil(timeLeft)+"s";
+  el("hudHull").textContent=Math.round(hull)+"%";
+  el("hudBoost").textContent=Math.round(boost)+"%";
+}
+addEventListener("keydown",e=>{
+  if(e.repeat){e.preventDefault();return;}
+  keys[e.code]=true;
+  if(e.code==="KeyR")reset();
+  if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code))e.preventDefault();
+});
+addEventListener("keyup",e=>{keys[e.code]=false;});
+addEventListener("blur",()=>{for(const k in keys)keys[k]=false;});
+document.addEventListener("visibilitychange",()=>{if(document.hidden)for(const k in keys)keys[k]=false;});
+function bindTouch(id,name){
+  const b=el(id);
+  const on=e=>{e.preventDefault();keys[name]=true;b.classList.add("on");};
+  const off=e=>{e.preventDefault();keys[name]=false;b.classList.remove("on");};
+  b.addEventListener("pointerdown",on);b.addEventListener("pointerup",off);
+  b.addEventListener("pointerleave",off);b.addEventListener("pointercancel",off);
+}
+bindTouch("btnLeft","left");bindTouch("btnRight","right");
+bindTouch("btnGas","gas");bindTouch("btnBrake","brake");
+el("restartBtn").addEventListener("click",reset);
+function resize(){
+  const dpr=Math.min(devicePixelRatio||1,2);
+  canvas.width=Math.floor(innerWidth*dpr);canvas.height=Math.floor(innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener("resize",resize);resize();
+// ---------- laço principal ----------
+let lastT=performance.now(),simTime=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=Math.min((now-lastT)/1000,0.05);lastT=now;
+  if(document.hidden)return;
+  simTime+=dt;
+  step(dt);updateParticles(dt);updateHud();
+  const fx=Math.sin(heading),fz=-Math.cos(heading);
+  const cam=[px-fx*11.5,py+5.4,pz-fz*11.5];
+  const look=[px+fx*12,py+1.2,pz+fz*12];
+  const asp=canvas.width/canvas.height;
+  const proj=perspective(asp<1?1.25:1.05,asp,0.3,700);
+  const vp=mul(proj,lookAt(cam,look,[0,1,0]));
+  gl.clearColor(0.74,0.82,0.86,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
+  // céu primeiro, sem escrever profundidade
+  gl.depthMask(false);gl.depthFunc(gl.LEQUAL);gl.useProgram(progSky.p);bindMesh(progSky,skyBuf);
+  gl.uniformMatrix4fv(progSky.loc.uVP,false,vp);gl.uniform3fv(progSky.loc.uCam,cam);
+  gl.drawElements(gl.TRIANGLES,skyBuf.count,gl.UNSIGNED_INT,0);
+  gl.depthMask(true);gl.depthFunc(gl.LESS);
+  const I=modelMat(0,0,0,0,0,0,1);
+  drawMesh(progMain,worldBuf,vp,I,0,1,simTime,cam);
+  drawMesh(progMain,waterBuf,vp,I,1,1,simTime,cam);
+  drawInstanced(vp,simTime,cam);
+  // sombra de contato sobre a água, encolhe e clareia com a altura
+  const shScale=clamp(2.6-py*0.22,1.1,2.6);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  drawMesh(progMain,shadowBuf,vp,modelMat(px+py*0.35,0.07,pz,heading,0,0,shScale),0,clamp(0.5-py*0.07,0.14,0.5),simTime,cam);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  // anel do próximo portão, pulsando
+  if(gateIdx<gates.length&&gameState==="jogando"){
+    const g=gates[gateIdx],pulse=1+Math.sin(simTime*4)*0.08;
+    drawMesh(progMain,ringBuf,vp,modelMat(g.x,0.30+Math.sin(simTime*2.2)*0.12,g.z,0,0,0,g.w*0.92*pulse),0,1,simTime,cam);
+  }
+  // jet ski: guinada do heading, arfagem no ar, rolagem nas curvas
+  const pitch=airborne?clamp(-vy*0.035,-0.4,0.45):clamp(-speed*0.004,-0.12,0);
+  drawMesh(progMain,skiBuf,vp,modelMat(px,py+0.12,pz,-heading,pitch,lean,1.15),0,1,simTime,cam);
+  drawParticles(vp);
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rio Largo — floresta amazônica 3D</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #bfe0ea;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #gl { display: block; width: 100vw; height: 100dvh; touch-action: none; cursor: grab; }
+  #gl:active { cursor: grabbing; }
+  .hud { position: fixed; top: 14px; left: 14px; max-width: min(330px, calc(100vw - 28px));
+    background: #0e2418; color: #eaf5ec; border-radius: 18px; padding: 14px 16px 12px;
+    box-shadow: 0 10px 30px rgba(6, 26, 16, .35); }
+  .hud h1 { margin: 0 0 4px; font-size: 20px; line-height: 1.15; letter-spacing: .2px; }
+  .hud p { margin: 3px 0; font-size: 12.5px; line-height: 1.45; color: #c9e4cf; }
+  .hud .stats { color: #9fd8ae; font-weight: 600; }
+  .hora { display: flex; align-items: center; gap: 8px; margin-top: 9px; font-size: 12.5px; }
+  .hora input { flex: 1; min-width: 70px; accent-color: #ffd166; }
+  .hora output { font-variant-numeric: tabular-nums; color: #ffd166; font-weight: 700; min-width: 42px; }
+  .botoes { position: fixed; left: 14px; bottom: 14px; display: flex; flex-wrap: wrap; gap: 8px;
+    max-width: calc(100vw - 210px); }
+  .botoes button { border: 0; border-radius: 14px; padding: 11px 15px; font: inherit; font-size: 13.5px;
+    font-weight: 700; background: #0e2418; color: #eaf5ec; cursor: pointer;
+    box-shadow: 0 8px 22px rgba(6, 26, 16, .3); }
+  .botoes button:hover { background: #17402a; }
+  .botoes button[aria-pressed="true"] { background: #ffd166; color: #17301f; }
+  #minimapa { position: fixed; right: 14px; bottom: 14px; width: 168px; height: 168px;
+    border-radius: 16px; border: 3px solid #0e2418; background: #2e5d4f;
+    box-shadow: 0 10px 30px rgba(6, 26, 16, .35); cursor: pointer; }
+  #erro { position: fixed; inset: auto 14px 14px 14px; background: #5c1a1a; color: #ffe9e9;
+    border-radius: 16px; padding: 14px 16px; font-size: 14px; display: none; }
+  @media (max-width: 640px) {
+    .hud { padding: 11px 13px 9px; }
+    .hud h1 { font-size: 17px; }
+    .hud .controles { display: none; }
+    #minimapa { width: 104px; height: 104px; }
+    .botoes { max-width: calc(100vw - 146px); }
+    .botoes button { padding: 9px 11px; font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="gl" aria-label="Mapa 3D de floresta amazônica com rio largo"></canvas>
+
+<section class="hud">
+  <h1>Rio Largo 🌿</h1>
+  <p class="stats" id="stats">gerando a floresta…</p>
+  <p class="controles">Arrasta pra olhar · <b>W A S D</b> voa · <b>Q/E</b> desce/sobe ·
+     <b>Shift</b> acelera · roda do mouse aproxima · clica no minimapa pra teleportar</p>
+  <label class="hora">☀️ hora
+    <input id="hora" type="range" min="6" max="18" step="0.1" value="9.5">
+    <output id="horaTxt">09:30</output>
+  </label>
+</section>
+
+<nav class="botoes">
+  <button id="btnTour" aria-pressed="false">▶ tour pelo rio</button>
+  <button id="btnAerea">vista aérea</button>
+  <button id="btnMargem">descer na margem</button>
+</nav>
+
+<canvas id="minimapa" width="168" height="168" title="Minimapa — clica pra teleportar"></canvas>
+<div id="erro">Seu navegador não liberou WebGL, aí a floresta não nasceu. Tenta outro navegador ou ativa a aceleração de hardware.</div>
+
+<script>
+"use strict";
+/* Rio Largo — floresta amazônica procedural em WebGL puro, offline.
+   Heightmap fBm com seed, rio cavado por curva, bioma por altura/inclinação,
+   água com espuma por profundidade e milhares de instâncias assentadas. */
+const SEED = 20261207, GRID = 192, WORLD = 900, WATER_Y = 0;
+const TREES = 5200, PALMS = 700, BUSHES = 1800, ROCKS = 500, PADS = 650, CLOUDS = 90;
+const HALF = WORLD / 2;
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl", { antialias: true });
+const extInst = gl && gl.getExtension("ANGLE_instanced_arrays");
+if (!gl || !extInst) { document.getElementById("erro").style.display = "block"; throw new Error("sem WebGL/instancing"); }
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- RNG e ruído com seed ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(SEED);
+function hash2(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(SEED, 974634);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+const smooth = t => t * t * (3 - 2 * t);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, v) => smooth(clamp((v - a) / (b - a), 0, 1));
+function valueNoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return mix(mix(a, b, smooth(fx)), mix(c, d, smooth(fx)), smooth(fz)) * 2 - 1;
+}
+function fbm(x, z, oct) {
+  let sum = 0, amp = 0.55, tot = 0;
+  for (let i = 0; i < oct; i++) {
+    sum += valueNoise(x, z) * amp; tot += amp;
+    x = x * 2.03 + 17.3; z = z * 2.03 - 9.1; amp *= 0.5;
+  }
+  return sum / tot;
+}
+
+/* ---------- terreno: planície, várzea, rio largo e igarapé ---------- */
+const riverX = z => 85 * Math.sin(z * 0.0055) + 38 * Math.sin(z * 0.0127 + 1.7);
+function terrainH(x, z) {
+  const d = Math.abs(x - riverX(z));
+  let base = 14 + fbm(x * 0.0042, z * 0.0042, 5) * 10 + fbm(x * 0.021, z * 0.021, 3) * 1.7;
+  const plain = 3.4 + fbm(x * 0.009 + 40, z * 0.009, 3) * 1.7;
+  let h = mix(plain, base, sstep(88, 235, d));
+  const border = sstep(315, HALF, Math.max(Math.abs(x), Math.abs(z))) * sstep(58, 175, d);
+  h += border * (30 + fbm(x * 0.006 - 80, z * 0.006, 3) * 11);
+  h = Math.max(h, 1.35);
+  h = mix(-7.5, h, sstep(47, 93, d));                       /* canal do rio largo */
+  const dz = Math.abs(z - (205 + 55 * Math.sin(x * 0.007 + 0.5)));
+  const west = sstep(30, -60, x - riverX(z));               /* igarapé vindo do oeste */
+  h = mix(mix(-3.2, h, sstep(9, 30, dz)), h, 1 - west);
+  return h;
+}
+const heights = new Float32Array((GRID + 1) * (GRID + 1));
+for (let j = 0; j <= GRID; j++)
+  for (let i = 0; i <= GRID; i++)
+    heights[j * (GRID + 1) + i] = terrainH(-HALF + (i / GRID) * WORLD, -HALF + (j / GRID) * WORLD);
+function heightAt(x, z) {
+  const gx = clamp((x + HALF) / WORLD, 0, 1) * GRID, gz = clamp((z + HALF) / WORLD, 0, 1) * GRID;
+  const i = Math.min(GRID - 1, Math.floor(gx)), j = Math.min(GRID - 1, Math.floor(gz));
+  const fx = gx - i, fz = gz - j, s = GRID + 1;
+  return mix(mix(heights[j * s + i], heights[j * s + i + 1], fx),
+             mix(heights[(j + 1) * s + i], heights[(j + 1) * s + i + 1], fx), fz);
+}
+const slopeAt = (x, z) => {
+  const e = 3;
+  return Math.hypot(heightAt(x + e, z) - heightAt(x - e, z),
+                    heightAt(x, z + e) - heightAt(x, z - e)) / (2 * e);
+};
+
+/* ---------- matrizes próprias ---------- */
+function perspective(fov, asp, near, far) {
+  const f = 1 / Math.tan(fov / 2), d = 1 / (near - far);
+  return [f / asp, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * d, -1, 0, 0, 2 * far * near * d, 0];
+}
+function viewMatrix(cam, yaw, pitch) {
+  const cp = Math.cos(pitch), sp = Math.sin(pitch), cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const fwd = [sy * cp, sp, -cy * cp], right = [cy, 0, sy];
+  const up = [right[1] * fwd[2] - right[2] * fwd[1],
+              right[2] * fwd[0] - right[0] * fwd[2],
+              right[0] * fwd[1] - right[1] * fwd[0]];
+  const dot = v => -(v[0] * cam[0] + v[1] * cam[1] + v[2] * cam[2]);
+  return [right[0], up[0], -fwd[0], 0, right[1], up[1], -fwd[1], 0,
+          right[2], up[2], -fwd[2], 0, dot(right), dot(up), -dot(fwd), 1];
+}
+function multiply(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  return o;
+}
+
+/* ---------- shaders ---------- */
+const FOG_GLSL = `
+  uniform vec3 uFogColor; varying float vDist;
+  vec3 applyFog(vec3 col) { return mix(col, uFogColor, smoothstep(430.0, 2150.0, vDist) * 0.88); }`;
+function program(vs, fs) {
+  const sh = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const uni = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); uni[info.name] = gl.getUniformLocation(p, info.name); }
+  return { p, uni };
+}
+const skyProg = program(`
+  attribute vec3 aPos; uniform mat4 uMVP; varying vec3 vDir;
+  void main() { vDir = aPos; gl_Position = uMVP * vec4(aPos, 1.0); }`, `
+  precision mediump float;
+  uniform vec3 uSkyTop, uHorizon, uSunDir, uSunColor; varying vec3 vDir;
+  void main() {
+    vec3 d = normalize(vDir);
+    vec3 col = mix(uHorizon, uSkyTop, pow(clamp(d.y, 0.0, 1.0), 0.5));
+    col = mix(col, uHorizon, 1.0 - smoothstep(-0.12, 0.02, d.y));
+    float s = max(dot(d, uSunDir), 0.0);
+    col += uSunColor * (pow(s, 350.0) * 1.6 + pow(s, 18.0) * 0.28);
+    gl_FragColor = vec4(col, 1.0);
+  }`);
+const terrainProg = program(`
+  attribute vec3 aPos; attribute vec3 aNorm; attribute float aMoist;
+  uniform mat4 uMVP; uniform vec3 uCam;
+  varying vec3 vPos, vNorm; varying float vMoist, vDist;
+  void main() {
+    vPos = aPos; vNorm = aNorm; vMoist = aMoist; vDist = distance(aPos, uCam);
+    gl_Position = uMVP * vec4(aPos, 1.0);
+  }`, `
+  precision mediump float;
+  uniform vec3 uSunDir, uSunColor, uAmbient;
+  varying vec3 vPos, vNorm; varying float vMoist;
+  ${FOG_GLSL}
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  void main() {
+    vec3 n = normalize(vNorm);
+    float h = vPos.y, steep = 1.0 - n.y;
+    vec3 col = vec3(0.29, 0.29, 0.20);                                   /* leito */
+    col = mix(col, vec3(0.42, 0.35, 0.24), smoothstep(-2.5, 0.2, h));    /* lama */
+    col = mix(col, vec3(0.79, 0.69, 0.50), smoothstep(0.25, 1.1, h));    /* praia fluvial */
+    col = mix(col, vec3(0.36, 0.54, 0.24), smoothstep(1.3, 2.6, h));     /* várzea */
+    col = mix(col, vec3(0.16, 0.34, 0.15), smoothstep(3.2, 7.5, h));     /* chão da mata */
+    col = mix(col, vec3(0.27, 0.45, 0.19), smoothstep(14.0, 26.0, h));   /* terra firme */
+    col = mix(col, vec3(0.43, 0.35, 0.27), smoothstep(0.18, 0.42, steep)); /* barranco */
+    col *= 0.82 + 0.3 * vMoist;
+    col *= 0.92 + 0.16 * hash(floor(vPos.xz * 0.55));
+    float diff = max(dot(n, uSunDir), 0.0);
+    col *= uAmbient + uSunColor * diff;
+    gl_FragColor = vec4(applyFog(col), 1.0);
+  }`);
+const waterProg = program(`
+  attribute vec3 aPos; uniform mat4 uMVP; uniform vec3 uCam; uniform float uTime, uWave;
+  varying vec3 vPos; varying float vDist;
+  void main() {
+    vec3 p = aPos;
+    p.y += (sin(p.x * 0.08 + uTime * 1.4) * 0.09 + sin(p.z * 0.11 - uTime * 1.1) * 0.07) * uWave;
+    vPos = p; vDist = distance(p, uCam);
+    gl_Position = uMVP * vec4(p, 1.0);
+  }`, `
+  precision mediump float;
+  uniform sampler2D uHeight; uniform vec3 uCam, uSunDir, uSunColor, uHorizon;
+  uniform float uTime, uWorld;
+  varying vec3 vPos;
+  ${FOG_GLSL}
+  void main() {
+    vec2 uv = vPos.xz / uWorld + 0.5;
+    float depth = 6.0;
+    if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0)
+      depth = -(texture2D(uHeight, uv).r * 55.0 - 10.0);
+    vec3 deep = vec3(0.13, 0.33, 0.29), shallow = vec3(0.45, 0.52, 0.30);
+    vec3 col = mix(shallow, deep, smoothstep(0.0, 4.2, depth));
+    vec3 view = normalize(uCam - vPos);
+    vec3 n = normalize(vec3(sin(vPos.x * 0.32 + uTime * 1.6) * 0.09, 1.0,
+                            cos(vPos.z * 0.27 - uTime * 1.2) * 0.09));
+    float fres = pow(1.0 - max(dot(view, n), 0.0), 3.0);
+    col = mix(col, uHorizon, 0.18 + fres * 0.55);
+    vec3 hv = normalize(view + uSunDir);
+    col += uSunColor * pow(max(dot(n, hv), 0.0), 110.0) * 0.9;
+    float lace = 0.5 + 0.5 * sin(depth * 20.0 - uTime * 2.3 + sin(vPos.x * 0.33 + vPos.z * 0.26) * 2.4);
+    float foam = (1.0 - smoothstep(0.12, 0.95, depth)) * smoothstep(0.45, 0.9, lace);
+    col = mix(col, vec3(0.96, 0.98, 0.95), foam * 0.85);
+    float alpha = mix(0.68, 0.97, smoothstep(0.0, 3.2, depth));
+    gl_FragColor = vec4(applyFog(col), alpha);
+  }`);
+const instProg = program(`
+  attribute vec3 aPos; attribute vec3 aNorm; attribute vec3 aColor;
+  attribute vec3 aOff; attribute vec3 aData; attribute vec3 aTint;
+  uniform mat4 uMVP; uniform vec3 uCam; uniform float uTime, uWind, uDrift;
+  varying vec3 vNorm, vColor; varying float vDist;
+  void main() {
+    float c = cos(aData.y), s = sin(aData.y);
+    vec3 p = aPos * aData.x;
+    p.x += sin(uTime * 1.25 + aOff.x * 0.045 + aOff.z * 0.031) * uWind * smoothstep(3.0, 12.0, aPos.y);
+    vec3 world = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c) + aOff;
+    if (uDrift > 0.0) world.x = mod(world.x + uTime * uDrift + 750.0, 1500.0) - 750.0;
+    vNorm = vec3(aNorm.x * c - aNorm.z * s, aNorm.y, aNorm.x * s + aNorm.z * c);
+    vColor = aColor * aTint; vDist = distance(world, uCam);
+    gl_Position = uMVP * vec4(world, 1.0);
+  }`, `
+  precision mediump float;
+  uniform vec3 uSunDir, uSunColor, uAmbient; uniform float uAlpha;
+  varying vec3 vNorm, vColor;
+  ${FOG_GLSL}
+  void main() {
+    vec3 n = normalize(vNorm);
+    float diff = max(dot(n, uSunDir), 0.0);
+    float wrap = clamp((dot(n, uSunDir) + 0.55) / 1.55, 0.0, 1.0);
+    vec3 col = vColor * (uAmbient + uSunColor * mix(diff, wrap, 0.55));
+    gl_FragColor = vec4(applyFog(col), uAlpha);
+  }`);
+
+/* ---------- geometria primitiva com cor por vértice ---------- */
+function Geo() { this.p = []; this.n = []; this.c = []; }
+Geo.prototype.tri = function (a, b, c, col) {
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+  let nx = u[1] * v[2] - u[2] * v[1], ny = u[2] * v[0] - u[0] * v[2], nz = u[0] * v[1] - u[1] * v[0];
+  const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+  for (const q of [a, b, c]) { this.p.push(q[0], q[1], q[2]); this.n.push(nx, ny, nz); this.c.push(col[0], col[1], col[2]); }
+};
+Geo.prototype.blob = function (cx, cy, cz, rx, ry, rz, seg, rings, col, jitter) {
+  const pt = (i, j) => {
+    const th = (i / seg) * Math.PI * 2, ph = (j / rings) * Math.PI;
+    const jr = jitter ? 1 + (hash2(i * 7 + seg, j * 13 + rings) - 0.5) * jitter : 1;
+    return [cx + Math.sin(ph) * Math.cos(th) * rx * jr, cy + Math.cos(ph) * ry,
+            cz + Math.sin(ph) * Math.sin(th) * rz * jr];
+  };
+  for (let j = 0; j < rings; j++) for (let i = 0; i < seg; i++) {
+    const a = pt(i, j), b = pt(i + 1, j), c = pt(i + 1, j + 1), d = pt(i, j + 1);
+    const shade = 0.9 + hash2(i * 3, j * 5) * 0.2;
+    const cc = [col[0] * shade, col[1] * shade, col[2] * shade];
+    this.tri(a, b, d, cc); this.tri(b, c, d, cc);
+  }
+};
+Geo.prototype.cylinder = function (cx, cy, cz, r0, r1, h, seg, col, lean) {
+  for (let i = 0; i < seg; i++) {
+    const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2;
+    const b0 = [cx + Math.cos(a0) * r0, cy, cz + Math.sin(a0) * r0];
+    const b1 = [cx + Math.cos(a1) * r0, cy, cz + Math.sin(a1) * r0];
+    const t0 = [cx + lean + Math.cos(a0) * r1, cy + h, cz + Math.sin(a0) * r1];
+    const t1 = [cx + lean + Math.cos(a1) * r1, cy + h, cz + Math.sin(a1) * r1];
+    this.tri(b0, t0, b1, col); this.tri(b1, t0, t1, col);
+  }
+};
+function shadowDisc(g, r) {
+  const col = [0.10, 0.20, 0.10];
+  for (let i = 0; i < 8; i++) {
+    const a0 = i / 8 * Math.PI * 2, a1 = (i + 1) / 8 * Math.PI * 2;
+    g.tri([0.7, 0.42, 0.4], [0.7 + Math.cos(a1) * r, 0.42, 0.4 + Math.sin(a1) * r],
+          [0.7 + Math.cos(a0) * r, 0.42, 0.4 + Math.sin(a0) * r], col);
+  }
+}
+function treeGeo() {
+  const g = new Geo(), trunk = [0.36, 0.26, 0.17];
+  shadowDisc(g, 4.6);
+  g.cylinder(0, -0.4, 0, 0.55, 0.3, 8.2, 5, trunk, 0.25);
+  g.blob(0.25, 10.6, 0, 4.7, 2.7, 4.7, 8, 5, [0.15, 0.38, 0.14], 0.22);
+  g.blob(-2.7, 9.2, 1.4, 3.1, 2.0, 3.1, 7, 4, [0.19, 0.44, 0.16], 0.22);
+  g.blob(3.0, 9.5, -1.2, 3.3, 2.1, 3.3, 7, 4, [0.12, 0.33, 0.13], 0.22);
+  g.blob(0.4, 12.6, 0.6, 2.9, 1.8, 2.9, 7, 4, [0.23, 0.5, 0.18], 0.2);
+  return g;
+}
+function palmGeo() {
+  const g = new Geo();
+  g.cylinder(0, -0.3, 0, 0.34, 0.2, 6.4, 5, [0.45, 0.36, 0.24], 1.5);
+  const top = [1.5, 6.4, 0];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + 0.3, dx = Math.cos(a), dz = Math.sin(a);
+    const mid = [top[0] + dx * 2.1, top[1] + 0.85, top[2] + dz * 2.1];
+    const tip = [top[0] + dx * 4.1, top[1] - 0.7, top[2] + dz * 4.1];
+    const side = [-dz * 0.42, 0, dx * 0.42];
+    const col = [0.2, 0.52, 0.2];
+    g.tri(top, [mid[0] + side[0], mid[1], mid[2] + side[2]], mid, col);
+    g.tri(top, mid, [mid[0] - side[0], mid[1], mid[2] - side[2]], col);
+    g.tri(mid, [mid[0] + side[0] * 0.6, mid[1], mid[2] + side[2] * 0.6], tip, col);
+    g.tri(mid, tip, [mid[0] - side[0] * 0.6, mid[1], mid[2] - side[2] * 0.6], col);
+  }
+  g.blob(top[0], top[1] - 0.35, top[2], 0.5, 0.45, 0.5, 6, 4, [0.4, 0.3, 0.15], 0);
+  return g;
+}
+function bushGeo() {
+  const g = new Geo();
+  g.blob(0, 0.9, 0, 1.7, 1.05, 1.7, 7, 4, [0.14, 0.36, 0.15], 0.3);
+  g.blob(1.0, 0.65, 0.5, 1.1, 0.75, 1.1, 6, 4, [0.2, 0.46, 0.18], 0.3);
+  return g;
+}
+function rockGeo() {
+  const g = new Geo();
+  g.blob(0, 0.35, 0, 1.5, 0.95, 1.2, 7, 5, [0.48, 0.45, 0.4], 0.55);
+  return g;
+}
+function padGeo() {
+  const g = new Geo(), seg = 9;
+  for (let i = 0; i < seg; i++) {
+    const a0 = (i / seg) * Math.PI * 2 + 0.22, a1 = ((i + 1) / seg) * Math.PI * 2;
+    g.tri([0, 0.02, 0], [Math.cos(a1), 0.1, Math.sin(a1)], [Math.cos(a0), 0.1, Math.sin(a0)],
+          [0.22, 0.52, 0.24]);
+  }
+  g.blob(0.25, 0.34, 0.1, 0.22, 0.3, 0.22, 6, 4, [0.95, 0.62, 0.72], 0);
+  return g;
+}
+function cloudGeo() {
+  const g = new Geo(), w = [1.02, 1.02, 1.0];
+  g.blob(0, 0, 0, 26, 6.5, 13, 9, 5, w, 0.15);
+  g.blob(-19, -1.5, 3, 17, 5, 10, 8, 4, w, 0.15);
+  g.blob(20, -1, -2, 18, 5.5, 11, 8, 4, w, 0.15);
+  g.blob(2, 4.5, 0, 15, 6, 10, 8, 4, w, 0.15);
+  return g;
+}
+
+/* ---------- buffers ---------- */
+function makeBuffer(data, itemSize) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return { b, itemSize, count: data.length / itemSize };
+}
+function clearAttribs() { for (let i = 0; i < 16; i++) gl.disableVertexAttribArray(i); }
+function attrib(prog, name, buf, divisor) {
+  const loc = gl.getAttribLocation(prog.p, name);
+  if (loc < 0) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.b);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, buf.itemSize, gl.FLOAT, false, 0, 0);
+  extInst.vertexAttribDivisorANGLE(loc, divisor || 0);
+}
+
+/* terreno */
+const tPos = [], tNorm = [], tMoist = [], tIdx = [];
+for (let j = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++) {
+  const x = -HALF + (i / GRID) * WORLD, z = -HALF + (j / GRID) * WORLD;
+  const e = WORLD / GRID;
+  const dx = heightAt(x + e, z) - heightAt(x - e, z), dz = heightAt(x, z + e) - heightAt(x, z - e);
+  const inv = 1 / Math.hypot(dx, 2 * e, dz);
+  tPos.push(x, heights[j * (GRID + 1) + i], z);
+  tNorm.push(-dx * inv, 2 * e * inv, -dz * inv);
+  tMoist.push(0.5 + 0.5 * fbm(x * 0.006 + 100, z * 0.006, 3));
+}
+for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
+  const a = j * (GRID + 1) + i, b = a + 1, c = a + GRID + 1, d = c + 1;
+  tIdx.push(a, c, b, b, c, d);
+}
+const terrainMesh = { pos: makeBuffer(tPos, 3), norm: makeBuffer(tNorm, 3), moist: makeBuffer(tMoist, 1) };
+const idxBuf = gl.createBuffer();
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(tIdx), gl.STATIC_DRAW);
+
+/* textura de altura pra espuma/profundidade da água */
+const hTexData = new Uint8Array((GRID + 1) * (GRID + 1) * 4);
+for (let i = 0; i < heights.length; i++) {
+  const v = clamp((heights[i] + 10) / 55, 0, 1) * 255;
+  hTexData[i * 4] = v; hTexData[i * 4 + 3] = 255;
+}
+const hTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, hTex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, GRID + 1, GRID + 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, hTexData);
+
+/* água: plano grande que some na neblina */
+const wPos = [], WG = 72, WS = 2600;
+for (let j = 0; j < WG; j++) for (let i = 0; i < WG; i++) {
+  const x0 = -WS / 2 + (i / WG) * WS, x1 = -WS / 2 + ((i + 1) / WG) * WS;
+  const z0 = -WS / 2 + (j / WG) * WS, z1 = -WS / 2 + ((j + 1) / WG) * WS;
+  wPos.push(x0, WATER_Y, z0, x0, WATER_Y, z1, x1, WATER_Y, z0,
+            x1, WATER_Y, z0, x0, WATER_Y, z1, x1, WATER_Y, z1);
+}
+const waterMesh = makeBuffer(wPos, 3);
+
+/* céu: esfera invertida */
+const skyGeo = new Geo();
+skyGeo.blob(0, 0, 0, 2600, 2600, 2600, 24, 12, [1, 1, 1], 0);
+const skyMesh = makeBuffer(skyGeo.p, 3);
+
+/* ---------- instâncias assentadas no terreno ---------- */
+function place(count, accept) {
+  const off = [], data = [], tint = [];
+  let placed = 0, guard = count * 60;
+  while (placed < count && guard-- > 0) {
+    const r = accept();
+    if (!r) continue;
+    off.push(r[0], r[1], r[2]); data.push(r[3], rand() * Math.PI * 2, 0);
+    tint.push(r[4], r[5], r[6]); placed++;
+  }
+  return { off: makeBuffer(off, 3), data: makeBuffer(data, 3), tint: makeBuffer(tint, 3), count: placed };
+}
+const greenTint = () => {
+  const t = rand();
+  return [0.78 + t * 0.5, 0.92 + rand() * 0.35, 0.72 + rand() * 0.3];
+};
+const trees = place(TREES, () => {
+  const x = (rand() * 2 - 1) * (HALF - 12), z = (rand() * 2 - 1) * (HALF - 12);
+  const h = heightAt(x, z);
+  if (h < 1.15 || slopeAt(x, z) > 0.62) return null;
+  const moist = fbm(x * 0.006 + 100, z * 0.006, 3);
+  if (rand() > 0.3 + 0.7 * sstep(-0.45, 0.6, moist)) return null;
+  const emergent = rand() < 0.045;
+  const s = emergent ? 1.75 + rand() * 0.5 : 0.78 + rand() * 0.72;
+  const t = greenTint();
+  return [x, h - 0.35, z, s, t[0], t[1], t[2]];
+});
+const palms = place(PALMS, () => {
+  const z = (rand() * 2 - 1) * (HALF - 15);
+  const side = rand() < 0.5 ? -1 : 1;
+  const x = riverX(z) + side * (76 + rand() * 46);
+  if (Math.abs(x) > HALF - 12) return null;
+  const h = heightAt(x, z);
+  if (h < 0.35 || h > 4.6) return null;
+  const t = greenTint();
+  return [x, h - 0.25, z, 0.8 + rand() * 0.65, t[0], t[1], t[2]];
+});
+const bushes = place(BUSHES, () => {
+  const x = (rand() * 2 - 1) * (HALF - 10), z = (rand() * 2 - 1) * (HALF - 10);
+  const h = heightAt(x, z);
+  if (h < 0.8 || slopeAt(x, z) > 0.8) return null;
+  const t = greenTint();
+  return [x, h - 0.2, z, 0.8 + rand() * 1.5, t[0], t[1], t[2]];
+});
+const rocks = place(ROCKS, () => {
+  const z = (rand() * 2 - 1) * (HALF - 15);
+  const nearRiver = rand() < 0.65;
+  const x = nearRiver ? riverX(z) + (rand() < 0.5 ? -1 : 1) * (62 + rand() * 30)
+                      : (rand() * 2 - 1) * (HALF - 12);
+  if (Math.abs(x) > HALF - 10) return null;
+  const h = heightAt(x, z);
+  if (h < -0.7) return null;
+  const g = 0.85 + rand() * 0.35;
+  return [x, h - 0.25, z, 0.6 + rand() * 1.9, g, g, g * 0.96];
+});
+const pads = place(PADS, () => {
+  const z = (rand() * 2 - 1) * (HALF - 20);
+  const side = rand() < 0.5 ? -1 : 1;
+  const x = riverX(z) + side * (52 + rand() * 24);
+  if (heightAt(x, z) > -0.25) return null;
+  const t = greenTint();
+  return [x, WATER_Y + 0.12, z, 0.9 + rand() * 1.9, t[0], t[1], t[2]];
+});
+const clouds = place(CLOUDS, () => {
+  const x = (rand() * 2 - 1) * 700, z = (rand() * 2 - 1) * 700;
+  return [x, 215 + rand() * 90, z, 0.8 + rand() * 1.6, 1, 1, 1];
+});
+const layers = [
+  { geo: treeGeo(), inst: trees, alpha: 1, wind: reduced ? 0.03 : 0.16, drift: 0 },
+  { geo: palmGeo(), inst: palms, alpha: 1, wind: reduced ? 0.04 : 0.22, drift: 0 },
+  { geo: bushGeo(), inst: bushes, alpha: 1, wind: 0.02, drift: 0 },
+  { geo: rockGeo(), inst: rocks, alpha: 1, wind: 0, drift: 0 },
+  { geo: padGeo(), inst: pads, alpha: 1, wind: 0, drift: 0 },
+  { geo: cloudGeo(), inst: clouds, alpha: 0.82, wind: 0, drift: reduced ? 0 : 2.6 }
+];
+for (const L of layers) {
+  L.pos = makeBuffer(L.geo.p, 3); L.norm = makeBuffer(L.geo.n, 3); L.col = makeBuffer(L.geo.c, 3);
+}
+const totalInst = layers.reduce((s, L) => s + L.inst.count, 0);
+document.getElementById("stats").textContent =
+  `seed ${SEED} · terreno ${GRID}×${GRID} · ${totalInst.toLocaleString("pt-BR")} instâncias`;
+
+/* ---------- sol e hora do dia ---------- */
+let hora = 9.5;
+const sun = { dir: [0, 1, 0], color: [1, 1, 1], ambient: [0.4, 0.45, 0.42],
+              skyTop: [0.3, 0.6, 0.85], horizon: [0.8, 0.9, 0.92], fog: [0.78, 0.88, 0.9] };
+const mix3 = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+function updateSun() {
+  const ang = ((hora - 6) / 12) * Math.PI;
+  const warm = 1 - Math.sin(ang);
+  const v = [Math.cos(ang) * 0.92, Math.sin(ang) * 0.95 + 0.07, 0.38];
+  const l = Math.hypot(v[0], v[1], v[2]);
+  sun.dir = [v[0] / l, v[1] / l, v[2] / l];
+  sun.color = mix3([1.0, 0.96, 0.88], [1.05, 0.62, 0.34], warm * warm);
+  const day = 0.45 + 0.55 * Math.sin(ang);
+  sun.ambient = [0.34 * day + 0.1, 0.42 * day + 0.1, 0.4 * day + 0.1];
+  sun.skyTop = mix3([0.22, 0.52, 0.85], [0.36, 0.42, 0.72], warm);
+  sun.horizon = mix3([0.78, 0.9, 0.93], [0.99, 0.76, 0.52], warm * 0.9);
+  sun.fog = mix3(sun.horizon, [0.62, 0.78, 0.74], 0.35);
+  const hh = Math.floor(hora), mm = Math.round((hora - hh) * 60);
+  document.getElementById("horaTxt").textContent =
+    String(hh).padStart(2, "0") + ":" + String(mm % 60).padStart(2, "0");
+}
+const horaInput = document.getElementById("hora");
+horaInput.addEventListener("input", () => { hora = parseFloat(horaInput.value); updateSun(); });
+updateSun();
+
+/* ---------- câmera: voo livre + tour ---------- */
+let cam = [268, 152, 388], yaw = -0.54, pitch = -0.31;
+let tour = false, tourT = 0.6;
+const keys = new Set();
+const btnTour = document.getElementById("btnTour");
+function setTour(on) {
+  tour = on;
+  btnTour.setAttribute("aria-pressed", String(on));
+  btnTour.textContent = on ? "⏸ parar o tour" : "▶ tour pelo rio";
+}
+btnTour.addEventListener("click", () => setTour(!tour));
+function lookAt(target) {
+  const dx = target[0] - cam[0], dy = target[1] - cam[1], dz = target[2] - cam[2];
+  yaw = Math.atan2(dx, -dz);
+  pitch = Math.asin(clamp(dy / Math.hypot(dx, dy, dz), -1, 1));
+}
+document.getElementById("btnAerea").addEventListener("click", () => {
+  setTour(false); cam = [30, 540, 470]; lookAt([0, 0, -60]);
+});
+document.getElementById("btnMargem").addEventListener("click", () => {
+  setTour(false);
+  const z = 130, x = riverX(z) + 114;
+  cam = [x, heightAt(x, z) + 25, z];
+  lookAt([riverX(z - 60), 2, z - 170]);
+});
+addEventListener("keydown", e => {
+  if (e.repeat) return;
+  keys.add(e.key.toLowerCase());
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(e.key.toLowerCase()))
+    e.preventDefault();
+  if ("wasdqe".includes(e.key.toLowerCase())) setTour(false);
+});
+addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+addEventListener("blur", () => keys.clear());
+document.addEventListener("visibilitychange", () => { if (document.hidden) keys.clear(); });
+const pointers = new Map();
+let pinchDist = 0;
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  setTour(false);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId);
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 1) {
+    yaw += (e.clientX - prev[0]) * 0.0042;
+    pitch = clamp(pitch - (e.clientY - prev[1]) * 0.0042, -1.35, 1.35);
+  } else if (pointers.size === 2) {
+    const pts = [...pointers.values()];
+    const d = Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]);
+    if (pinchDist) dolly((d - pinchDist) * 0.55);
+    pinchDist = d;
+  }
+});
+const endPointer = e => { pointers.delete(e.pointerId); pinchDist = 0; };
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+function dolly(amount) {
+  const cp = Math.cos(pitch);
+  cam[0] += Math.sin(yaw) * cp * amount;
+  cam[1] += Math.sin(pitch) * amount;
+  cam[2] += -Math.cos(yaw) * cp * amount;
+}
+canvas.addEventListener("wheel", e => {
+  e.preventDefault(); setTour(false); dolly(-Math.sign(e.deltaY) * 26);
+}, { passive: false });
+
+function tourPoint(t) {
+  const z = 405 * Math.cos(t);
+  return [riverX(z) + 135 * Math.sin(t), 58 + 30 * Math.sin(t * 2 + 1), z];
+}
+function stepCamera(dt) {
+  if (tour) {
+    tourT += dt * 0.062;
+    cam = tourPoint(tourT);
+    const ahead = tourPoint(tourT + 0.05);
+    lookAt([ahead[0] * 0.55 + riverX(ahead[2]) * 0.45, 6, ahead[2]]);
+    return;
+  }
+  const speed = (keys.has("shift") ? 190 : 68) * dt;
+  const fwd = [Math.sin(yaw), 0, -Math.cos(yaw)], right = [Math.cos(yaw), 0, Math.sin(yaw)];
+  const move = (v, s) => { cam[0] += v[0] * s; cam[2] += v[2] * s; };
+  if (keys.has("w") || keys.has("arrowup")) move(fwd, speed);
+  if (keys.has("s") || keys.has("arrowdown")) move(fwd, -speed);
+  if (keys.has("d") || keys.has("arrowright")) move(right, speed);
+  if (keys.has("a") || keys.has("arrowleft")) move(right, -speed);
+  if (keys.has("e")) cam[1] += speed * 0.8;
+  if (keys.has("q")) cam[1] -= speed * 0.8;
+  cam[0] = clamp(cam[0], -HALF - 160, HALF + 160);
+  cam[2] = clamp(cam[2], -HALF - 160, HALF + 160);
+  cam[1] = clamp(cam[1], Math.max(heightAt(cam[0], cam[2]), WATER_Y) + 3.5, 640);
+}
+
+/* ---------- minimapa ---------- */
+const mini = document.getElementById("minimapa"), mctx = mini.getContext("2d");
+const miniBase = document.createElement("canvas");
+miniBase.width = miniBase.height = 168;
+{
+  const bctx = miniBase.getContext("2d"), img = bctx.createImageData(168, 168);
+  for (let py = 0; py < 168; py++) for (let px = 0; px < 168; px++) {
+    const x = (px / 167 - 0.5) * WORLD, z = (py / 167 - 0.5) * WORLD;
+    const h = heightAt(x, z);
+    let r, g, b;
+    if (h < 0) { r = 38; g = 96; b = 92; }
+    else if (h < 1.4) { r = 198; g = 176; b = 128; }
+    else if (h < 6) { r = 84; g = 138; b = 62; }
+    else { const t = clamp((h - 6) / 30, 0, 1); r = mix(46, 96, t); g = mix(102, 128, t); b = mix(44, 62, t); }
+    const o = (py * 168 + px) * 4;
+    img.data[o] = r; img.data[o + 1] = g; img.data[o + 2] = b; img.data[o + 3] = 255;
+  }
+  bctx.putImageData(img, 0, 0);
+}
+function drawMini() {
+  mctx.drawImage(miniBase, 0, 0);
+  const px = (cam[0] / WORLD + 0.5) * 168, py = (cam[2] / WORLD + 0.5) * 168;
+  mctx.save();
+  mctx.translate(clamp(px, 6, 162), clamp(py, 6, 162));
+  mctx.rotate(Math.atan2(Math.sin(yaw), Math.cos(yaw)));
+  mctx.fillStyle = "#ffd166";
+  mctx.strokeStyle = "#0e2418"; mctx.lineWidth = 1.6;
+  mctx.beginPath(); mctx.moveTo(0, -8); mctx.lineTo(5.5, 6); mctx.lineTo(-5.5, 6); mctx.closePath();
+  mctx.fill(); mctx.stroke();
+  mctx.restore();
+}
+mini.addEventListener("click", e => {
+  const r = mini.getBoundingClientRect();
+  const x = ((e.clientX - r.left) / r.width - 0.5) * WORLD;
+  const z = ((e.clientY - r.top) / r.height - 0.5) * WORLD;
+  setTour(false);
+  cam[0] = x; cam[2] = z;
+  cam[1] = Math.max(cam[1], heightAt(x, z) + 42);
+});
+
+/* ---------- render ---------- */
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+addEventListener("resize", resize);
+resize();
+gl.enable(gl.DEPTH_TEST);
+gl.enable(gl.CULL_FACE);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+function setCommon(prog, mvp, time) {
+  gl.uniformMatrix4fv(prog.uni.uMVP, false, mvp);
+  if (prog.uni.uCam) gl.uniform3fv(prog.uni.uCam, cam);
+  if (prog.uni.uSunDir) gl.uniform3fv(prog.uni.uSunDir, sun.dir);
+  if (prog.uni.uSunColor) gl.uniform3fv(prog.uni.uSunColor, sun.color);
+  if (prog.uni.uAmbient) gl.uniform3fv(prog.uni.uAmbient, sun.ambient);
+  if (prog.uni.uFogColor) gl.uniform3fv(prog.uni.uFogColor, sun.fog);
+  if (prog.uni.uTime) gl.uniform1f(prog.uni.uTime, time);
+}
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (document.hidden) return;
+  stepCamera(dt);
+  const time = now / 1000;
+  const mvp = multiply(perspective(1.05, canvas.width / canvas.height, 0.5, 4200),
+                       viewMatrix(cam, yaw, pitch));
+  gl.clearColor(sun.fog[0], sun.fog[1], sun.fog[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  clearAttribs();
+  gl.useProgram(skyProg.p);
+  gl.depthMask(false); gl.disable(gl.CULL_FACE);
+  setCommon(skyProg, multiply(perspective(1.05, canvas.width / canvas.height, 0.5, 4200),
+            viewMatrix([0, 0, 0], yaw, pitch)), time);
+  gl.uniform3fv(skyProg.uni.uSkyTop, sun.skyTop);
+  gl.uniform3fv(skyProg.uni.uHorizon, sun.horizon);
+  attrib(skyProg, "aPos", skyMesh);
+  gl.drawArrays(gl.TRIANGLES, 0, skyMesh.count);
+  gl.depthMask(true); gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+
+  clearAttribs();
+  gl.useProgram(terrainProg.p);
+  setCommon(terrainProg, mvp, time);
+  attrib(terrainProg, "aPos", terrainMesh.pos);
+  attrib(terrainProg, "aNorm", terrainMesh.norm);
+  attrib(terrainProg, "aMoist", terrainMesh.moist);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.drawElements(gl.TRIANGLES, tIdx.length, gl.UNSIGNED_SHORT, 0);
+
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(instProg.p);
+  setCommon(instProg, mvp, time);
+  for (const L of layers) {
+    const isCloud = L.drift > 0 || L.alpha < 1;
+    if (isCloud) gl.depthMask(false);
+    gl.uniform1f(instProg.uni.uWind, L.wind);
+    gl.uniform1f(instProg.uni.uDrift, L.drift);
+    gl.uniform1f(instProg.uni.uAlpha, L.alpha);
+    clearAttribs();
+    attrib(instProg, "aPos", L.pos); attrib(instProg, "aNorm", L.norm);
+    attrib(instProg, "aColor", L.col);
+    attrib(instProg, "aOff", L.inst.off, 1);
+    attrib(instProg, "aData", L.inst.data, 1);
+    attrib(instProg, "aTint", L.inst.tint, 1);
+    extInst.drawArraysInstancedANGLE(gl.TRIANGLES, 0, L.pos.count, L.inst.count);
+    if (isCloud) gl.depthMask(true);
+  }
+
+  gl.disable(gl.CULL_FACE);
+  clearAttribs();
+  gl.useProgram(waterProg.p);
+  setCommon(waterProg, mvp, time);
+  gl.uniform3fv(waterProg.uni.uHorizon, sun.horizon);
+  gl.uniform1f(waterProg.uni.uWorld, WORLD);
+  gl.uniform1f(waterProg.uni.uWave, reduced ? 0.25 : 1);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, hTex);
+  gl.uniform1i(waterProg.uni.uHeight, 0);
+  attrib(waterProg, "aPos", waterMesh);
+  gl.depthMask(false);
+  gl.drawArrays(gl.TRIANGLES, 0, waterMesh.count);
+  gl.depthMask(true);
+
+  drawMini();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

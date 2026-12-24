@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anel de ouro e diamante — mesa escura</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { height:100%; overflow:hidden; background:#0d0b09; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:grab; }
+  #cena:active { cursor:grabbing; }
+  #hud {
+    position:fixed; top:18px; left:18px; z-index:2; max-width:min(262px, calc(100vw - 36px));
+    background:#14100c; color:#f3e9d7; border:1px solid #4a3a22; border-left:4px solid #c9973f;
+    border-radius:10px; padding:12px 14px 10px; pointer-events:none;
+  }
+  #hud h1 { font-size:17px; font-weight:normal; letter-spacing:.02em; line-height:1.25; }
+  #hud p { margin-top:5px; font-size:12px; line-height:1.45; color:#c9b48c; }
+  #hud .dica { margin-top:9px; padding-top:8px; border-top:1px solid #3a2e1c;
+    font-family: Verdana, Geneva, sans-serif; font-size:11px; color:#9d8c6c; }
+  #erro {
+    position:fixed; inset:auto 18px 18px 18px; z-index:3; display:none;
+    background:#2a140f; color:#ffd9c9; border:1px solid #7a3a26; border-radius:10px;
+    padding:14px 16px; font-size:14px; line-height:1.5;
+  }
+  @media (max-width:560px) {
+    #hud { top:12px; left:12px; padding:10px 12px 9px; max-width:min(232px, calc(100vw - 24px)); }
+    #hud h1 { font-size:16px; }
+    #hud p { font-size:12px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Anel de ouro com diamante lapidado apoiado em almofada de veludo sobre mesa escura"></canvas>
+<div id="hud">
+  <h1>Anel de ouro e diamante</h1>
+  <p>Ouro amarelo com micro-riscos de uso e diamante lapidado, apoiado na almofada de veludo sobre ardósia escura.</p>
+  <p class="dica">Arraste para orbitar &middot; roda do mouse aproxima &middot; duplo clique volta</p>
+</div>
+<div id="erro">Seu navegador não liberou WebGL, então a joia não conseguiu entrar em cena. Tente um navegador atual com aceleração gráfica ligada.</div>
+
+<script>
+"use strict";
+/* Anel de ouro e diamante em almofada de veludo — WebGL puro, offline.
+   PBR proprio (GGX+Smith+Schlick), cards de estudio, dispersao por canal no
+   diamante, caustic suave e sombra de contato analiticos, ACES+gamma. */
+
+var EXPOSICAO_ACES = 1.12;
+var F0_OURO = [1.00, 0.71, 0.29];        // F0 colorido do ouro amarelo
+var ROUGH_OURO_MIN = 0.08, ROUGH_OURO_MAX = 0.46;
+var IOR_DIAMANTE = 2.417;                // índice real; dispersão exagera um tiquinho
+var RAIO_ARO = 1.05, CENTRO_Y = 1.42;
+var RAIO_DIAMANTE = 0.48, GIRDLE_Y = 2.86;
+var DIST_MIN = 4.1, DIST_MAX = 8.6;
+
+var canvas = document.getElementById("cena");
+var gl = canvas.getContext("webgl", { antialias:true, alpha:false }) ||
+         canvas.getContext("experimental-webgl", { antialias:true, alpha:false });
+if (!gl) { document.getElementById("erro").style.display = "block"; throw new Error("sem WebGL"); }
+
+var VERT = [
+"attribute vec3 aPos; attribute vec3 aNor; attribute vec2 aUv;",
+"attribute float aMat; attribute vec3 aFacet; attribute vec3 aBary;",
+"uniform mat4 uProj; uniform mat4 uView;",
+"varying vec3 vPos; varying vec3 vNor; varying vec2 vUv;",
+"varying float vMat; varying vec3 vFacet; varying vec3 vBary;",
+"void main(){ vPos=aPos; vNor=aNor; vUv=aUv; vMat=aMat; vFacet=aFacet; vBary=aBary;",
+"  gl_Position = uProj * uView * vec4(aPos,1.0); }"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"varying vec3 vPos; varying vec3 vNor; varying vec2 vUv;",
+"varying float vMat; varying vec3 vFacet; varying vec3 vBary;",
+"uniform vec3 uCam; uniform float uTempo; uniform vec3 uLuz; uniform vec2 uRes;",
+"",
+"float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }",
+"float hash1(float n){ return fract(sin(n*127.1)*43758.5453); }",
+"float ruido(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);",
+"  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }",
+"float fbm(vec2 p){ float v=0.0,a=0.5; for(int i=0;i<5;i++){ v+=a*ruido(p); p=p*2.03+vec2(17.3,9.1); a*=0.5; } return v; }",
+"",
+"",
+"vec3 card(vec3 d, vec3 centro, vec2 meio, vec3 cor, float suave){",
+"  float dc = dot(d, centro); if (dc < 0.02) return vec3(0.0);",
+"  vec3 ref = abs(centro.y) > 0.92 ? vec3(0.0,0.0,1.0) : vec3(0.0,1.0,0.0);",
+"  vec3 dir = normalize(cross(ref, centro)); vec3 cima = cross(centro, dir);",
+"  vec2 q = vec2(dot(d,dir), dot(d,cima)) / dc;",
+"  vec2 borda = 1.0 - smoothstep(meio - vec2(suave), meio, abs(q));",
+"  return cor * borda.x * borda.y; }",
+"",
+"/* ambiente: fundo escuro + cards pontuais de borda definida */",
+"vec3 ambiente(vec3 d, float rough){",
+"  float suave = mix(0.004, 0.42, pow(rough, 0.65));",
+"  vec3 col = mix(vec3(0.012,0.010,0.009), vec3(0.055,0.048,0.042), smoothstep(-0.55,0.85,d.y));",
+"  col += vec3(0.10,0.085,0.065) * pow(max(0.0,1.0-abs(d.y-0.08)), 6.0);",
+"  col += card(d, uLuz, vec2(0.30,0.26), vec3(5.2,4.8,4.2), suave);  ",
+"  col += card(d, normalize(vec3(-0.85,0.28,0.45)), vec2(0.045,0.80), vec3(3.4,3.2,2.9), suave);",
+"  col += card(d, normalize(vec3(0.88,0.22,0.38)), vec2(0.07,0.72), vec3(2.6,3.1,3.9), suave);",
+"  col += card(d, normalize(vec3(0.12,1.0,0.18)), vec2(0.85,0.10), vec3(2.2,2.05,1.8), suave);",
+"  col += card(d, normalize(vec3(-0.25,0.55,-1.0)), vec2(0.10,0.55), vec3(3.4,2.7,1.9), suave);",
+"  col += card(d, normalize(vec3(0.15,-0.35,1.0)), vec2(0.9,0.35), vec3(0.34,0.26,0.17), suave+0.25);",
+"  float pin = exp(-rough*7.0);",
+"  col += card(d, normalize(vec3(-0.72,0.86,0.42)), vec2(0.028), vec3(46.0,43.0,38.0)*pin, suave);",
+"  col += card(d, normalize(vec3(0.62,0.78,0.55)),  vec2(0.022), vec3(38.0,40.0,46.0)*pin, suave);",
+"  col += card(d, normalize(vec3(-0.95,0.30,0.25)), vec2(0.018), vec3(30.0,33.0,40.0)*pin, suave);",
+"  col += card(d, normalize(vec3(-0.35,0.65,0.95)), vec2(0.016), vec3(36.0,34.0,40.0)*pin, suave);",
+"  return col; }",
+"",
+"",
+"",
+"vec3 ambienteLeve(vec3 d){",
+"  vec3 col = mix(vec3(0.012,0.010,0.009), vec3(0.055,0.048,0.042), smoothstep(-0.55,0.85,d.y));",
+"  col += card(d, uLuz, vec2(0.30,0.26), vec3(5.2,4.8,4.2), 0.01);",
+"  col += card(d, normalize(vec3(0.88,0.22,0.38)), vec2(0.07,0.72), vec3(2.6,3.1,3.9), 0.01);",
+"  col += card(d, normalize(vec3(-0.25,0.55,-1.0)), vec2(0.10,0.55), vec3(3.4,2.7,1.9), 0.01);",
+"  col += card(d, normalize(vec3(-0.72,0.86,0.42)), vec2(0.028), vec3(46.0,43.0,38.0), 0.01);",
+"  col += card(d, normalize(vec3(0.62,0.78,0.55)), vec2(0.022), vec3(38.0,40.0,46.0), 0.01);",
+"  return col; }",
+"vec3 fresnelSchlick(float cosT, vec3 F0){ return F0 + (1.0-F0)*pow(clamp(1.0-cosT,0.0,1.0),5.0); }",
+"float distribuicaoGGX(vec3 N, vec3 H, float rough){",
+"  float a=rough*rough, a2=a*a, ndh=max(dot(N,H),0.0);",
+"  float den=ndh*ndh*(a2-1.0)+1.0; return a2/(3.14159265*den*den); }",
+"float geometriaSmith(vec3 N, vec3 V, vec3 L, float rough){",
+"  float k=(rough+1.0)*(rough+1.0)/8.0;",
+"  float gv=max(dot(N,V),0.0)/(max(dot(N,V),0.0)*(1.0-k)+k);",
+"  float gl2=max(dot(N,L),0.0)/(max(dot(N,L),0.0)*(1.0-k)+k); return gv*gl2; }",
+"vec3 especularDireto(vec3 N, vec3 V, vec3 L, vec3 corLuz, vec3 F0, float rough){",
+"  vec3 H=normalize(V+L); float ndl=max(dot(N,L),0.0); if(ndl<=0.0) return vec3(0.0);",
+"  vec3 F=fresnelSchlick(max(dot(H,V),0.0),F0);",
+"  float D=distribuicaoGGX(N,H,rough), G=geometriaSmith(N,V,L,rough);",
+"  return D*G*F/(4.0*max(dot(N,V),0.001)*ndl) * corLuz * ndl; }",
+"",
+"vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }",
+"vec3 finalizar(vec3 col){",
+"  col = aces(col * " + EXPOSICAO_ACES.toFixed(2) + ");",
+"  col = pow(col, vec3(1.0/2.2));",
+"  vec2 q = gl_FragCoord.xy / uRes - 0.5;",
+"  col *= 1.0 - 0.42*dot(q,q)*1.6;",
+"  col += (hash(gl_FragCoord.xy + fract(uTempo)*7.0)-0.5) * 0.008;",
+"  return col; }",
+"",
+"/* ouro: F0 colorido + micro-risco */",
+"vec3 sombrearOuro(vec3 N, vec3 V){",
+"  /* micro-riscos de uso ao longo do aro: sulcos finos que quebram a borda do card */",
+"  float micro = ruido(vec2(vUv.x*16.0, vUv.y*320.0));",
+"  float micro2 = ruido(vec2(vUv.x*80.0+31.0, vUv.y*860.0));",
+"  float sulco = smoothstep(0.86,0.98,ruido(vec2(vUv.x*5.0+7.0, vUv.y*210.0)));",
+"  float desgaste = smoothstep(0.45,0.85,fbm(vUv*vec2(4.0,2.5)+4.7)); ",
+"  float patina = smoothstep(0.6,0.92,fbm(vUv*vec2(5.0,3.0)+11.3));",
+"  float rough = " + ROUGH_OURO_MIN.toFixed(2) + " + 0.02 + 0.11*micro + 0.06*micro2 + 0.09*sulco + 0.10*desgaste;",
+"  rough = clamp(rough, " + ROUGH_OURO_MIN.toFixed(2) + ", " + ROUGH_OURO_MAX.toFixed(2) + ");",
+"  vec3 T = normalize(cross(N, vec3(0.0,0.0,1.0)) + vec3(0.001));",
+"  vec3 B = cross(N, T);",
+"  N = normalize(N + T*(micro-0.5)*0.07 + B*((sulco-0.5)*0.10 + (micro2-0.5)*0.04));",
+"  vec3 albedo = vec3(1.0,0.71,0.29) * (0.93+0.12*micro) * (0.97+0.05*micro2);",
+"  albedo = mix(albedo, vec3(0.66,0.47,0.20), desgaste*0.20);        ",
+"  albedo = mix(albedo, vec3(0.48,0.33,0.14), patina*0.40*vFacet.y);  ",
+"  vec3 F0 = albedo;",
+"  vec3 R = reflect(-V,N);",
+"  vec3 col = ambiente(R, rough) * fresnelSchlick(max(dot(N,V),0.0), F0);",
+"  col *= 1.0 - 0.38*vFacet.y;",
+"  col += especularDireto(N,V,uLuz, vec3(3.4,3.1,2.7), F0, rough);",
+"  col += especularDireto(N,V,normalize(vec3(0.88,0.22,0.38)), vec3(0.7,0.85,1.1), F0, rough);",
+"  col += especularDireto(N,V,normalize(vec3(-0.25,0.55,-1.0)), vec3(1.5,1.15,0.75), F0, rough);",
+"  return col; }",
+"",
+"/* diamante: faceta plana, dispersao por canal */",
+"vec3 paletaEspectral(float t){ return 0.5+0.5*cos(6.28318*(t+vec3(0.00,0.33,0.67))); }",
+"vec3 sombrearDiamante(vec3 N, vec3 V){",
+"  float semente = vFacet.x, tipo = vFacet.y;",
+"  float ndv = max(dot(N,V),0.0);",
+"  vec3 R = reflect(-V,N);",
+"  /* refração fingida com IOR diferente por canal: é o fire colorido */",
+"  vec3 refrR = refract(-V,N,1.0/2.398);",
+"  vec3 refrG = refract(-V,N,1.0/" + IOR_DIAMANTE.toFixed(3) + ");",
+"  vec3 refrB = refract(-V,N,1.0/2.438);",
+"  if (dot(refrG,refrG) < 0.01) { refrR=refrG=refrB=R; }",
+"  vec3 interno = vec3(ambienteLeve(refrR).r, ambienteLeve(refrG).g, ambienteLeve(refrB).b);",
+"  interno = mix(interno, vec3(dot(interno,vec3(0.333))), 0.38); ",
+"  ",
+"  vec3 ricochete = ambienteLeve(normalize(reflect(refrG, vec3(0.0,-1.0,0.0)) + N*0.35));",
+"  vec3 reflexo = ambiente(R, 0.015);",
+"  float fres = 0.04 + 0.96*pow(1.0-ndv,5.0);",
+"  vec3 col = mix(interno*0.95 + ricochete*0.42, reflexo, clamp(fres*1.6,0.0,1.0));",
+"  ",
+"  float tomFaceta = 0.20 + 1.30*pow(hash1(semente*3.7),1.9);",
+"  float lum = dot(col, vec3(0.333));",
+"  col *= tomFaceta * (0.45 + 1.5*pow(clamp(lum,0.0,1.6),1.35));",
+"  ",
+"  float fecha = pow(max(dot(R,uLuz),0.0),10.0) + pow(max(dot(refrG,-uLuz),0.0),6.0);",
+"  float fogo = clamp(fecha,0.0,1.4) * (0.35+0.65*hash1(semente*9.1));",
+"  col += mix(vec3(0.92),paletaEspectral(semente*0.37 + ndv*1.9 + uTempo*0.008),0.24) * fogo * 0.34;",
+"  ",
+"  float glint = pow(max(dot(R,normalize(vec3(-0.72,0.86,0.42))),0.0),700.0)",
+"              + pow(max(dot(R,normalize(vec3(0.62,0.78,0.55))),0.0),700.0)",
+"              + pow(max(dot(R,normalize(vec3(-0.35,0.65,0.95))),0.0),500.0);",
+"  col += vec3(1.0,0.98,0.94) * glint * 14.0;",
+"  col += mix(vec3(0.95),paletaEspectral(semente*0.61+0.2),0.35) * glint * 1.4;",
+"  if (tipo < 0.5) {  ",
+"    vec2 q = vUv - 0.5; float ang = atan(q.y,q.x); float raio = length(q)*2.0;",
+"    float seta = smoothstep(0.86,1.0,abs(sin(ang*4.0))) * smoothstep(0.15,0.55,raio);",
+"    float anel = (1.0-smoothstep(0.0,0.05,abs(raio-0.62))) + (1.0-smoothstep(0.0,0.04,abs(raio-0.34)));",
+"    col *= 0.55 + 0.45*seta; col += vec3(0.20,0.22,0.24)*anel*(0.4+0.6*ndv);",
+"    col = mix(col, interno*0.8, 0.35); }",
+"  if (tipo > 2.5) {  ",
+"    col = vec3(0.42,0.45,0.48) * (0.5+0.9*ruido(vUv*vec2(90.0,6.0))) * (0.4+ndv);",
+"    col += reflexo*0.25; }",
+"  ",
+"  float aresta = 1.0 - smoothstep(0.0,0.045,min(vBary.x,min(vBary.y,vBary.z)));",
+"  col += vec3(0.9,0.95,1.0) * aresta * (0.10+0.55*fres);",
+"  return col; }",
+"",
+"/* mesa: caustic suave + sombra de contato */",
+"float padraoCaustic(vec2 p, float t){",
+"  float w1 = fbm(p*0.9 + vec2(t*0.7,-t*0.5));",
+"  float w2 = fbm(p*0.8 + vec2(-t*0.6,t*0.8) + 5.0);",
+"  float a = sin(p.x*2.6 + w1*7.0 + t);",
+"  float b = sin(p.y*2.3 + w2*7.0 - t*0.8);",
+"  float c = sin((p.x+p.y)*1.7 + (w1+w2)*5.0);",
+"  return pow(clamp(1.0-abs(a*b*c),0.0,1.0), 3.5); }",
+"",
+"float sombraDura(vec2 p){",
+"  /* almofada assentada: sombra projetada curta + contato duro colado na base */",
+"  vec2 q = (p - vec2(0.34,-0.24)) / vec2(1.44,0.95);",
+"  float s = (1.0 - smoothstep(0.82,1.04,length(q))) * 0.72;",
+"  vec2 qc = p / vec2(1.33,0.88);",
+"  float contato = (1.0 - smoothstep(0.90,1.03,length(qc))) * 0.92; ",
+"  vec2 q2 = (p - vec2(0.85,-0.55)) / vec2(0.75,0.42);   ",
+"  s = max(s, (1.0-smoothstep(0.70,1.0,length(q2)))*0.55);",
+"  return clamp(max(s, contato), 0.0, 0.93); }",
+"",
+"vec3 sombrearMesa(vec3 N, vec3 V){",
+"  vec2 p = vPos.xz;",
+"  float grao = fbm(p*2.6); float graoFino = ruido(p*46.0);",
+"  float veia = 1.0 - smoothstep(0.0,0.035,abs(fbm(p*0.85+7.0)-0.52));",
+"  float riscoMesa = smoothstep(0.96,1.0,ruido(vec2(p.x*3.0,p.y*120.0)));",
+"  vec3 albedo = mix(vec3(0.014,0.013,0.012), vec3(0.034,0.031,0.028), grao);",
+"  albedo = mix(albedo, vec3(0.052,0.049,0.045), veia*0.12);",
+"  albedo *= 0.90+0.18*graoFino; albedo += riscoMesa*0.015;",
+"  float poeira = step(0.9995,hash(floor(p*90.0))); albedo += poeira*0.03; ",
+"  float rough = clamp(0.34+0.30*grao+0.10*graoFino-veia*0.12, 0.22, 0.68);",
+"  vec3 col = albedo * (0.45 + 1.9*max(dot(N,uLuz),0.0)) * vec3(1.0,0.94,0.86);",
+"  vec3 R = reflect(-V,N);",
+"  float fres = 0.03+0.97*pow(1.0-max(dot(N,V),0.0),5.0);",
+"  col += ambiente(R,rough) * fres * 0.42;",
+"  col += especularDireto(N,V,uLuz,vec3(2.6,2.4,2.1),vec3(0.04),rough);",
+"  float sombra = sombraDura(p);",
+"  col *= 1.0-sombra;",
+"  ",
+"  vec2 centro = vec2(1.95,0.42);",
+"  vec2 q = (p-centro)/vec2(0.85,0.55);",
+"  float mascara = (1.0 - smoothstep(0.15,1.0,length(q))) * (1.0-sombra*0.9);",
+"  if (mascara > 0.003) {",
+"    vec2 base = p*1.7 + vec2(uLuz.x,uLuz.z)*1.2;",
+"    float t = 1.7 + uTempo*0.18;",
+"    vec3 caustic = vec3(padraoCaustic(base+vec2(0.028,0.010),t),",
+"                        padraoCaustic(base,t),",
+"                        padraoCaustic(base-vec2(0.028,0.010),t));",
+"    vec3 filamento = pow(clamp(caustic*1.05-0.22,0.0,1.0), vec3(1.6));",
+"    filamento = mix(filamento, vec3(dot(filamento,vec3(0.333))), 0.72); ",
+"    col += filamento * mascara*mascara * vec3(1.05,0.98,0.90) * 0.27; }",
+"  float dist = length(uCam - vPos);",
+"  col = mix(col, vec3(0.016,0.014,0.012), smoothstep(7.0,15.0,dist));",
+"  return col; }",
+"",
+"/* almofada de veludo: pelo, sheen, fenda */",
+"vec3 sombrearVeludo(vec3 N, vec3 V){",
+"  float pelo = fbm(vPos.xz*9.0 + vPos.y*7.0);",
+"  float peloFino = ruido(vPos.xz*120.0 + vPos.y*90.0);",
+"  vec3 base = vec3(0.027,0.008,0.012) * (0.75+0.55*pelo) * (0.9+0.2*peloFino);",
+"  float ndl = max(dot(N,uLuz),0.0);",
+"  vec3 col = base * (0.32 + 1.35*ndl) * vec3(1.0,0.92,0.88);",
+"  float ndv = max(dot(N,V),0.0);",
+"  col += vec3(0.075,0.024,0.032) * pow(1.0-ndv,3.0) * (0.35+0.65*ndl); ",
+"  col += especularDireto(N,V,uLuz,vec3(0.55,0.5,0.48),vec3(0.02),0.82);",
+"  if (N.y > 0.55) { ",
+"    vec2 q = vec2(vPos.x*0.995 - vPos.z*0.10, vPos.x*0.10 + vPos.z*0.995);",
+"    float fenda = (1.0-smoothstep(0.045,0.14,abs(q.y))) * (1.0-smoothstep(0.80,1.00,abs(q.x)));",
+"    float entrada = exp(-pow(length(q-vec2(0.87,0.0)),2.0)*11.0)",
+"                  + exp(-pow(length(q+vec2(0.87,0.0)),2.0)*11.0);",
+"    col *= 1.0 - 0.78*fenda - 0.55*clamp(entrada,0.0,1.0);",
+"    col += vec3(0.05,0.018,0.022) * (1.0-smoothstep(0.10,0.20,abs(q.y))) * 0.6; } ",
+"  col *= 0.55 + 0.45*smoothstep(0.0,0.35,vPos.y); ",
+"  return col; }",
+"",
+"vec3 sombrearFundo(){",
+"  vec2 q = vUv;  /* uv 0..1 do painel de fundo */",
+"  vec3 col = mix(vec3(0.008,0.007,0.006), vec3(0.030,0.027,0.023), pow(q.y,1.4));",
+"  float halo = exp(-pow(length((q-vec2(0.5,0.60))*vec2(1.5,1.0)),2.0)*3.2);",
+"  col += vec3(0.045,0.037,0.026)*halo;",
+"  col += vec3(0.02,0.018,0.015)*fbm(q*7.0);",
+"  return col; }",
+"",
+"void main(){",
+"  vec3 N = normalize(vNor);",
+"  vec3 V = normalize(uCam - vPos);",
+"  if (dot(N,V) < 0.0 && vMat < 1.5) N = -N;",
+"  vec3 col;",
+"  if (vMat < 0.5) col = sombrearOuro(N,V);",
+"  else if (vMat < 1.5) col = sombrearMesa(vec3(0.0,1.0,0.0),V);",
+"  else if (vMat < 2.5) col = sombrearDiamante(N,V);",
+"  else if (vMat < 3.5) col = sombrearFundo();",
+"  else col = sombrearVeludo(N,V);",
+"  gl_FragColor = vec4(finalizar(col), 1.0); }"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var s = gl.createShader(tipo); gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+var P = [], NR = [], UV = [], MAT = [], FAC = [], BARY = [], IDX = [];
+function vert(p, n, uv, mat, fac, bary) {
+  P.push(p[0], p[1], p[2]); NR.push(n[0], n[1], n[2]);
+  UV.push(uv[0], uv[1]); MAT.push(mat);
+  FAC.push(fac[0], fac[1], fac[2]); BARY.push(bary[0], bary[1], bary[2]);
+  return P.length / 3 - 1;
+}
+function sub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function cruz(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function norm(a) { var l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+
+/* triangulo plano com baricentrico p/ aresta */
+function triPlano(a, b, c, mat, semente, tipo, uvs, refFora) {
+  var n = norm(cruz(sub(b, a), sub(c, a)));
+  if (refFora && n[0]*refFora[0] + n[1]*refFora[1] + n[2]*refFora[2] < 0) {
+    var t = b; b = c; c = t; n = [-n[0], -n[1], -n[2]];
+    if (uvs) { var tu = uvs[1]; uvs[1] = uvs[2]; uvs[2] = tu; }
+  }
+  uvs = uvs || [[0,0],[1,0],[0,1]];
+  var i0 = vert(a, n, uvs[0], mat, [semente, tipo, 0], [1,0,0]);
+  var i1 = vert(b, n, uvs[1], mat, [semente, tipo, 0], [0,1,0]);
+  var i2 = vert(c, n, uvs[2], mat, [semente, tipo, 0], [0,0,1]);
+  IDX.push(i0, i1, i2);
+}
+function quadPlano(a, b, c, d, mat, semente, tipo, refFora) {
+  triPlano(a, b, c, mat, semente, tipo, [[0,0],[1,0],[1,1]], refFora);
+  triPlano(a, c, d, mat, semente, tipo, [[0,0],[1,1],[0,1]], refFora);
+}
+
+/* malha com normais suaves; confere sentido numa amostra */
+function malhaSuave(pos, uvs, idx, mat, facFn, amostra, refDir) {
+  function normais() {
+    var ns = new Array(pos.length).fill(0);
+    for (var i = 0; i < idx.length; i += 3) {
+      var a = idx[i]*3, b = idx[i+1]*3, c = idx[i+2]*3;
+      var u = [pos[b]-pos[a], pos[b+1]-pos[a+1], pos[b+2]-pos[a+2]];
+      var v = [pos[c]-pos[a], pos[c+1]-pos[a+1], pos[c+2]-pos[a+2]];
+      var n = cruz(u, v);
+      [a, b, c].forEach(function (k) { ns[k] += n[0]; ns[k+1] += n[1]; ns[k+2] += n[2]; });
+    }
+    return ns;
+  }
+  var ns = normais(), k = amostra * 3;
+  if (ns[k]*refDir[0] + ns[k+1]*refDir[1] + ns[k+2]*refDir[2] < 0) {
+    for (var i = 0; i < idx.length; i += 3) { var t = idx[i+1]; idx[i+1] = idx[i+2]; idx[i+2] = t; }
+    ns = normais();
+  }
+  var base = P.length / 3;
+  for (var j = 0; j < pos.length / 3; j++) {
+    var n = norm([ns[j*3], ns[j*3+1], ns[j*3+2]]);
+    vert([pos[j*3], pos[j*3+1], pos[j*3+2]], n, [uvs[j*2], uvs[j*2+1]],
+         mat, facFn(j), [1, 1, 1]);
+  }
+  for (var m = 0; m < idx.length; m++) IDX.push(base + idx[m]);
+}
+
+function matRot(rx, ry, rz) {
+  var cx = Math.cos(rx), sx = Math.sin(rx), cy = Math.cos(ry), sy = Math.sin(ry),
+      cz = Math.cos(rz), sz = Math.sin(rz);
+  var X = [1,0,0, 0,cx,-sx, 0,sx,cx], Y = [cy,0,sy, 0,1,0, -sy,0,cy], Z = [cz,-sz,0, sz,cz,0, 0,0,1];
+  function mul(A, B) { var C = new Array(9);
+    for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++)
+      C[i*3+j] = A[i*3]*B[j] + A[i*3+1]*B[3+j] + A[i*3+2]*B[6+j];
+    return C; }
+  return mul(Z, mul(Y, X));
+}
+function transformador(rx, ry, rz, s, tx, ty, tz) {
+  var M = matRot(rx, ry, rz);
+  return function (p) {
+    return [s*(M[0]*p[0]+M[1]*p[1]+M[2]*p[2])+tx,
+            s*(M[3]*p[0]+M[4]*p[1]+M[5]*p[2])+ty,
+            s*(M[6]*p[0]+M[7]*p[1]+M[8]*p[2])+tz];
+  };
+}
+/* anel apoiado: arco inferior dentro da fenda da almofada, diamante no topo */
+var T_ANEL = transformador(0.10, 0.10, -0.02, 1, 0, CENTRO_Y, 0); /* aro assentado na fenda da almofada */
+
+/* aro: perfil em D varrido, ombro no topo */
+(function aro() {
+  var SEG = 220, PROF = 36, pos = [], uvs = [], idx = [], recessos = [];
+  for (var i = 0; i <= SEG; i++) {
+    var a = i / SEG * Math.PI * 2;
+    var dTopo = Math.atan2(Math.sin(a - Math.PI/2), Math.cos(a - Math.PI/2));
+    var ombro = 1 + 0.24 * Math.exp(-dTopo*dTopo / 0.30);
+    for (var j = 0; j <= PROF; j++) {
+      var t = j / PROF * Math.PI * 2, ct = Math.cos(t), st = Math.sin(t), e = 2 / 3.1;
+      var dr = 0.175 * ombro * Math.sign(ct) * Math.pow(Math.abs(ct), e);
+      var dz = 0.135 * (1 + 0.10*(ombro-1)) * Math.sign(st) * Math.pow(Math.abs(st), e);
+      var r = RAIO_ARO + dr;
+      var p = T_ANEL([r*Math.cos(a), r*Math.sin(a), dz]);
+      pos.push(p[0], p[1], p[2]);
+      uvs.push(i / SEG * 8, j / PROF);
+      recessos.push(Math.min(1, Math.max(0, -dr/0.175)) * 0.75 + (dz < 0 ? 0.18 : 0));
+    }
+  }
+  for (var i2 = 0; i2 < SEG; i2++) for (var j2 = 0; j2 < PROF; j2++) {
+    var a0 = i2*(PROF+1)+j2, b0 = a0+PROF+1;
+    idx.push(a0, b0, a0+1, b0, b0+1, a0+1);
+  }
+  var amostra = Math.floor(SEG/4)*(PROF+1) + 0;
+  malhaSuave(pos, uvs, idx, 0, function (j) { return [1, recessos[j], 0]; }, amostra, [0, 1, 0]);
+})();
+
+/* toro generico (eixo Y) */
+function toro(R, r, T, mat, semente) {
+  var SEG = 72, PROF = 20, pos = [], uvs = [], idx = [];
+  for (var i = 0; i <= SEG; i++) {
+    var a = i / SEG * Math.PI * 2;
+    for (var j = 0; j <= PROF; j++) {
+      var t = j / PROF * Math.PI * 2;
+      var rr = R + r * Math.cos(t);
+      var p = T([rr*Math.cos(a), r*Math.sin(t), rr*Math.sin(a)]); /* eixo Y */
+      pos.push(p[0], p[1], p[2]); uvs.push(i/SEG*4, j/PROF);
+    }
+  }
+  for (var i2 = 0; i2 < SEG; i2++) for (var j2 = 0; j2 < PROF; j2++) {
+    var a0 = i2*(PROF+1)+j2, b0 = a0+PROF+1;
+    idx.push(a0, b0, a0+1, b0, b0+1, a0+1);
+  }
+  malhaSuave(pos, uvs, idx, mat, function () { return [semente, 0.25, 0]; }, 0, [1, 0, 0]);
+}
+
+/* cilindro afunilado entre dois pontos */
+function haste(p1, p2, r1, r2, mat, semente) {
+  var eixo = norm(sub(p2, p1));
+  var ref = Math.abs(eixo[1]) > 0.9 ? [1,0,0] : [0,1,0];
+  var u = norm(cruz(ref, eixo)), v = cruz(eixo, u);
+  var SEG = 20, pos = [], uvs = [], idx = [];
+  for (var i = 0; i <= SEG; i++) {
+    var a = i / SEG * Math.PI * 2, ca = Math.cos(a), sa = Math.sin(a);
+    [[p1, r1, 0], [p2, r2, 1]].forEach(function (par) {
+      var p = par[0], r = par[1];
+      pos.push(p[0]+r*(ca*u[0]+sa*v[0]), p[1]+r*(ca*u[1]+sa*v[1]), p[2]+r*(ca*u[2]+sa*v[2]));
+      uvs.push(i/SEG*2, par[2]);
+    });
+  }
+  for (var i2 = 0; i2 < SEG; i2++) {
+    var a0 = i2*2; idx.push(a0, a0+2, a0+1, a0+2, a0+3, a0+1);
+  }
+  malhaSuave(pos, uvs, idx, mat, function () { return [semente, 0.15, 0]; }, 0, u);
+}
+function esfera(r, centro, mat, semente) {
+  var SEG = 24, ANEIS = 16, pos = [], uvs = [], idx = [];
+  for (var i = 0; i <= ANEIS; i++) {
+    var phi = i / ANEIS * Math.PI;
+    for (var j = 0; j <= SEG; j++) {
+      var t = j / SEG * Math.PI * 2;
+      pos.push(centro[0]+r*Math.sin(phi)*Math.cos(t),
+               centro[1]+r*Math.cos(phi),
+               centro[2]+r*Math.sin(phi)*Math.sin(t));
+      uvs.push(j/SEG*2, i/ANEIS);
+    }
+  }
+  for (var i2 = 0; i2 < ANEIS; i2++) for (var j2 = 0; j2 < SEG; j2++) {
+    var a0 = i2*(SEG+1)+j2, b0 = a0+SEG+1;
+    idx.push(a0, b0, a0+1, b0, b0+1, a0+1);
+  }
+  malhaSuave(pos, uvs, idx, mat, function () { return [semente, 0.1, 0]; },
+             Math.floor(ANEIS/2)*(SEG+1), [1, 0, 0]);
+}
+
+/* diamante brilhante: mesa octogonal, kite, coroa, cintura, pavilhao */
+function diamante(T, sementeBase) {
+  var ALT_COROA = 0.34, PROF_PAV = 0.86, R_MESA = 0.56;
+  function pt(ang, r, y) { return T([r*Math.cos(ang), y, r*Math.sin(ang)]); }
+  function uvMesa(ang, r) { return [0.5+0.5*r*Math.cos(ang)/R_MESA, 0.5+0.5*r*Math.sin(ang)/R_MESA]; }
+  var mesa = [], main = [], upper = [], i, ang;
+  for (i = 0; i < 8; i++) {
+    ang = (i + 0.5) * Math.PI / 4;
+    mesa.push({ p: pt(ang, R_MESA, ALT_COROA), uv: uvMesa(ang, R_MESA), ang: ang });
+  }
+  for (i = 0; i < 8; i++) {
+    main.push(pt(i * Math.PI/4, 1.0, 0));
+    upper.push(pt((i + 0.5) * Math.PI/4, 0.985, 0));
+  }
+  var culatra = T([0, -PROF_PAV, 0]);
+  var centroMesa = T([0, ALT_COROA, 0]);
+  for (i = 0; i < 8; i++) {
+    var a = mesa[i], b = mesa[(i+1) % 8];
+    triPlano(centroMesa, a.p, b.p, 2, sementeBase+1, 0,
+             [[0.5,0.5], a.uv, b.uv], [0, 1, 0]);
+  }
+  for (i = 0; i < 8; i++) {
+    var m = main[i], m2 = main[(i+1) % 8], up = upper[i];
+    var tAnt = mesa[(i+7) % 8], t = mesa[i];
+    var radial = [Math.cos(i*Math.PI/4), 0.55, Math.sin(i*Math.PI/4)];
+    triPlano(tAnt.p, t.p, m, 2, sementeBase+10+i, 1, null, radial);
+    triPlano(t.p, up, m, 2, sementeBase+20+i*2, 1, null,
+             [Math.cos((i+0.25)*Math.PI/4), 0.4, Math.sin((i+0.25)*Math.PI/4)]);
+    triPlano(t.p, m2, up, 2, sementeBase+21+i*2, 1, null,
+             [Math.cos((i+0.75)*Math.PI/4), 0.4, Math.sin((i+0.75)*Math.PI/4)]);
+    var mBaixo = pt(i*Math.PI/4, 1.0, -0.035), upBaixo = pt((i+0.5)*Math.PI/4, 0.985, -0.035);
+    var m2Baixo = pt(((i+1)%8)*Math.PI/4, 1.0, -0.035);
+    triPlano(mBaixo, upBaixo, culatra, 2, sementeBase+40+i*2, 2, null,
+             [Math.cos((i+0.25)*Math.PI/4), -0.5, Math.sin((i+0.25)*Math.PI/4)]);
+    triPlano(upBaixo, m2Baixo, culatra, 2, sementeBase+41+i*2, 2, null,
+             [Math.cos((i+0.75)*Math.PI/4), -0.5, Math.sin((i+0.75)*Math.PI/4)]);
+    quadPlano(m, up, upBaixo, mBaixo, 2, sementeBase+60+i, 3,
+              [Math.cos((i+0.25)*Math.PI/4), 0, Math.sin((i+0.25)*Math.PI/4)]);
+    quadPlano(up, m2, m2Baixo, upBaixo, 2, sementeBase+70+i, 3,
+              [Math.cos((i+0.75)*Math.PI/4), 0, Math.sin((i+0.75)*Math.PI/4)]);
+  }
+}
+
+var T_PEDRA = (function () {
+  var local = transformador(0, 0.35, 0, RAIO_DIAMANTE, 0, 0, 0);
+  return function (p) {
+    var q = local(p);
+    return T_ANEL([q[0], q[1] + (GIRDLE_Y - CENTRO_Y), q[2]]);
+  };
+})();
+diamante(T_PEDRA, 100);
+
+/* caixa: trilhos, garras, hastes */
+(function caixa() {
+  var yBase = GIRDLE_Y - CENTRO_Y;   /* coordenadas locais do anel */
+  function L(p) { return T_ANEL(p); }
+  toro(0.370, 0.044, function (p) { return L([p[0], p[1]+yBase-0.16, p[2]]); }, 0, 2);
+  toro(0.318, 0.038, function (p) { return L([p[0], p[1]+yBase-0.34, p[2]]); }, 0, 3);
+  for (var i = 0; i < 4; i++) {
+    var a = Math.PI/4 + i * Math.PI/2, ca = Math.cos(a), sa = Math.sin(a);
+    var pe = [0.33*ca, yBase-0.36, 0.33*sa];
+    var meio = [0.462*ca, yBase-0.05, 0.462*sa];
+    var ponta = [0.432*ca, yBase+0.11, 0.432*sa];
+    haste(L(pe), L(meio), 0.052, 0.044, 0, 4+i);
+    haste(L(meio), L(ponta), 0.044, 0.036, 0, 8+i);
+    esfera(0.052, L(ponta), 0, 12+i);
+    var ombro = [0.62*ca*0.55, RAIO_ARO*Math.sin(Math.PI/2)+0.10, 0.62*sa*0.55];
+    haste(L([0.30*ca, yBase-0.34, 0.30*sa]), L(ombro), 0.040, 0.055, 0, 16+i);
+  }
+})();
+
+/* pave nos ombros */
+[58, 71, 84, 96, 109, 122].forEach(function (graus, k) {
+  var a = graus * Math.PI / 180;
+  var centro = [(RAIO_ARO+0.13)*Math.cos(a), (RAIO_ARO+0.13)*Math.sin(a), 0];
+  var T = (function () {
+    var local = transformador(0, 0.4*k, 0, 0.085, 0, 0, 0);
+    var gira = transformador(0, 0, a - Math.PI/2, 1, 0, 0, 0);
+    return function (p) {
+      var q = gira(local(p));
+      return T_ANEL([q[0]+centro[0], q[1]+centro[1], q[2]+centro[2]]);
+    };
+  })();
+  diamante(T, 300 + k*90);
+  toro(0.082, 0.020, (function () {
+    var gira = transformador(0, 0, a - Math.PI/2, 1, 0, 0, 0);
+    return function (p) {
+      var q = gira(p);
+      return T_ANEL([q[0]+centro[0], q[1]+centro[1]-0.012, q[2]+centro[2]]);
+    };
+  })(), 0, 30+k);
+});
+
+
+/* almofada: superelipsoide achatado */
+(function almofada() {
+  var SEG = 80, ANEIS = 42, E = 0.38, pos = [], uvs = [], idx = [];
+  function sp(v) { return Math.sign(v) * Math.pow(Math.abs(v), E); }
+  for (var i = 0; i <= ANEIS; i++) {
+    var phi = -Math.PI/2 + i / ANEIS * Math.PI;
+    for (var j = 0; j <= SEG; j++) {
+      var t = j / SEG * Math.PI * 2;
+      pos.push(1.28 * sp(Math.cos(phi)) * sp(Math.cos(t)),
+               0.26 + 0.30 * sp(Math.sin(phi)),
+               0.82 * sp(Math.cos(phi)) * sp(Math.sin(t)));
+      uvs.push(j/SEG*4, i/ANEIS);
+    }
+  }
+  for (var i2 = 0; i2 < ANEIS; i2++) for (var j2 = 0; j2 < SEG; j2++) {
+    var a0 = i2*(SEG+1)+j2, b0 = a0+SEG+1;
+    idx.push(a0, b0, a0+1, b0, b0+1, a0+1);
+  }
+  malhaSuave(pos, uvs, idx, 4, function () { return [7, 0, 0]; },
+             Math.floor(ANEIS/2)*(SEG+1) + Math.floor(SEG/4), [0, 0, 1]);
+})();
+
+/* mesa e fundo */
+(function mesaEFundo() {
+  var y = 0, x0 = -16, x1 = 16, z0 = -5.2, z1 = 11;
+  quadPlano([x0,y,z1],[x1,y,z1],[x1,y,z0],[x0,y,z0], 1, 0, 0, [0,1,0]);
+  triPlano([-16,0,-5.2],[16,0,-5.2],[16,10,-5.2], 3, 0, 0, [[0,0],[1,0],[1,1]], [0,0,1]);
+  triPlano([-16,0,-5.2],[16,10,-5.2],[-16,10,-5.2], 3, 0, 0, [[0,0],[1,1],[0,1]], [0,0,1]);
+})();
+
+function buffer(dados, alvo) {
+  var b = gl.createBuffer();
+  gl.bindBuffer(alvo || gl.ARRAY_BUFFER, b);
+  gl.bufferData(alvo || gl.ARRAY_BUFFER, dados, gl.STATIC_DRAW);
+  return b;
+}
+var bufPos = buffer(new Float32Array(P)), bufNor = buffer(new Float32Array(NR)),
+    bufUv = buffer(new Float32Array(UV)), bufMat = buffer(new Float32Array(MAT)),
+    bufFac = buffer(new Float32Array(FAC)), bufBary = buffer(new Float32Array(BARY));
+var bufIdx = buffer(new Uint32Array(IDX), gl.ELEMENT_ARRAY_BUFFER);
+gl.getExtension("OES_element_index_uint");
+function atributo(nome, buf, tam) {
+  var loc = gl.getAttribLocation(prog, nome);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+}
+atributo("aPos", bufPos, 3); atributo("aNor", bufNor, 3); atributo("aUv", bufUv, 2);
+atributo("aMat", bufMat, 1); atributo("aFacet", bufFac, 3); atributo("aBary", bufBary, 3);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIdx);
+var uProj = gl.getUniformLocation(prog, "uProj"), uView = gl.getUniformLocation(prog, "uView"),
+    uCam = gl.getUniformLocation(prog, "uCam"), uTempo = gl.getUniformLocation(prog, "uTempo"),
+    uLuz = gl.getUniformLocation(prog, "uLuz"), uRes = gl.getUniformLocation(prog, "uRes");
+
+var azimute = 0.34, polar = 1.08, distancia = 6.7;
+var AZ0 = azimute, PO0 = polar, DI0 = distancia;
+var alvo = [-0.34, 1.52, 0]; /* peca deslocada p/ direita, longe do HUD */
+var arrastando = false, ultimoX = 0, ultimoY = 0, ultimaInteracao = -1e9;
+var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function perspectiva(fov, aspecto, perto, longe) {
+  var f = 1 / Math.tan(fov/2), nf = 1 / (perto - longe);
+  return [f/aspecto,0,0,0, 0,f,0,0, 0,0,(longe+perto)*nf,-1, 0,0,2*longe*perto*nf,0];
+}
+function olhar(olho, centro, cima) {
+  var z = norm(sub(olho, centro)), x = norm(cruz(cima, z)), y = cruz(z, x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+          -(x[0]*olho[0]+x[1]*olho[1]+x[2]*olho[2]),
+          -(y[0]*olho[0]+y[1]*olho[1]+y[2]*olho[2]),
+          -(z[0]*olho[0]+z[1]*olho[1]+z[2]*olho[2]),1];
+}
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(window.innerWidth * dpr);
+  canvas.height = Math.round(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensionar);
+redimensionar();
+
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  azimute -= (e.clientX - ultimoX) * 0.005;
+  polar = Math.min(1.45, Math.max(0.45, polar - (e.clientY - ultimoY) * 0.004));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+  ultimaInteracao = performance.now();
+});
+function soltar() { arrastando = false; ultimaInteracao = performance.now(); }
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  distancia = Math.min(DIST_MAX, Math.max(DIST_MIN, distancia + e.deltaY * 0.004));
+  ultimaInteracao = performance.now();
+}, { passive:false });
+canvas.addEventListener("dblclick", function () {
+  azimute = AZ0; polar = PO0; distancia = DI0;
+});
+window.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft") azimute += 0.08;
+  else if (e.key === "ArrowRight") azimute -= 0.08;
+  else if (e.key === "ArrowUp") polar = Math.max(0.45, polar - 0.05);
+  else if (e.key === "ArrowDown") polar = Math.min(1.45, polar + 0.05);
+  else return;
+  ultimaInteracao = performance.now();
+});
+
+var visivel = true;
+document.addEventListener("visibilitychange", function () { visivel = !document.hidden; });
+
+gl.enable(gl.DEPTH_TEST);
+gl.clearColor(0.05, 0.045, 0.04, 1);
+
+var inicio = performance.now(), ultimoQuadro = inicio;
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (!visivel) { ultimoQuadro = agora; return; }
+  var dt = Math.min(0.05, (agora - ultimoQuadro) / 1000); ultimoQuadro = agora;
+  var t = reduzido ? 2.4 : (agora - inicio) / 1000;
+  if (!reduzido && !arrastando && agora - ultimaInteracao > 3000) azimute += dt * 0.055;
+
+  var aspecto = canvas.width / canvas.height;
+  var afastar = aspecto < 1.1 ? Math.min(1.95, 1.28 / aspecto) : 1; /* estreito: recua p/ HUD nao cobrir */
+  var alvoQ = aspecto < 1.1 ? [0, 1.34, 0] : alvo;
+  var distQ = distancia * afastar;
+  var olho = [alvoQ[0] + distQ * Math.sin(polar) * Math.sin(azimute),
+              alvoQ[1] + distQ * Math.cos(polar),
+              alvoQ[2] + distQ * Math.sin(polar) * Math.cos(azimute)];
+  var balanco = reduzido ? 0 : Math.sin(t * 0.22) * 0.10;
+  var luz = norm([-0.55 + balanco, 0.78, 0.55 + balanco * 0.6]);
+
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix4fv(uProj, false, perspectiva(0.66, aspecto, 0.1, 60));
+  gl.uniformMatrix4fv(uView, false, olhar(olho, alvoQ, [0,1,0]));
+  gl.uniform3fv(uCam, olho);
+  gl.uniform1f(uTempo, t);
+  gl.uniform3fv(uLuz, luz);
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+  gl.drawElements(gl.TRIANGLES, IDX.length, gl.UNSIGNED_INT, 0);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

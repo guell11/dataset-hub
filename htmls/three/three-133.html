@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trenzinho no viaduto</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #17351f; color: #f4f1e6;
+    min-height: 100dvh; display: flex; flex-direction: column;
+  }
+  header {
+    background: #17351f; padding: 14px 20px 10px;
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 1.35rem; letter-spacing: .01em; }
+  header p { color: #c9dcbe; font-size: .95rem; }
+  main { flex: 1; min-height: 320px; position: relative; }
+  canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer {
+    background: #17351f; padding: 12px 20px 16px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer;
+    background: #f2b234; color: #2a1c05; border: 0; border-radius: 12px;
+    padding: 9px 16px;
+  }
+  button:hover { background: #ffc44d; }
+  button:focus-visible, canvas:focus-visible { outline: 3px solid #ffffff; outline-offset: 2px; }
+  #estado { color: #ffe9b0; font-weight: 600; }
+  .dica { color: #c9dcbe; font-size: .9rem; margin-left: auto; }
+  @media (max-width: 560px) {
+    header { padding: 12px 14px 8px; }
+    footer { padding: 10px 14px 14px; }
+    .dica { margin-left: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Trenzinho no viaduto</h1>
+  <p>Ele sai de um túnel, cruza o vale lá no alto e some no outro morro.</p>
+</header>
+<main>
+  <canvas id="cena" tabindex="0" aria-label="Cena 3D de um trem vermelho atravessando um viaduto entre montanhas, entrando e saindo de túneis. Arraste para girar a câmera."></canvas>
+</main>
+<footer>
+  <button id="btnPausa" type="button">Pausar</button>
+  <button id="btnVelocidade" type="button">Acelerar o trem</button>
+  <button id="btnVista" type="button">Mudar a vista</button>
+  <span id="estado" role="status">atravessando o viaduto</span>
+  <span class="dica">Arraste pra girar · role pra aproximar</span>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const btnPausa = document.getElementById("btnPausa");
+const btnVelocidade = document.getElementById("btnVelocidade");
+const btnVista = document.getElementById("btnVista");
+const estado = document.getElementById("estado");
+
+let posicaoTrem = -5;          // x da frente da locomotiva no caminho
+let velocidade = 5.2;          // unidades por segundo
+let multiplicador = 1;
+let pausado = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let tempo = 0;
+let anguloY = 0.34, anguloX = 0.30, zoom = 1;
+let vistaAtual = 0;
+const vistas = [[0.34, 0.30], [-0.62, 0.22], [0.02, 0.62]];
+let estadoAtual = "";
+if (pausado) btnPausa.textContent = "Continuar";
+
+// ---------- geometria: tudo vira triângulos com cor e normal ----------
+let pos = [], nor = [], corArr = [];
+function escurecer(cor, f) { return [cor[0] * f, cor[1] * f, cor[2] * f]; }
+function tri(a, b, c, cor) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const m = Math.hypot(nx, ny, nz) || 1; nx /= m; ny /= m; nz /= m;
+  for (const p of [a, b, c]) { pos.push(p[0], p[1], p[2]); nor.push(nx, ny, nz); corArr.push(cor[0], cor[1], cor[2]); }
+}
+function quad(a, b, c, d, cor) { tri(a, b, c, cor); tri(a, c, d, cor); }
+function girar(p, cx, cy, cz, ry) {
+  const c = Math.cos(ry), s = Math.sin(ry);
+  return [cx + p[0] * c + p[2] * s, cy + p[1], cz - p[0] * s + p[2] * c];
+}
+function caixa(cx, cy, cz, sx, sy, sz, cor, ry) {
+  ry = ry || 0;
+  const x = sx / 2, y = sy / 2, z = sz / 2;
+  const v = [[-x,-y,-z],[x,-y,-z],[x,y,-z],[-x,y,-z],[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z]]
+    .map(p => girar(p, cx, cy, cz, ry));
+  quad(v[4], v[5], v[6], v[7], cor);                 // frente +z
+  quad(v[1], v[0], v[3], v[2], escurecer(cor, .82)); // trás
+  quad(v[5], v[1], v[2], v[6], escurecer(cor, .92)); // direita
+  quad(v[0], v[4], v[7], v[3], escurecer(cor, .88)); // esquerda
+  quad(v[7], v[6], v[2], v[3], escurecer(cor, 1.06));// topo
+  quad(v[0], v[1], v[5], v[4], escurecer(cor, .7));  // base
+}
+function cone(cx, baseY, cz, raio, altura, cor, lados) {
+  const topo = [cx, baseY + altura, cz];
+  for (let i = 0; i < lados; i++) {
+    const a1 = i / lados * Math.PI * 2, a2 = (i + 1) / lados * Math.PI * 2;
+    const p1 = [cx + Math.cos(a1) * raio, baseY, cz + Math.sin(a1) * raio];
+    const p2 = [cx + Math.cos(a2) * raio, baseY, cz + Math.sin(a2) * raio];
+    tri(p1, p2, topo, escurecer(cor, i % 2 ? .9 : 1.04));
+  }
+}
+function cilindro(cx, cy, cz, raio, comp, cor, eixo, ry) {
+  ry = ry || 0;
+  const lados = 12, anelA = [], anelB = [];
+  for (let i = 0; i < lados; i++) {
+    const a = i / lados * Math.PI * 2, co = Math.cos(a) * raio, si = Math.sin(a) * raio;
+    let pa, pb;
+    if (eixo === "x") { pa = [-comp/2, co, si]; pb = [comp/2, co, si]; }
+    else if (eixo === "z") { pa = [co, si, -comp/2]; pb = [co, si, comp/2]; }
+    else { pa = [co, -comp/2, si]; pb = [co, comp/2, si]; }
+    anelA.push(girar(pa, cx, cy, cz, ry)); anelB.push(girar(pb, cx, cy, cz, ry));
+  }
+  const centroA = girar(eixo === "x" ? [-comp/2,0,0] : eixo === "z" ? [0,0,-comp/2] : [0,-comp/2,0], cx, cy, cz, ry);
+  const centroB = girar(eixo === "x" ? [comp/2,0,0] : eixo === "z" ? [0,0,comp/2] : [0,comp/2,0], cx, cy, cz, ry);
+  for (let i = 0; i < lados; i++) {
+    const j = (i + 1) % lados;
+    quad(anelA[i], anelB[i], anelB[j], anelA[j], escurecer(cor, i % 2 ? .92 : 1.03));
+    tri(centroB, anelB[i], anelB[j], cor);
+    tri(centroA, anelA[j], anelA[i], escurecer(cor, .85));
+  }
+}
+function esfera(cx, cy, cz, rx, ry2, rz, cor) {
+  const lat = 8, lon = 12;
+  const ponto = (i, j) => {
+    const t = i / lat * Math.PI, f = j / lon * Math.PI * 2;
+    return [cx + Math.sin(t) * Math.cos(f) * rx, cy + Math.cos(t) * ry2, cz + Math.sin(t) * Math.sin(f) * rz];
+  };
+  for (let i = 0; i < lat; i++) for (let j = 0; j < lon; j++)
+    quad(ponto(i, j), ponto(i, j + 1), ponto(i + 1, j + 1), ponto(i + 1, j), escurecer(cor, .94 + .06 * Math.sin(j)));
+}
+// arco de portal de túnel: frente voltada para dir (-1 = olha pra -x)
+function portal(cx, baseY, cz, meiaLarg, reto, esp, cor, dir) {
+  const pts = [[-meiaLarg, 0], [meiaLarg, 0], [meiaLarg, reto]];
+  for (let i = 1; i < 8; i++) {
+    const a = i / 8 * Math.PI;
+    pts.push([Math.cos(a) * meiaLarg, reto + Math.sin(a) * meiaLarg]);
+  }
+  pts.push([-meiaLarg, reto]);
+  const frenteX = cx + dir * esp / 2, fundoX = cx - dir * esp / 2;
+  const frente = pts.map(p => [frenteX, baseY + p[1], cz + p[0]]);
+  const fundo = pts.map(p => [fundoX, baseY + p[1], cz + p[0]]);
+  const centro = [frenteX, baseY + reto * .55, cz];
+  for (let i = 0; i < pts.length; i++) {
+    const j = (i + 1) % pts.length;
+    if (dir < 0) tri(centro, frente[i], frente[j], cor);
+    else tri(centro, frente[j], frente[i], cor);
+    quad(frente[i], fundo[i], fundo[j], frente[j], escurecer(cor, .8));
+  }
+}
+
+// ---------- o caminho: curva suave sobre o viaduto ----------
+function caminho(x) {
+  const xc = Math.max(-20, Math.min(20, x));
+  const z = 2.4 * Math.sin((xc + 20) / 40 * Math.PI);
+  const dz = 2.4 * Math.PI / 40 * Math.cos((xc + 20) / 40 * Math.PI);
+  return { x: x, z: z, guinada: -Math.atan(dz), dz: dz };
+}
+function noCaminho(x, deslocZ) {
+  const c = caminho(x), m = Math.hypot(1, c.dz);
+  return { x: c.x - c.dz / m * deslocZ, z: c.z + 1 / m * deslocZ, guinada: c.guinada };
+}
+
+// ---------- cenário ----------
+const PEDRA = [.78, .74, .68], PEDRA_ESC = [.62, .58, .52];
+function desenharCenario() {
+  caixa(0, -6.3, -2, 110, .6, 64, [.42, .68, .34]);            // vale
+  caixa(4, -5.92, 0, 4.6, .16, 46, [.22, .58, .85]);           // rio
+  // montanhas do fundo com neve
+  const fundos = [[-18, -16, 14, 20, [.36, .55, .52]], [0, -20, 16, 24, [.32, .5, .55]], [19, -16, 13, 18, [.38, .57, .5]]];
+  for (const [x, z, r, h, cor] of fundos) {
+    cone(x, -6, z, r, h, cor, 9);
+    cone(x, -6 + h - 4.6, z, r * 4.6 / h + .25, 4.6, [.96, .97, .98], 9);
+  }
+  // morros dos túneis
+  cone(-26, -6, -1, 11, 16, [.24, .54, .3], 11);
+  cone(26, -6, -1, 11, 16, [.26, .56, .31], 11);
+  portal(-19.4, .05, 0, 1.78, 1.95, .9, PEDRA, 1);
+  portal(-19.15, .05, 0, 1.38, 1.72, .5, [.09, .09, .11], 1);
+  portal(19.4, .05, 0, 1.78, 1.95, .9, PEDRA, -1);
+  portal(19.15, .05, 0, 1.38, 1.72, .5, [.09, .09, .11], -1);
+  // tabuleiro, parapeitos, dormentes e trilhos seguindo a curva
+  for (let x = -20; x < 20; x += 2) {
+    const c = caminho(x + 1);
+    caixa(c.x, 0, c.z, 2.2, .5, 3.5, PEDRA, c.guinada);
+    for (const lado of [-1.58, 1.58]) {
+      const p = noCaminho(x + 1, lado);
+      caixa(p.x, .48, p.z, 2.2, .46, .3, PEDRA_ESC, p.guinada);
+    }
+    for (const lado of [-.56, .56]) {
+      const p = noCaminho(x + 1, lado);
+      caixa(p.x, .44, p.z, 2.2, .12, .15, [.3, .3, .34], p.guinada);
+    }
+  }
+  for (let x = -19.5; x <= 19.5; x += 1.3) {
+    const c = caminho(x);
+    caixa(c.x, .32, c.z, .55, .12, 1.8, [.45, .3, .18], c.guinada);
+  }
+  // pilares até o vale
+  for (const x of [-16, -8, 0, 8, 16]) {
+    const c = caminho(x);
+    caixa(c.x, -3.1, c.z, 1.5, 5.8, 2.3, PEDRA, c.guinada);
+    caixa(c.x, -.48, c.z, 2.1, .5, 3.1, PEDRA_ESC, c.guinada);
+    caixa(c.x, -5.8, c.z, 2.2, .5, 3.0, PEDRA_ESC, c.guinada);
+  }
+  // arvorezinhas do vale
+  for (const [x, z, s] of [[-13, 7, 1], [13, 8, 1.15], [-7, 10, .85], [9, -8, 1], [-15, -7, 1.1], [16, -6, .9]]) {
+    cilindro(x, -5.2, z, .22 * s, 1.6 * s, [.45, .3, .18], "y", 0);
+    cone(x, -4.6, z, 1.25 * s, 2.6 * s, [.18, .48, .26], 8);
+    cone(x, -3.2, z, .9 * s, 2.0 * s, [.22, .54, .3], 8);
+  }
+  // sol e nuvens preguiçosas
+  esfera(-21, 11.2, -18, 2.3, 2.3, 2.3, [1, .82, .3]);
+  const nuvens = [[-13, 10.6, -13], [7, 11.6, -15], [17, 10.2, -11]];
+  for (const [x, y, z] of nuvens) {
+    const dx = ((x + tempo * .35 + 30) % 60) - 30;
+    esfera(dx, y, z, 2.6, .85, 1.3, [.98, .99, 1]);
+    esfera(dx + 1.7, y + .35, z, 1.7, .75, 1.1, [.98, .99, 1]);
+    esfera(dx - 1.8, y + .2, z, 1.5, .65, 1.0, [.95, .97, 1]);
+  }
+}
+
+// ---------- trem ----------
+function local(base, lx, ly, lz) {
+  const c = Math.cos(base.guinada), s = Math.sin(base.guinada);
+  return [base.x + lx * c + lz * s, ly, base.z - lx * s + lz * c];
+}
+function rodas(base, lx, raio) {
+  for (const lz of [-.82, .82]) {
+    const p = local(base, lx, .5 + raio, lz);
+    cilindro(p[0], p[1], p[2], raio, .2, [.16, .16, .2], "z", base.guinada);
+  }
+}
+function desenharVagao(xCentro, cor) {
+  const b = caminho(xCentro);
+  let p = local(b, 0, 1.02, 0); caixa(p[0], p[1], p[2], 3.7, .28, 1.75, [.25, .25, .3], b.guinada);
+  p = local(b, 0, 1.92, 0); caixa(p[0], p[1], p[2], 3.6, 1.55, 1.95, cor, b.guinada);
+  p = local(b, 0, 2.82, 0); caixa(p[0], p[1], p[2], 3.85, .24, 2.15, [.32, .3, .34], b.guinada);
+  for (const lz of [-.99, .99]) for (const lx of [-1.15, 0, 1.15]) {
+    p = local(b, lx, 2.12, lz); caixa(p[0], p[1], p[2], .72, .62, .06, [.75, .88, .95], b.guinada);
+  }
+  rodas(b, -1.25, .34); rodas(b, 1.25, .34);
+}
+function desenharLocomotiva(xCentro) {
+  const b = caminho(xCentro), VERMELHO = [.82, .18, .14];
+  let p = local(b, 0, 1.02, 0); caixa(p[0], p[1], p[2], 4.3, .3, 1.85, [.25, .25, .3], b.guinada);
+  p = local(b, .75, 1.98, 0); cilindro(p[0], p[1], p[2], .64, 2.4, VERMELHO, "x", b.guinada);
+  p = local(b, 1.98, 1.98, 0); cilindro(p[0], p[1], p[2], .66, .18, [.3, .3, .34], "x", b.guinada);
+  p = local(b, -1.35, 2.05, 0); caixa(p[0], p[1], p[2], 1.55, 1.95, 2.05, escurecer(VERMELHO, .88), b.guinada);
+  p = local(b, -1.35, 3.12, 0); caixa(p[0], p[1], p[2], 1.8, .2, 2.3, [.32, .3, .34], b.guinada);
+  for (const lz of [-1.04, 1.04]) {
+    p = local(b, -1.35, 2.45, lz); caixa(p[0], p[1], p[2], .8, .7, .06, [.75, .88, .95], b.guinada);
+  }
+  p = local(b, 1.55, 2.82, 0); cilindro(p[0], p[1], p[2], .23, .55, [.2, .2, .24], "y", b.guinada);
+  p = local(b, .55, 2.62, 0); esfera(p[0], p[1], p[2], .34, .3, .34, [.95, .7, .22]);
+  p = local(b, 2.12, 1.98, 0); esfera(p[0], p[1], p[2], .2, .2, .2, [1, .9, .45]);
+  rodas(b, -1.45, .44); rodas(b, .1, .44); rodas(b, 1.55, .34);
+  // fumacinha, só fora do túnel
+  if (Math.abs(xCentro) < 17.5) {
+    for (let i = 0; i < 4; i++) {
+      const fase = (tempo * .5 + i / 4) % 1;
+      p = local(b, 1.55 - fase * 2.4, 3.3 + fase * 1.7, 0);
+      const r = .26 + fase * .5;
+      esfera(p[0], p[1], p[2], r, r * .8, r, escurecer([.97, .97, .97], 1 - fase * .12));
+    }
+  }
+}
+function desenharTrem() {
+  desenharLocomotiva(posicaoTrem - 2.15);
+  desenharVagao(posicaoTrem - 6.55, [.1, .55, .6]);
+  desenharVagao(posicaoTrem - 10.6, [.95, .68, .16]);
+  desenharVagao(posicaoTrem - 14.65, [.3, .62, .34]);
+}
+
+// ---------- matrizes e shader ----------
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), d = 1 / (perto - longe);
+  return [f / aspecto, 0, 0, 0, 0, f, 0, 0, 0, 0, (longe + perto) * d, -1, 0, 0, 2 * longe * perto * d, 0];
+}
+function olhar(olho, alvo) {
+  let zx = olho[0] - alvo[0], zy = olho[1] - alvo[1], zz = olho[2] - alvo[2];
+  let m = Math.hypot(zx, zy, zz); zx /= m; zy /= m; zz /= m;
+  let xx = zz, xy = 0, xz = -zx; // up (0,1,0) x z
+  m = Math.hypot(xx, xy, xz) || 1; xx /= m; xz /= m;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return [xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+    -(xx * olho[0] + xy * olho[1] + xz * olho[2]),
+    -(yx * olho[0] + yy * olho[1] + yz * olho[2]),
+    -(zx * olho[0] + zy * olho[1] + zz * olho[2]), 1];
+}
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++)
+    for (let k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+const vs = `attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCor;
+uniform mat4 uMVP; varying vec3 vCor; varying vec3 vNor; varying float vDist;
+void main(){ vec4 p = uMVP * vec4(aPos, 1.0); gl_Position = p;
+  vCor = aCor; vNor = aNor; vDist = p.w; }`;
+const fs = `precision mediump float;
+varying vec3 vCor; varying vec3 vNor; varying float vDist;
+void main(){
+  vec3 luz = normalize(vec3(-0.45, 0.8, 0.55));
+  float dif = max(dot(normalize(vNor), luz), 0.0);
+  vec3 cor = vCor * (0.58 + 0.52 * dif);
+  float neblina = smoothstep(55.0, 110.0, vDist);
+  cor = mix(cor, vec3(0.75, 0.89, 0.95), neblina * 0.55);
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo); gl.shaderSource(s, fonte); gl.compileShader(s); return s;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, vs));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(programa); gl.useProgram(programa);
+const locPos = gl.getAttribLocation(programa, "aPos");
+const locNor = gl.getAttribLocation(programa, "aNor");
+const locCor = gl.getAttribLocation(programa, "aCor");
+const locMVP = gl.getUniformLocation(programa, "uMVP");
+const bufPos = gl.createBuffer(), bufNor = gl.createBuffer(), bufCor = gl.createBuffer();
+function enviar(buf, dados, loc) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+}
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+function desenhar() {
+  redimensionar();
+  pos = []; nor = []; corArr = [];
+  desenharCenario(); desenharTrem();
+  const aspecto = canvas.width / canvas.height;
+  const fov = aspecto < 1 ? .95 : .74;
+  const distancia = Math.min(78, Math.max(38, 23.5 / (Math.tan(fov / 2) * aspecto))) * zoom;
+  const alvo = [0, .4, 0];
+  const olho = [
+    alvo[0] + distancia * Math.sin(anguloY) * Math.cos(anguloX),
+    alvo[1] + distancia * Math.sin(anguloX),
+    alvo[2] + distancia * Math.cos(anguloY) * Math.cos(anguloX)
+  ];
+  const mvp = multiplicar(perspectiva(fov, aspecto, .1, 220), olhar(olho, alvo));
+  gl.uniformMatrix4fv(locMVP, false, mvp);
+  gl.clearColor(.75, .89, .95, 1);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  enviar(bufPos, pos, locPos); enviar(bufNor, nor, locNor); enviar(bufCor, corArr, locCor);
+  gl.drawArrays(gl.TRIANGLES, 0, pos.length / 3);
+}
+
+// ---------- movimento e controles ----------
+let ultimo = performance.now();
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  const dt = Math.min(.05, (agora - ultimo) / 1000); ultimo = agora;
+  if (!pausado && !document.hidden) {
+    tempo += dt;
+    posicaoTrem += velocidade * multiplicador * dt;
+    if (posicaoTrem > 37) posicaoTrem = -25; // some num túnel, nasce no outro
+    const novo = posicaoTrem > 20 ? "dentro do túnel…" :
+      posicaoTrem < -18 ? "saindo do túnel" : "atravessando o viaduto";
+    if (novo !== estadoAtual) { estadoAtual = novo; estado.textContent = novo; }
+  }
+  desenhar();
+}
+requestAnimationFrame(quadro);
+
+btnPausa.addEventListener("click", () => {
+  pausado = !pausado;
+  btnPausa.textContent = pausado ? "Continuar" : "Pausar";
+});
+btnVelocidade.addEventListener("click", () => {
+  multiplicador = multiplicador === 1 ? 2.2 : 1;
+  btnVelocidade.textContent = multiplicador === 1 ? "Acelerar o trem" : "Voltar ao normal";
+});
+btnVista.addEventListener("click", () => {
+  vistaAtual = (vistaAtual + 1) % vistas.length;
+  anguloY = vistas[vistaAtual][0]; anguloX = vistas[vistaAtual][1];
+});
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+canvas.addEventListener("pointerdown", e => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!arrastando) return;
+  anguloY = Math.max(-1.1, Math.min(1.1, anguloY - (e.clientX - ultimoX) * .005));
+  anguloX = Math.max(.08, Math.min(.95, anguloX + (e.clientY - ultimoY) * .004));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  zoom = Math.max(.62, Math.min(1.5, zoom + Math.sign(e.deltaY) * .08));
+}, { passive: false });
+window.addEventListener("resize", redimensionar);
+</script>
+</body>
+</html>

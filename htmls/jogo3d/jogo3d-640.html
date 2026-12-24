@@ -1,0 +1,1338 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Plantio de Milho — Trator na Planície</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#9fc9dd;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{position:fixed;z-index:5;background:#17351f;border:3px solid #f2c230;border-radius:16px;box-shadow:0 6px 18px rgba(0,0,0,.35);padding:10px 14px}
+#hud{top:14px;left:14px;width:238px}
+#hud h1{font-size:19px;letter-spacing:.02em;color:#ffe9a8;margin-bottom:6px}
+.row{display:flex;justify-content:space-between;gap:10px;font-size:14px;line-height:1.55}
+.row b{font-variant-numeric:tabular-nums;color:#fff}
+#progressTrack{height:14px;background:#0c2113;border:2px solid #f2c230;border-radius:8px;overflow:hidden;margin:7px 0 4px}
+#progressFill{height:100%;width:0%;background:#7ec850;transition:width .25s}
+#goalPanel{top:14px;right:14px;width:222px;background:#2a1f0e}
+#goalPanel h2{font-size:15px;color:#ffe9a8;margin-bottom:5px}
+#goalPanel p{font-size:13px;line-height:1.45}
+#msg{left:50%;transform:translateX(-50%);bottom:16px;z-index:6;display:flex;align-items:center;gap:12px;max-width:min(620px,calc(100vw - 28px));background:#17351f;border:3px solid #f2c230;border-radius:16px;box-shadow:0 6px 18px rgba(0,0,0,.35);padding:9px 12px 9px 16px}
+#msgText{font-size:14px;line-height:1.35}
+#restartBtn{flex:0 0 auto;background:#f2c230;color:#17351f;border:0;border-radius:12px;padding:9px 13px;font:700 14px system-ui,sans-serif;cursor:pointer}
+#restartBtn:active{transform:translateY(1px)}
+#touch{position:fixed;inset:auto 0 0 0;z-index:7;display:none;justify-content:space-between;padding:0 14px 14px;pointer-events:none}
+.cluster{display:flex;gap:10px;pointer-events:auto}
+.tbtn{width:62px;height:62px;border-radius:18px;border:3px solid #f2c230;background:#17351f;color:#ffe9a8;font:700 15px system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+.tbtn:active{background:#2c5c36}
+.tbtn.wide{width:76px;font-size:13px}
+@media(pointer:coarse){#touch{display:flex}#msg{bottom:92px}}
+@media(max-width:640px){
+ #hud{top:10px;left:10px;width:172px;padding:8px 10px}
+ #hud h1{font-size:16px}.row{font-size:12.5px}
+ #goalPanel{top:10px;right:10px;width:152px;padding:8px 10px}
+ #goalPanel p{font-size:12px}
+ #msgText{font-size:12.5px}
+}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+
+<section id="hud" class="panel" aria-label="Estado do plantio">
+  <h1>Plantio de Milho</h1>
+  <div id="progressTrack"><div id="progressFill"></div></div>
+  <div class="row"><span>Plantado</span><b id="plantedCount">0 / 360</b></div>
+  <div class="row"><span>Sementes</span><b id="seedCount">430</b></div>
+  <div class="row"><span>Tempo</span><b id="timeCount">2:20</b></div>
+  <div class="row"><span>Velocidade</span><b id="speedCount">0 km/h</b></div>
+  <div class="row"><span>Plantadeira</span><b id="planterState">Ligada</b></div>
+</section>
+
+<aside id="goalPanel" class="panel" aria-label="Objetivo">
+  <h2>Objetivo</h2>
+  <p>Plante <b>360 mudas</b> nas fileiras antes de acabar o tempo ou as sementes. W acelera, S freia/ré, A/D vira, espaço liga/desliga a plantadeira.</p>
+  <div class="row"><span>Pontos</span><b id="scoreCount">0</b></div>
+</aside>
+
+<div id="msg"><span id="msgText">Acelere com W e siga pela fileira. A plantadeira já está ligada.</span><button id="restartBtn" type="button">Reiniciar (R)</button></div>
+
+<nav id="touch" aria-label="Controles de toque">
+  <div class="cluster">
+    <button class="tbtn" id="btnLeft" type="button" aria-label="Virar à esquerda">◀</button>
+    <button class="tbtn" id="btnRight" type="button" aria-label="Virar à direita">▶</button>
+  </div>
+  <div class="cluster">
+    <button class="tbtn wide" id="btnPlant" type="button">Semear</button>
+    <button class="tbtn" id="btnBrake" type="button" aria-label="Frear ou ré">▼</button>
+    <button class="tbtn" id="btnGas" type="button" aria-label="Acelerar">▲</button>
+  </div>
+</nav>
+
+<script>
+"use strict";
+/* Plantio de Milho — WebGL puro, offline, zero recurso externo.
+   Referencial: frente inicial = -Z, câmera atrás olhando -Z, +X = direita da tela.
+   D vira para +X (direita), A vira para -X (esquerda). */
+const canvas = document.getElementById("glcanvas");
+const gl = canvas.getContext("webgl", {antialias:true, alpha:false});
+if (!gl) { document.getElementById("msgText").textContent = "Este aparelho não abriu WebGL."; throw new Error("sem WebGL"); }
+const extInst = gl.getExtension("ANGLE_instanced_arrays");
+
+const FIELD = {x0:-30, x1:30, z0:-150, z1:34};
+const GOAL = 360, SEEDS0 = 430, TIME0 = 140;
+const MAX_FWD = 13, MAX_REV = 4.5, ACCEL = 5.5, BRAKE = 9;
+const SUN_DIR = (() => { const v=[-0.58,0.17,-0.30], l=Math.hypot(v[0],v[1],v[2]); return [v[0]/l,v[1]/l,v[2]/l]; })();
+const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+let tractor = {x:0, z:26, yaw:0, speed:0, steer:0, wheelSpin:0};
+let planterOn = true, plantedCount = 0, seeds = SEEDS0, timeLeft = TIME0;
+let gameState = "jogando", paused = false, score = 0, collisions = 0, elapsed = 0;
+let cells = [], colliders = [], segColliders = [], particles = [];
+let inputState = {left:false, right:false, gas:false, brake:false};
+let camPos = {x:0, y:9, z:44};
+let sproutDirty = true, hitCooldown = 0, dustAcc = 0;
+
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function smoothstep(a,b,x){ const t=clamp((x-a)/(b-a),0,1); return t*t*(3-2*t); }
+function hash2(x,z){ const s=Math.sin(x*127.1+z*311.7)*43758.5453; return s-Math.floor(s); }
+function noise2(x,z){
+  const xi=Math.floor(x), zi=Math.floor(z), xf=x-xi, zf=z-zi;
+  const u=xf*xf*(3-2*xf), v=zf*zf*(3-2*zf);
+  return lerp(lerp(hash2(xi,zi),hash2(xi+1,zi),u), lerp(hash2(xi,zi+1),hash2(xi+1,zi+1),u), v);
+}
+function fbm(x,z){
+  let a=0.5, f=1, s=0, n=0;
+  for (let i=0;i<4;i++){ s+=a*noise2(x*f,z*f); n+=a; a*=0.5; f*=2.03; }
+  return s/n;
+}
+let rngState = 640;
+function rng(){ rngState|=0; rngState=(rngState+0x6D2B79F5)|0; let t=Math.imul(rngState^(rngState>>>15),1|rngState); t=(t+Math.imul(t^(t>>>7),61|t))^t; return ((t^(t>>>14))>>>0)/4294967296; }
+function hexColor(h){
+  const n=parseInt(h.slice(1),16);
+  return [Math.pow(((n>>16)&255)/255,2.2), Math.pow(((n>>8)&255)/255,2.2), Math.pow((n&255)/255,2.2)];
+}
+function mixColor(a,b,t){ return [lerp(a[0],b[0],t), lerp(a[1],b[1],t), lerp(a[2],b[2],t)]; }
+function shadeColor(c,f){ return [c[0]*f, c[1]*f, c[2]*f]; }
+
+function rectDist(x,z,x0,x1,z0,z1){
+  const dx=Math.max(x0-x,0,x-x1), dz=Math.max(z0-z,0,z-z1);
+  return Math.hypot(dx,dz);
+}
+function terrainH(x,z){
+  const dField = rectDist(x,z,FIELD.x0-3,FIELD.x1+3,FIELD.z0-5,FIELD.z1+5);
+  const dPad = rectDist(x,z,-74,-38,-46,20);
+  const flat = Math.min(smoothstep(0,26,dField), smoothstep(0,20,dPad));
+  let h = (fbm(x*0.012+3.1, z*0.012+7.7)-0.5)*4.4 + (fbm(x*0.055, z*0.055)-0.5)*0.7;
+  const r = Math.hypot(x*0.82, z+55);
+  h += smoothstep(155,310,r) * (9 + 17*fbm(x*0.008+11.3, z*0.008+2.9));
+  return h*flat - 0.06*(1-flat);
+}
+
+/* ---------- matrizes ---------- */
+function perspective(fovy,aspect,near,far){
+  const f=1/Math.tan(fovy/2), m=new Float32Array(16);
+  m[0]=f/aspect; m[5]=f; m[10]=(far+near)/(near-far); m[11]=-1; m[14]=2*far*near/(near-far);
+  return m;
+}
+function lookAt(eye,center,up){
+  let zx=eye[0]-center[0], zy=eye[1]-center[1], zz=eye[2]-center[2];
+  let l=Math.hypot(zx,zy,zz); zx/=l; zy/=l; zz/=l;
+  let xx=up[1]*zz-up[2]*zy, xy=up[2]*zx-up[0]*zz, xz=up[0]*zy-up[1]*zx;
+  l=Math.hypot(xx,xy,xz)||1; xx/=l; xy/=l; xz/=l;
+  const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+  const m=new Float32Array(16);
+  m[0]=xx; m[1]=yx; m[2]=zx; m[4]=xy; m[5]=yy; m[6]=zy; m[8]=xz; m[9]=yz; m[10]=zz;
+  m[12]=-(xx*eye[0]+xy*eye[1]+xz*eye[2]);
+  m[13]=-(yx*eye[0]+yy*eye[1]+yz*eye[2]);
+  m[14]=-(zx*eye[0]+zy*eye[1]+zz*eye[2]);
+  m[15]=1; return m;
+}
+function mulMat(a,b){
+  const o=new Float32Array(16);
+  for (let c=0;c<4;c++) for (let r=0;r<4;r++){
+    let s=0; for (let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k];
+    o[c*4+r]=s;
+  }
+  return o;
+}
+function modelMat(x,y,z,ry,rx,rz,sx,sy,sz){
+  ry=ry||0; rx=rx||0; rz=rz||0; sx=(sx===undefined?1:sx); sy=(sy===undefined?sx:sy); sz=(sz===undefined?sx:sz);
+  const cy=Math.cos(ry), syaw=Math.sin(ry), cx=Math.cos(rx), sxr=Math.sin(rx), cz=Math.cos(rz), szr=Math.sin(rz);
+  // R = Ry * Rx * Rz, depois escala local e translação
+  const m=new Float32Array(16);
+  m[0]=(cy*cz+syaw*sxr*szr)*sx;  m[1]=(cx*szr)*sx;              m[2]=(-syaw*cz+cy*sxr*szr)*sx;
+  m[4]=(-cy*szr+syaw*sxr*cz)*sy; m[5]=(cx*cz)*sy;               m[6]=(syaw*szr+cy*sxr*cz)*sy;
+  m[8]=(syaw*cx)*sz;             m[9]=(-sxr)*sz;                 m[10]=(cy*cx)*sz;
+  m[12]=x; m[13]=y; m[14]=z; m[15]=1;
+  return m;
+}
+const IDENTITY = modelMat(0,0,0,0,0,0,1);
+
+/* ---------- construtor de malha ---------- */
+function xform(p,cx,cy,cz,rx,ry,rz){
+  let x=p[0], y=p[1], z=p[2], t;
+  if (rz){ const c=Math.cos(rz), s=Math.sin(rz); t=x*c-y*s; y=x*s+y*c; x=t; }
+  if (rx){ const c=Math.cos(rx), s=Math.sin(rx); t=y*c-z*s; z=y*s+z*c; y=t; }
+  if (ry){ const c=Math.cos(ry), s=Math.sin(ry); t=x*c+z*s; z=-x*s+z*c; x=t; }
+  return [x+cx, y+cy, z+cz];
+}
+function Builder(){ this.pos=[]; this.nor=[]; this.col=[]; this.mat=[]; this.idx=[]; }
+Builder.prototype.vert=function(p,n,c,m){
+  this.pos.push(p[0],p[1],p[2]); this.nor.push(n[0],n[1],n[2]);
+  this.col.push(c[0],c[1],c[2]); this.mat.push(m||0);
+  return this.pos.length/3-1;
+};
+Builder.prototype.triRaw=function(a,b,c,color,mat,normal){
+  const i0=this.vert(a,normal,color,mat), i1=this.vert(b,normal,color,mat), i2=this.vert(c,normal,color,mat);
+  this.idx.push(i0,i1,i2);
+};
+Builder.prototype.tri=function(a,b,c,color,mat,ref){
+  const ux=b[0]-a[0], uy=b[1]-a[1], uz=b[2]-a[2];
+  const vx=c[0]-a[0], vy=c[1]-a[1], vz=c[2]-a[2];
+  let nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+  const l=Math.hypot(nx,ny,nz); if (l<1e-9) return;
+  nx/=l; ny/=l; nz/=l;
+  if (ref){
+    const gx=(a[0]+b[0]+c[0])/3-ref[0], gy=(a[1]+b[1]+c[1])/3-ref[1], gz=(a[2]+b[2]+c[2])/3-ref[2];
+    if (nx*gx+ny*gy+nz*gz<0){ const t=b; b=c; c=t; nx=-nx; ny=-ny; nz=-nz; }
+  }
+  this.triRaw(a,b,c,color,mat,[nx,ny,nz]);
+};
+Builder.prototype.quad=function(a,b,c,d,color,mat,ref){
+  this.tri(a,b,c,color,mat,ref); this.tri(a,c,d,color,mat,ref);
+};
+Builder.prototype.flatQuad=function(a,b,c,d,color,mat,normal){
+  this.triRaw(a,b,c,color,mat,normal); this.triRaw(a,c,d,color,mat,normal);
+  const inv=[-normal[0],-normal[1],-normal[2]];
+  this.triRaw(a,d,c,color,mat,inv); this.triRaw(a,c,b,color,mat,inv);
+};
+Builder.prototype.box=function(cx,cy,cz,sx,sy,sz,color,mat,rx,ry,rz){
+  const hx=sx/2, hy=sy/2, hz=sz/2, ref=[cx,cy,cz];
+  const P=[];
+  for (let i=0;i<8;i++) P.push(xform([(i&1?hx:-hx),(i&2?hy:-hy),(i&4?hz:-hz)],cx,cy,cz,rx||0,ry||0,rz||0));
+  const F=[[0,1,3,2],[4,6,7,5],[0,4,5,1],[2,3,7,6],[0,2,6,4],[1,5,7,3]];
+  for (const f of F) this.quad(P[f[0]],P[f[1]],P[f[2]],P[f[3]],color,mat,ref);
+};
+Builder.prototype.chamferBox=function(cx,cy,cz,sx,sy,sz,color,mat,rx,ry,rz,bev){
+  const h=[sx/2,sy/2,sz/2];
+  const b=Math.min(bev===undefined?0.09:bev, Math.min(h[0],h[1],h[2])*0.85);
+  const ref=[cx,cy,cz];
+  const T=p=>xform(p,cx,cy,cz,rx||0,ry||0,rz||0);
+  const combos=[[-1,-1],[1,-1],[1,1],[-1,1]];
+  for (let a=0;a<3;a++){
+    const o1=(a+1)%3, o2=(a+2)%3;
+    for (const s of [-1,1]){
+      const pts=combos.map(cb=>{ const p=[0,0,0]; p[a]=s*h[a]; p[o1]=cb[0]*(h[o1]-b); p[o2]=cb[1]*(h[o2]-b); return T(p); });
+      this.quad(pts[0],pts[1],pts[2],pts[3],color,mat,ref);
+    }
+  }
+  for (let a=0;a<3;a++) for (let bb=a+1;bb<3;bb++){
+    const c=3-a-bb;
+    for (const sa of [-1,1]) for (const sb of [-1,1]){
+      const mk=(va,vb,vc)=>{ const p=[0,0,0]; p[a]=va; p[bb]=vb; p[c]=vc; return T(p); };
+      this.quad(
+        mk(sa*h[a], sb*(h[bb]-b), -(h[c]-b)),
+        mk(sa*h[a], sb*(h[bb]-b),  (h[c]-b)),
+        mk(sa*(h[a]-b), sb*h[bb],  (h[c]-b)),
+        mk(sa*(h[a]-b), sb*h[bb], -(h[c]-b)),
+        color,mat,ref);
+    }
+  }
+  for (const sxn of [-1,1]) for (const syn of [-1,1]) for (const szn of [-1,1]){
+    this.tri(
+      T([sxn*h[0], syn*(h[1]-b), szn*(h[2]-b)]),
+      T([sxn*(h[0]-b), syn*h[1], szn*(h[2]-b)]),
+      T([sxn*(h[0]-b), syn*(h[1]-b), szn*h[2]]),
+      color,mat,ref);
+  }
+};
+Builder.prototype.cyl=function(cx,cy,cz,rTop,rBot,h,seg,color,mat,rx,ry,rz,altColor){
+  const ref=[cx,cy,cz], T=p=>xform(p,cx,cy,cz,rx||0,ry||0,rz||0);
+  const bot=[], top=[];
+  for (let i=0;i<seg;i++){
+    const a=i/seg*Math.PI*2, ca=Math.cos(a), sa=Math.sin(a);
+    bot.push(T([ca*rBot,-h/2,sa*rBot])); top.push(T([ca*rTop,h/2,sa*rTop]));
+  }
+  for (let i=0;i<seg;i++){
+    const j=(i+1)%seg, c=(altColor && i%2)?altColor:color;
+    this.quad(bot[i],bot[j],top[j],top[i],c,mat,ref);
+  }
+  if (rTop>0.02){ const c=T([0,h/2,0]); for (let i=0;i<seg;i++) this.tri(c,top[i],top[(i+1)%seg],color,mat,ref); }
+  if (rBot>0.02){ const c=T([0,-h/2,0]); for (let i=0;i<seg;i++) this.tri(c,bot[(i+1)%seg],bot[i],color,mat,ref); }
+};
+Builder.prototype.sphere=function(cx,cy,cz,rx,ry,rz,seg,rings,color,mat,jitter){
+  const ref=[cx,cy,cz], grid=[];
+  for (let r=0;r<=rings;r++){
+    const phi=r/rings*Math.PI, row=[];
+    for (let s=0;s<seg;s++){
+      const th=s/seg*Math.PI*2;
+      let f=1;
+      if (jitter) f=1+(hash2(cx*3.1+s*7.7, cz*2.3+r*5.9)-0.5)*jitter;
+      row.push([cx+Math.sin(phi)*Math.cos(th)*rx*f, cy+Math.cos(phi)*ry*f, cz+Math.sin(phi)*Math.sin(th)*rz*f]);
+    }
+    grid.push(row);
+  }
+  for (let r=0;r<rings;r++) for (let s=0;s<seg;s++){
+    const j=(s+1)%seg;
+    const c=shadeColor(color, 0.9+0.2*hash2(s*3.3+cx, r*6.1+cz));
+    this.quad(grid[r][s],grid[r][j],grid[r+1][j],grid[r+1][s],c,mat,ref);
+  }
+};
+Builder.prototype.disc=function(cx,cy,cz,r,seg,color,mat,scaleZ,ry){
+  const center=[cx,cy,cz], pts=[];
+  for (let i=0;i<seg;i++){
+    const a=i/seg*Math.PI*2;
+    pts.push(xform([Math.cos(a)*r,0,Math.sin(a)*r*(scaleZ||1)],cx,cy,cz,0,ry||0,0));
+  }
+  for (let i=0;i<seg;i++) this.triRaw(center,pts[(i+1)%seg],pts[i],color,mat,[0,1,0]);
+};
+Builder.prototype.beam=function(x1,y1,z1,x2,y2,z2,thick,color,mat,thickY){
+  const dx=x2-x1, dy=y2-y1, dz=z2-z1, len=Math.hypot(dx,dy,dz);
+  if (len<1e-6) return;
+  const yaw=Math.atan2(dx,dz), pitch=-Math.asin(clamp(dy/len,-1,1));
+  this.box((x1+x2)/2,(y1+y2)/2,(z1+z2)/2, thick, thickY||thick, len, color, mat, pitch, yaw, 0);
+};
+Builder.prototype.leaf=function(cx,cy,cz,len,wid,yaw,color){
+  const pts=[[0,0,0],[0.35*len,0.30*len,0],[0.72*len,0.40*len,0],[len,0.20*len,0]];
+  const hw=[wid,wid*0.85,wid*0.55,0.012];
+  const L=[], R=[];
+  for (let i=0;i<4;i++){
+    L.push(xform([pts[i][0],pts[i][1],-hw[i]],cx,cy,cz,0,yaw,0));
+    R.push(xform([pts[i][0],pts[i][1], hw[i]],cx,cy,cz,0,yaw,0));
+  }
+  const n=xform([0.25,1,0],0,0,0,0,yaw,0), nl=Math.hypot(n[0],n[1],n[2]);
+  const normal=[n[0]/nl,n[1]/nl,n[2]/nl];
+  for (let i=0;i<3;i++) this.flatQuad(L[i],R[i],R[i+1],L[i+1],shadeColor(color,0.92+0.14*i/2),0,normal);
+};
+
+/* ---------- shaders ---------- */
+const fragPrecision = (gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT).precision > 0) ? "highp" : "mediump";
+function makeProgram(vsSrc, fsSrc){
+  function sh(type,src){
+    const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,vsSrc));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const loc={};
+  const nA=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);
+  for (let i=0;i<nA;i++){ const info=gl.getActiveAttrib(p,i); loc[info.name]=gl.getAttribLocation(p,info.name); }
+  const nU=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+  for (let i=0;i<nU;i++){ const info=gl.getActiveUniform(p,i); loc[info.name]=gl.getUniformLocation(p,info.name); }
+  return {prog:p, loc:loc};
+}
+const mainProg = makeProgram(
+`attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCol; attribute float aMat;
+ attribute vec4 aInst; attribute vec2 aInst2; attribute float aInst3;
+ uniform mat4 uModel; uniform mat4 uViewProj; uniform float uTime; uniform float uSway;
+ varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vMat; varying float vTint;
+ void main(){
+   float grow = 1.0;
+   if (aInst2.y > -50.0) {
+     float g = clamp((uTime - aInst2.y) / 7.0, 0.0, 1.0);
+     g = g*g*(3.0-2.0*g);
+     grow = mix(0.22, 1.0, g);
+   }
+   float c = cos(aInst2.x), s = sin(aInst2.x);
+   vec3 lp = aPos * (aInst.w * grow);
+   vec3 ip = vec3(lp.x*c + lp.z*s, lp.y, -lp.x*s + lp.z*c) + aInst.xyz;
+   vec3 ln = vec3(aNor.x*c + aNor.z*s, aNor.y, -aNor.x*s + aNor.z*c);
+   vec4 world = uModel * vec4(ip, 1.0);
+   float bend = uSway * pow(max(aPos.y, 0.0), 2.0);
+   world.x += sin(uTime*1.7 + world.x*0.33 + world.z*0.21) * bend;
+   world.z += cos(uTime*1.3 + world.x*0.19 - world.z*0.27) * bend * 0.6;
+   vWorld = world.xyz;
+   vNor = normalize(mat3(uModel) * ln);
+   vCol = aCol; vMat = aMat; vTint = aInst3;
+   gl_Position = uViewProj * world;
+ }`,
+`precision ${fragPrecision} float;
+ uniform vec3 uSunDir; uniform vec3 uCamPos; uniform vec3 uFogColor;
+ uniform float uFogDensity; uniform float uAlpha;
+ varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vMat; varying float vTint;
+ float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+ float vnoise(vec2 p){
+   vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+   return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y);
+ }
+ vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+ void main(){
+   vec3 N = normalize(vNor);
+   vec3 L = normalize(uSunDir);
+   vec3 V = normalize(uCamPos - vWorld);
+   float grain = vnoise(vWorld.xz*2.1 + vWorld.y*1.3)*0.65 + vnoise(vWorld.xz*9.0 - vWorld.y*3.0)*0.35;
+   vec3 albedo = vCol * vTint * (0.90 + 0.20*grain);
+   float diff = clamp((dot(N,L)+0.45)/1.45, 0.0, 1.0);
+   vec3 hemi = mix(vec3(0.20,0.16,0.09), vec3(0.36,0.48,0.60), N.y*0.5+0.5);
+   float metal = step(0.5, vMat) * (1.0-step(1.5, vMat));
+   float glass = step(1.5, vMat) * (1.0-step(2.5, vMat));
+   float emissive = step(2.5, vMat);
+   vec3 H = normalize(L+V);
+   float shin = mix(16.0, 95.0, max(metal, glass));
+   float spec = pow(max(dot(N,H),0.0), shin) * mix(0.05, 0.55, max(metal,glass));
+   vec3 col = albedo * (hemi + vec3(1.25,1.08,0.82)*diff*1.12) + spec*vec3(1.0,0.95,0.85);
+   col += albedo * emissive * 1.6;
+   float dist = length(uCamPos - vWorld);
+   float fogF = 1.0 - exp(-uFogDensity*uFogDensity*dist*dist);
+   col = mix(col, uFogColor, clamp(fogF,0.0,1.0));
+   col = aces(col*1.12);
+   col = pow(col, vec3(0.4545));
+   gl_FragColor = vec4(col, uAlpha);
+ }`);
+const skyProg = makeProgram(
+`attribute vec3 aPos; uniform mat4 uViewProj; uniform vec3 uCamPos;
+ varying vec3 vDir;
+ void main(){ vDir = aPos; gl_Position = uViewProj * vec4(aPos + uCamPos, 1.0); }`,
+`precision ${fragPrecision} float;
+ uniform vec3 uSunDir; uniform float uTime;
+ varying vec3 vDir;
+ float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
+ float vnoise(vec2 p){
+   vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+   return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y);
+ }
+ vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+ void main(){
+   vec3 d = normalize(vDir);
+   float h = clamp(d.y, -0.08, 1.0);
+   vec3 horizon = vec3(0.62,0.78,0.84);
+   vec3 zenith = vec3(0.045,0.20,0.52);
+   vec3 col = mix(horizon, zenith, pow(max(h,0.0), 0.55));
+   float sunAmt = max(dot(d, normalize(uSunDir)), 0.0);
+   col += vec3(1.3,0.95,0.55) * pow(sunAmt, 220.0) * 2.4;
+   col += vec3(0.55,0.38,0.18) * pow(sunAmt, 8.0) * 0.45;
+   if (d.y > 0.03) {
+     vec2 cuv = d.xz/(d.y+0.18);
+     float cl = vnoise(cuv*1.35 + vec2(uTime*0.008, 0.0))*0.62 + vnoise(cuv*3.4 - vec2(uTime*0.012,0.0))*0.38;
+     float cmask = smoothstep(0.58, 0.78, cl) * smoothstep(0.03, 0.22, d.y) * 0.5;
+     col = mix(col, vec3(0.92,0.95,0.97), cmask);
+   }
+   col = aces(col*1.12);
+   col = pow(col, vec3(0.4545));
+   gl_FragColor = vec4(col, 1.0);
+ }`);
+const partProg = makeProgram(
+`attribute vec3 aPos; attribute float aSize; attribute float aAlpha;
+ uniform mat4 uViewProj; varying float vAlpha;
+ void main(){
+   vec4 mv = uViewProj * vec4(aPos, 1.0);
+   gl_PointSize = clamp(aSize * 150.0 / max(1.0, mv.w), 1.0, 4.0);
+   vAlpha = aAlpha;
+   gl_Position = mv;
+ }`,
+`precision ${fragPrecision} float;
+ varying float vAlpha;
+ void main(){
+   vec2 q = gl_PointCoord - 0.5;
+   float a = (1.0 - smoothstep(0.12, 0.5, length(q))) * vAlpha;
+   if (a < 0.01) discard;
+   gl_FragColor = vec4(vec3(0.72,0.60,0.42), a);
+ }`);
+
+function uploadMesh(builder){
+  function buf(data){
+    const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW); return b;
+  }
+  const idxBuf=gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,idxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(builder.idx),gl.STATIC_DRAW);
+  return {pos:buf(builder.pos), nor:buf(builder.nor), col:buf(builder.col), mat:buf(builder.mat),
+          idx:idxBuf, count:builder.idx.length, verts:builder.pos.length/3};
+}
+function makeInstancedSet(mesh, list, dynamic){
+  const n=list.length;
+  const d1=new Float32Array(n*4), d2=new Float32Array(n*2), d3=new Float32Array(n);
+  list.forEach((it,i)=>{
+    d1[i*4]=it.x; d1[i*4+1]=it.y; d1[i*4+2]=it.z; d1[i*4+3]=it.s;
+    d2[i*2]=it.rot||0; d2[i*2+1]=(it.birth===undefined?-100:it.birth);
+    d3[i]=it.tint||1;
+  });
+  function ibuf(data){
+    const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,data,dynamic?gl.DYNAMIC_DRAW:gl.STATIC_DRAW); return b;
+  }
+  return {mesh:mesh, count:n, capacity:n, d1:d1, d2:d2, d3:d3,
+          b1:ibuf(d1), b2:ibuf(d2), b3:ibuf(d3), dynamic:!!dynamic};
+}
+
+/* ---------- cenário ---------- */
+const COL = {
+  grassA:hexColor("#5d8f3e"), grassB:hexColor("#87a94b"), dry:hexColor("#b3a558"),
+  soilDark:hexColor("#4a3220"), soilLight:hexColor("#7a5636"), soilMid:hexColor("#5f4128"),
+  concrete:hexColor("#a9a49a"), road:hexColor("#b08d5f"), roadTrack:hexColor("#8a6b45"),
+  green:hexColor("#2e7d32"), greenDark:hexColor("#1e5c24"), yellow:hexColor("#f2c230"),
+  tire:hexColor("#1c1c1e"), hub:hexColor("#e8b81e"), steel:hexColor("#6e7a82"),
+  siloA:hexColor("#c3ccd2"), siloB:hexColor("#a7b2ba"), roof:hexColor("#7d8a94"),
+  barn:hexColor("#9c3b2e"), barnRoof:hexColor("#5d4a3a"), wood:hexColor("#7a5a38"),
+  leafA:hexColor("#3f7d2c"), leafB:hexColor("#5da23e"), cornLeaf:hexColor("#4c9440"),
+  trunk:hexColor("#5d4128"), rock:hexColor("#8b8d89"), cloud:hexColor("#f2f5f4"),
+  glass:hexColor("#9fd4e8"), lamp:hexColor("#fff3b0"), red:hexColor("#c0392b"),
+  hay:hexColor("#d9b45c"), cob:hexColor("#f0c93e"), skin:hexColor("#c98a5e"),
+  shirt:hexColor("#2e5f8a"), shadow:hexColor("#14260f")
+};
+
+function buildTerrain(){
+  const b=new Builder(), NX=140, NZ=140;
+  const x0=-220, x1=220, z0=-285, z1=175;
+  const dx=(x1-x0)/NX, dz=(z1-z0)/NZ, heights=[];
+  for (let j=0;j<=NZ;j++){
+    heights.push([]);
+    for (let i=0;i<=NX;i++) heights[j].push(terrainH(x0+i*dx, z0+j*dz));
+  }
+  const rockC=hexColor("#7d7a72"), hillC=hexColor("#6d8a4a");
+  for (let j=0;j<=NZ;j++) for (let i=0;i<=NX;i++){
+    const x=x0+i*dx, z=z0+j*dz, h=heights[j][i];
+    const hl=heights[j][Math.max(0,i-1)], hr=heights[j][Math.min(NX,i+1)];
+    const hd=heights[Math.max(0,j-1)][i], hu=heights[Math.min(NZ,j+1)][i];
+    let n=[-(hr-hl)/(2*dx),1,-(hu-hd)/(2*dz)];
+    const l=Math.hypot(n[0],n[1],n[2]); n=[n[0]/l,n[1]/l,n[2]/l];
+    const slope=1-n[1];
+    let c=mixColor(COL.grassA,COL.grassB,fbm(x*0.03+8, z*0.03+1));
+    c=mixColor(c,COL.dry,smoothstep(0.60,0.85,noise2(x*0.016+20,z*0.016))*0.65);
+    c=mixColor(c,hillC,smoothstep(4,14,h)*0.6);
+    c=mixColor(c,rockC,smoothstep(0.18,0.42,slope));
+    if (rectDist(x,z,FIELD.x0-2,FIELD.x1+2,FIELD.z0-3,FIELD.z1+3)<1) c=COL.soilMid;
+    b.vert([x,h,z],n,c,0);
+  }
+  for (let j=0;j<NZ;j++) for (let i=0;i<NX;i++){
+    const a=j*(NX+1)+i, bb=a+1, cc=a+NX+2, dd=a+NX+1;
+    b.idx.push(a,cc,bb, a,dd,cc);
+  }
+  return uploadMesh(b);
+}
+
+function buildField(){
+  const b=new Builder();
+  const cols=[]; for (let i=0;i<19;i++) cols.push(-23.4+i*2.6);
+  const NX=96, NZ=94, x0=-31.2, x1=31.2, z0=-152, z1=36;
+  for (let j=0;j<=NZ;j++) for (let i=0;i<=NX;i++){
+    const x=lerp(x0,x1,i/NX), z=lerp(z0,z1,j/NZ);
+    let dMin=99; for (const c of cols) dMin=Math.min(dMin,Math.abs(x-c));
+    const head=clamp(smoothstep(28,35,z)+smoothstep(-143,-151,z),0,1);
+    const ridge=0.055*Math.exp(-Math.pow(dMin/0.85,2))*(1-head);
+    const y=0.02+ridge+0.012*noise2(x*1.4,z*1.4);
+    const furrow=Math.exp(-Math.pow(dMin/0.8,2));
+    let c=mixColor(COL.soilLight,COL.soilDark,furrow*0.9);
+    c=shadeColor(c,0.88+0.24*noise2(x*0.22,z*0.22));
+    c=mixColor(c,hexColor("#8a6b48"),head*0.55);
+    c=mixColor(c,COL.grassA,smoothstep(27.5,31.2,Math.abs(x))*0.8);
+    b.vert([x,y,z],[0,1,0],c,0);
+  }
+  for (let j=0;j<NZ;j++) for (let i=0;i<NX;i++){
+    const a=j*(NX+1)+i, bb=a+1, cc=a+NX+2, dd=a+NX+1;
+    b.idx.push(a,cc,bb, a,dd,cc);
+  }
+  return uploadMesh(b);
+}
+
+function addSilo(b,cx,cz,r,h){
+  const rings=13;
+  for (let i=0;i<rings;i++){
+    const y0=(i+0.5)*h/rings;
+    const rr=r*(i%2?1.012:0.995);
+    b.cyl(cx,y0,cz,rr,rr,h/rings+0.03,28,COL.siloA,1,0,0,0,COL.siloB);
+  }
+  b.cyl(cx,h+1.25,cz,0.35,r+0.3,2.5,28,COL.roof,1);
+  b.sphere(cx,h+2.55,cz,0.42,0.34,0.42,10,6,COL.steel,1);
+  b.cyl(cx,0.4,cz,r+0.35,r+0.45,0.8,28,COL.concrete,0);
+  // escada virada para o campo (+X)
+  const lx=cx+r+0.22;
+  b.beam(lx,0.4,cz-0.36,lx,h-0.4,cz-0.36,0.07,COL.steel,1);
+  b.beam(lx,0.4,cz+0.36,lx,h-0.4,cz+0.36,0.07,COL.steel,1);
+  for (let y=1.1;y<h-0.5;y+=1.15) b.beam(lx,y,cz-0.36,lx,y,cz+0.36,0.05,COL.steel,1);
+  b.cyl(cx-r*0.55,h/2,cz+r*0.82,0.16,0.16,h-1,10,COL.steel,1);
+  b.chamferBox(cx+r+0.05,1.05,cz,0.22,2.1,1.15,COL.roof,1,0,0,0,0.05);
+  colliders.push({x:cx,z:cz,r:r+0.55});
+}
+function addBarn(b,cx,cz){
+  b.chamferBox(cx,3.1,cz,12,6.2,9,COL.barn,0,0,0,0,0.14);
+  b.chamferBox(cx-3.05,7.35,cz,7.0,0.35,9.7,COL.barnRoof,0,0,0,0.62,0.1);
+  b.chamferBox(cx+3.05,7.35,cz,7.0,0.35,9.7,COL.barnRoof,0,0,0,-0.62,0.1);
+  for (const s of [-1,1]){
+    const z=cz+s*4.52;
+    b.triRaw([cx-6,6.2,z],[cx+6,6.2,z],[cx,8.55,z],COL.barn,0,[0,0,s]);
+    b.triRaw([cx+6,6.2,z],[cx-6,6.2,z],[cx,8.55,z],COL.barn,0,[0,0,-s]);
+  }
+  b.chamferBox(cx+6.08,2.2,cz,0.24,4.4,4.6,hexColor("#6e2a20"),0,0,0,0,0.06);
+  b.beam(cx+6.24,0.25,cz-2.2,cx+6.24,4.15,cz+2.2,0.18,hexColor("#e8e0d0"),0);
+  b.beam(cx+6.24,0.25,cz+2.2,cx+6.24,4.15,cz-2.2,0.18,hexColor("#e8e0d0"),0);
+  for (const dz of [-3.4,3.4]) b.chamferBox(cx+6.08,4.9,cz+dz,0.2,1.1,1.1,COL.glass,2,0,0,0,0.04);
+  b.chamferBox(cx,6.35,cz,12.3,0.3,9.3,hexColor("#e8e0d0"),0,0,0,0,0.06);
+  colliders.push({x:cx-3,z:cz,r:4.6},{x:cx+3,z:cz,r:4.6});
+}
+function buildWorld(){
+  const b=new Builder();
+  // pátio de concreto dos silos
+  for (let j=0;j<16;j++) for (let i=0;i<8;i++){
+    const xa=-72+i*4, xb=xa+4, za=-44+j*4, zb=za+4;
+    const c=shadeColor(COL.concrete,0.9+0.16*hash2(i*3.7,j*5.1));
+    const y=0.1;
+    b.quad([xa,y,za],[xb,y,za],[xb,y,zb],[xa,y,zb],c,0,[ (xa+xb)/2,y-1,(za+zb)/2 ]);
+  }
+  addSilo(b,-56,-32,4.2,20);
+  addSilo(b,-57,-16,4.5,23);
+  addSilo(b,-56,0,4.0,18.5);
+  addBarn(b,-56,13);
+  // rosca transportadora até o silo do meio
+  b.beam(-43.5,0.7,-27,-54.5,20.5,-17.5,0.42,COL.yellow,1);
+  b.beam(-47.5,0,-23.2,-48.6,8.6,-22.6,0.14,COL.steel,1);
+  b.beam(-46.2,0,-21.4,-48.6,8.6,-22.6,0.14,COL.steel,1);
+  b.chamferBox(-43.2,0.65,-27.4,1.7,1.3,1.7,COL.greenDark,0,0,0.4,0,0.1);
+  colliders.push({x:-43.2,z:-27.4,r:1.3});
+  // caixas e tambores junto ao celeiro
+  for (let i=0;i<5;i++)
+    b.chamferBox(-47.5+(i%3)*1.25,0.5+Math.floor(i/3)*1.02,8.5+(i%2)*0.4,1.1,1.0,1.1,COL.wood,0,0,i*0.35,0,0.07);
+  for (let i=0;i<4;i++)
+    b.cyl(-47.8+i*1.05,0.55,16.8,0.42,0.42,1.1,12,i%2?COL.green:COL.steel,1);
+  colliders.push({x:-47,z:10,r:1.8},{x:-46.2,z:16.8,r:1.6});
+  // moinho de vento pequeno no canto do pátio
+  const wx=-42.5, wz=-40;
+  for (const s of [[-1,-1],[1,-1],[-1,1],[1,1]])
+    b.beam(wx+s[0]*1.15,0,wz+s[1]*1.15,wx+s[0]*0.22,7.4,wz+s[1]*0.22,0.11,COL.steel,1);
+  for (let i=0;i<10;i++){
+    const a=i/10*Math.PI*2;
+    b.chamferBox(wx+Math.cos(a)*1.25,8.15+Math.sin(a)*1.25,wz+0.35,0.55,1.15,0.06,COL.siloB,1,0,0,a+0.5,0.03);
+  }
+  b.sphere(wx,8.15,wz+0.35,0.3,0.3,0.3,10,6,COL.steel,1);
+  b.beam(wx,8.15,wz+0.3,wx,8.15,wz-2.3,0.09,COL.steel,1);
+  b.chamferBox(wx,8.15,wz-2.75,0.06,1.0,0.95,COL.siloB,1,0,0,0,0.03);
+  colliders.push({x:wx,z:wz,r:1.5});
+  // estrada de terra a leste
+  const roadX=[35.5,37.5,39,41,42.5,44.5];
+  for (let j=0;j<58;j++){
+    const za=-172+j*4, zb=za+4;
+    for (let i=0;i<roadX.length-1;i++){
+      const xa=roadX[i], xb=roadX[i+1];
+      const track=(i===1||i===3);
+      const c=shadeColor(track?COL.roadTrack:COL.road,0.9+0.18*noise2(xa*0.8,za*0.35));
+      const quad=[[xa,za],[xb,za],[xb,zb],[xa,zb]].map(q=>[q[0],terrainH(q[0],q[1])+0.055,q[1]]);
+      b.quad(quad[0],quad[1],quad[2],quad[3],c,0,[(xa+xb)/2,-2,(za+zb)/2]);
+    }
+  }
+  // postes ao longo da estrada, fora da rota
+  let prevTop=null;
+  for (let z=-150;z<=30;z+=36){
+    const px=34.2, py=terrainH(px,z);
+    b.cyl(px,py+3.6,z,0.13,0.18,7.2,8,COL.wood,0);
+    b.box(px,py+6.7,z,1.9,0.14,0.14,COL.wood,0);
+    const top=[px,py+6.85,z];
+    if (prevTop){
+      const mid=[px,(prevTop[1]+top[1])/2-0.85,(prevTop[2]+top[2])/2];
+      for (const off of [-0.8,0.8]){
+        b.beam(prevTop[0]+off,prevTop[1],prevTop[2],mid[0]+off,mid[1],mid[2],0.035,COL.tire,0);
+        b.beam(mid[0]+off,mid[1],mid[2],top[0]+off,top[1],top[2],0.035,COL.tire,0);
+      }
+    }
+    prevTop=top;
+    colliders.push({x:px,z:z,r:0.55});
+  }
+  // cerca: trilhos (postes são instanciados); vãos de portão no centro norte/sul
+  function fenceRun(x1,z1,x2,z2){
+    const len=Math.hypot(x2-x1,z2-z1), steps=Math.max(1,Math.round(len/8));
+    for (let i=0;i<steps;i++){
+      const ax=lerp(x1,x2,i/steps), az=lerp(z1,z2,i/steps);
+      const bx=lerp(x1,x2,(i+1)/steps), bz=lerp(z1,z2,(i+1)/steps);
+      for (const hgt of [0.55,0.95])
+        b.beam(ax,terrainH(ax,az)+hgt,az,bx,terrainH(bx,bz)+hgt,bz,0.09,COL.wood,0,0.13);
+    }
+    segColliders.push({x1:x1,z1:z1,x2:x2,z2:z2,r:0.75});
+  }
+  fenceRun(-32,-156,-32,38);
+  fenceRun(32,-156,32,38);
+  fenceRun(-32,38,-7,38); fenceRun(7,38,32,38);
+  fenceRun(-32,-156,-7,-156); fenceRun(7,-156,32,-156);
+  // fardos de feno na planície oeste, longe da rota
+  const bales=[[-88,-70],[-80,-84],[-94,-96],[-76,-58],[-86,-118],[-70,-104],[-96,-44],[-78,-132]];
+  for (const q of bales){
+    const y=terrainH(q[0],q[1]);
+    b.cyl(q[0],y+1.05,q[1],1.05,1.05,1.45,16,COL.hay,0,0,0,Math.PI/2,shadeColor(COL.hay,0.88));
+    colliders.push({x:q[0],z:q[1],r:1.5});
+  }
+  return uploadMesh(b);
+}
+
+/* malhas instanciadas pequenas */
+function buildGrassMesh(){
+  const b=new Builder();
+  for (let i=0;i<6;i++){
+    const yaw=i/6*Math.PI*2+0.4, lean=0.34+0.1*(i%3);
+    const base1=xform([-0.045,0,0],0,0,0,0,yaw,0), base2=xform([0.045,0,0],0,0,0,0,yaw,0);
+    const tip=xform([lean,0.62+0.12*(i%2),0],0,0,0,0,yaw,0);
+    const n=xform([0,0.4,1],0,0,0,0,yaw,0), l=Math.hypot(n[0],n[1],n[2]);
+    const normal=[n[0]/l,n[1]/l,n[2]/l];
+    const c=i%2?COL.grassB:COL.leafB;
+    b.triRaw(base1,base2,tip,c,0,normal);
+    b.triRaw(base2,base1,tip,c,0,[-normal[0],-normal[1],-normal[2]]);
+  }
+  return uploadMesh(b);
+}
+function buildSproutMesh(){
+  const b=new Builder();
+  b.cyl(0,0.17,0,0.018,0.028,0.34,6,COL.leafA,0);
+  for (let i=0;i<5;i++)
+    b.leaf(0,0.10+i*0.055,0,0.44,0.075,i/5*Math.PI*2+0.5,i%2?COL.cornLeaf:COL.leafB);
+  return uploadMesh(b);
+}
+function buildCornMesh(){
+  const b=new Builder();
+  b.cyl(0,0.55,0,0.028,0.045,1.1,7,COL.leafA,0);
+  for (let i=0;i<7;i++)
+    b.leaf(0,0.22+i*0.12,0,0.58,0.085,i*2.4,i%2?COL.cornLeaf:COL.leafB);
+  b.sphere(0.13,0.66,0.05,0.075,0.17,0.075,8,6,COL.cob,0);
+  b.cyl(0,1.22,0,0.012,0.07,0.26,7,COL.hay,0);
+  return uploadMesh(b);
+}
+function buildTreeMesh(){
+  const b=new Builder();
+  b.cyl(0,1.15,0,0.17,0.34,2.3,9,COL.trunk,0,0,0,0,shadeColor(COL.trunk,0.82));
+  b.beam(0,1.9,0,0.95,2.9,0.3,0.13,COL.trunk,0);
+  b.beam(0,2.05,0,-0.85,3.05,-0.35,0.12,COL.trunk,0);
+  b.beam(0,2.2,0,0.15,3.3,-0.8,0.11,COL.trunk,0);
+  b.sphere(0,3.75,0,1.65,1.35,1.65,9,7,COL.leafA,0,0.38);
+  b.sphere(1.05,3.1,0.35,1.05,0.9,1.05,8,6,COL.leafB,0,0.42);
+  b.sphere(-1.0,3.25,-0.4,1.1,0.95,1.1,8,6,shadeColor(COL.leafA,1.12),0,0.42);
+  b.sphere(0.1,4.55,-0.25,1.05,0.85,1.05,8,6,COL.leafB,0,0.4);
+  return uploadMesh(b);
+}
+function buildBushMesh(){
+  const b=new Builder();
+  b.sphere(0,0.42,0,0.62,0.45,0.62,8,6,COL.leafA,0,0.45);
+  b.sphere(0.42,0.34,0.2,0.42,0.34,0.42,7,5,COL.leafB,0,0.45);
+  return uploadMesh(b);
+}
+function buildRockMesh(){
+  const b=new Builder();
+  b.sphere(0,0.22,0,0.55,0.34,0.45,7,5,COL.rock,0,0.55);
+  return uploadMesh(b);
+}
+function buildPostMesh(){
+  const b=new Builder();
+  b.chamferBox(0,0.58,0,0.17,1.16,0.17,COL.wood,0,0,0,0,0.04);
+  b.chamferBox(0,1.2,0,0.24,0.1,0.24,shadeColor(COL.wood,1.15),0,0,0,0,0.03);
+  return uploadMesh(b);
+}
+function buildCloudMesh(){
+  const b=new Builder();
+  b.sphere(0,0,0,3.4,1.05,1.9,10,7,COL.cloud,0,0.16);
+  b.sphere(2.5,0.25,0.3,2.2,0.85,1.5,9,6,COL.cloud,0,0.16);
+  b.sphere(-2.6,0.15,-0.2,2.0,0.75,1.4,9,6,shadeColor(COL.cloud,0.96),0,0.16);
+  b.sphere(0.7,0.75,-0.4,1.9,0.8,1.3,9,6,COL.cloud,0,0.16);
+  return uploadMesh(b);
+}
+function buildShadowMesh(){
+  const b=new Builder();
+  b.disc(0,0,0,1,22,COL.shadow,0,0.62,0);
+  return uploadMesh(b);
+}
+function buildSkyMesh(){
+  const b=new Builder();
+  b.sphere(0,0,0,420,420,420,24,14,[1,1,1],0);
+  return uploadMesh(b);
+}
+
+function scatterInstances(count, accept, scaleMin, scaleMax){
+  const list=[]; let guard=count*40;
+  while (list.length<count && guard-->0){
+    const x=-165+rng()*330, z=-245+rng()*365;
+    if (!accept(x,z)) continue;
+    list.push({x:x, y:terrainH(x,z)-0.03, z:z, s:lerp(scaleMin,scaleMax,rng()),
+               rot:rng()*Math.PI*2, tint:0.84+rng()*0.3});
+  }
+  return list;
+}
+function outsideRoute(x,z,margin){
+  if (rectDist(x,z,FIELD.x0-margin,FIELD.x1+margin,FIELD.z0-margin,FIELD.z1+margin)<0.1) return false;
+  if (x>33 && x<47 && z>-175 && z<65) return false;          // estrada
+  if (rectDist(x,z,-74,-38,-46,20)<margin) return false;      // pátio dos silos
+  if (x>44 && x<82 && z>-168 && z<38) return false;           // milharal leste
+  if (x>-100 && x<-74 && z>-148 && z<28) return false;        // milharal oeste
+  return true;
+}
+
+/* ---------- trator ---------- */
+function buildWheel(radius,width,treads){
+  const b=new Builder();
+  b.cyl(0,0,0,radius,radius,width,22,COL.tire,0,0,0,Math.PI/2,shadeColor(COL.tire,1.35));
+  for (let i=0;i<treads;i++){
+    const a=i/treads*Math.PI*2;
+    b.box(0,Math.sin(a)*(radius+0.015),Math.cos(a)*(radius+0.015),
+          width+0.07,0.15,0.34,shadeColor(COL.tire,1.5),0,-a,0,0);
+  }
+  b.cyl(0,0,0,radius*0.52,radius*0.52,width+0.06,16,COL.hub,1,0,0,Math.PI/2);
+  b.cyl(0,0,0,radius*0.2,radius*0.2,width+0.14,10,COL.steel,1,0,0,Math.PI/2);
+  for (let i=0;i<6;i++){
+    const a=i/6*Math.PI*2;
+    b.cyl(0,Math.sin(a)*radius*0.36,Math.cos(a)*radius*0.36,0.045,0.045,width+0.16,6,COL.steel,1,0,0,Math.PI/2);
+  }
+  return uploadMesh(b);
+}
+function buildTractorBody(){
+  const b=new Builder();
+  // chassi e capô chanfrado (frente = -Z)
+  b.chamferBox(0,0.95,-0.25,1.35,0.5,4.3,COL.greenDark,0,0,0,0,0.1);
+  b.chamferBox(0,1.62,-1.55,1.52,0.98,2.35,COL.green,0,0,0,0,0.16);
+  b.chamferBox(0,2.16,-1.55,1.1,0.14,2.1,COL.greenDark,0,0,0,0,0.05);
+  b.box(0,2.05,-1.55,0.34,0.06,2.0,COL.yellow,0);
+  b.chamferBox(0,1.5,-2.78,1.28,0.92,0.2,hexColor("#22282c"),1,0,0,0,0.06);
+  for (let i=-2;i<=2;i++) b.box(i*0.22,1.5,-2.9,0.09,0.78,0.05,COL.steel,1);
+  for (const s of [-1,1]){
+    b.chamferBox(s*0.52,1.86,-2.86,0.34,0.3,0.14,COL.lamp,3,0,0,0,0.05);
+    b.chamferBox(s*0.82,1.28,-1.7,0.16,0.55,1.7,COL.greenDark,0,0,0,0,0.05);
+    b.cyl(s*0.62,0.72,-2.15,0.09,0.09,0.85,8,COL.steel,1,0,0,Math.PI/2.6);
+  }
+  b.cyl(0.56,2.62,-2.05,0.085,0.1,1.05,10,hexColor("#2b2b2e"),1);
+  b.chamferBox(0.56,3.2,-2.05,0.24,0.09,0.24,COL.steel,1,0,0,0.25,0.03);
+  b.cyl(-0.56,2.42,-1.95,0.16,0.16,0.62,10,COL.greenDark,0);
+  b.sphere(-0.56,2.78,-1.95,0.2,0.14,0.2,9,6,COL.steel,1);
+  // tanque, degraus, para-lamas traseiros
+  b.cyl(0,0.78,0.55,0.42,0.42,1.7,14,COL.greenDark,0,Math.PI/2,0,0);
+  for (const s of [-1,1]){
+    b.chamferBox(s*1.02,0.42,0.35,0.55,0.1,0.8,COL.steel,1,0,0,0,0.03);
+    b.chamferBox(s*1.02,0.82,0.35,0.5,0.1,0.7,COL.steel,1,0,0,0,0.03);
+    for (let i=0;i<3;i++){
+      const a=-0.75+i*0.75;
+      b.chamferBox(s*1.16,0.95+Math.cos(a)*1.06,1.05+Math.sin(a)*1.06,0.78,0.12,0.95,COL.green,0,a,0,0,0.05);
+    }
+    b.box(s*1.16,0.55,2.12,0.7,0.75,0.08,COL.tire,0);
+  }
+  // cabine: pilares, teto, interior e motorista (vidro é malha separada)
+  b.chamferBox(0,1.28,0.62,1.85,0.24,1.95,COL.greenDark,0,0,0,0,0.07);
+  for (const sx of [-1,1]) for (const zz of [-0.28,1.5])
+    b.chamferBox(sx*0.86,2.22,zz,0.14,1.85,0.14,COL.green,0,zz<0?0.1:-0.06,0,sx*0.03,0.04);
+  b.chamferBox(0,3.22,0.62,2.0,0.24,2.15,COL.green,0,0,0,0,0.09);
+  b.box(0,3.38,0.62,1.2,0.09,1.3,COL.greenDark,0);
+  for (const s of [-1,1]){
+    b.chamferBox(s*0.55,3.22,-0.48,0.3,0.22,0.14,COL.lamp,3,0,0,0,0.04);
+    b.beam(s*0.92,2.85,-0.3,s*1.32,2.95,-0.55,0.05,COL.tire,0);
+    b.chamferBox(s*1.36,2.82,-0.58,0.08,0.42,0.3,COL.steel,1,0,s*0.25,0,0.03);
+  }
+  b.chamferBox(0,1.72,1.18,0.85,0.28,0.8,hexColor("#3a3f45"),0,0,0,0,0.08);
+  b.chamferBox(0,2.25,1.52,0.85,0.95,0.24,hexColor("#3a3f45"),0,-0.16,0,0,0.08);
+  b.beam(0,1.75,-0.05,0,2.25,0.28,0.07,COL.tire,0);
+  for (let i=0;i<12;i++){
+    const a=i/12*Math.PI*2;
+    b.box(Math.cos(a)*0.34,2.32+Math.sin(a)*0.34,0.34,0.17,0.07,0.07,COL.tire,0,0,0,a);
+  }
+  // motorista
+  b.chamferBox(0,2.28,1.05,0.66,0.85,0.44,COL.shirt,0,-0.1,0,0,0.13);
+  b.sphere(0,2.95,0.98,0.27,0.3,0.27,11,8,COL.skin,0);
+  b.sphere(0,3.14,0.98,0.3,0.16,0.3,11,6,COL.yellow,0);
+  b.chamferBox(0,3.08,0.66,0.44,0.06,0.34,COL.yellow,0,0.12,0,0,0.03);
+  for (const s of [-1,1]){
+    b.beam(s*0.36,2.5,0.95,s*0.3,2.34,0.4,0.15,COL.shirt,0);
+    b.sphere(s*0.3,2.34,0.38,0.1,0.1,0.1,8,6,COL.skin,0);
+    b.beam(s*0.24,1.85,1.0,s*0.34,1.5,0.25,0.19,hexColor("#33404f"),0);
+  }
+  // engate traseiro
+  b.beam(-0.55,0.95,1.85,-0.85,0.8,3.35,0.13,COL.greenDark,0);
+  b.beam(0.55,0.95,1.85,0.85,0.8,3.35,0.13,COL.greenDark,0);
+  b.beam(0,1.35,1.8,0,1.05,3.4,0.11,COL.steel,1);
+  return uploadMesh(b);
+}
+function buildTractorGlass(){
+  const b=new Builder();
+  b.chamferBox(0,2.28,-0.3,1.62,1.72,0.07,COL.glass,2,0.1,0,0,0.03);
+  b.chamferBox(0,2.28,1.52,1.62,1.72,0.07,COL.glass,2,-0.06,0,0,0.03);
+  for (const s of [-1,1])
+    b.chamferBox(s*0.9,2.28,0.62,0.07,1.72,1.72,COL.glass,2,0,0,s*0.03,0.03);
+  return uploadMesh(b);
+}
+function buildPlanter(){
+  const b=new Builder();
+  b.chamferBox(0,0.82,3.55,5.3,0.24,0.34,COL.green,0,0,0,0,0.07);
+  b.box(0,0.58,3.55,5.0,0.12,0.16,COL.greenDark,0);
+  for (const hx of [-1.7,0,1.7]){
+    b.chamferBox(hx,1.42,3.5,1.05,0.85,0.95,COL.yellow,0,0,0,0,0.14);
+    b.chamferBox(hx,1.92,3.5,1.16,0.16,1.05,COL.greenDark,0,0,0,0,0.05);
+    b.cyl(hx,0.82,3.62,0.13,0.2,0.55,9,COL.steel,1);
+    b.cyl(hx,0.34,3.98,0.34,0.34,0.07,16,COL.steel,1,0,0.28,Math.PI/2);
+    b.cyl(hx,0.3,4.42,0.3,0.3,0.24,13,COL.tire,0,0,0,Math.PI/2,shadeColor(COL.tire,1.4));
+    b.beam(hx,0.75,3.62,hx,0.36,4.35,0.09,COL.greenDark,0);
+  }
+  for (const s of [-1,1]){
+    b.cyl(s*2.42,0.44,3.42,0.44,0.44,0.3,15,COL.tire,0,0,0,Math.PI/2,shadeColor(COL.tire,1.4));
+    b.cyl(s*2.42,0.44,3.42,0.2,0.2,0.36,10,COL.hub,1,0,0,Math.PI/2);
+    b.beam(s*2.42,0.85,3.5,s*2.42,0.48,3.42,0.1,COL.greenDark,0);
+    b.chamferBox(s*2.78,1.15,3.55,0.1,0.62,0.5,COL.red,0,0,0,0,0.04);
+  }
+  return uploadMesh(b);
+}
+
+/* ---------- montar cena ---------- */
+const terrainMesh = buildTerrain();
+const fieldMesh = buildField();
+const worldMesh = buildWorld();
+const skyMesh = buildSkyMesh();
+const shadowMesh = buildShadowMesh();
+const tractorBody = buildTractorBody();
+const tractorGlass = buildTractorGlass();
+const planterMesh = buildPlanter();
+const wheelFront = buildWheel(0.55,0.42,13);
+const wheelRear = buildWheel(0.96,0.64,17);
+
+const grassSet = makeInstancedSet(buildGrassMesh(),
+  scatterInstances(4200,(x,z)=>outsideRoute(x,z,2.5),0.7,1.25),false);
+const bushSet = makeInstancedSet(buildBushMesh(),
+  scatterInstances(280,(x,z)=>outsideRoute(x,z,4),0.7,1.7),false);
+const rockSet = makeInstancedSet(buildRockMesh(),
+  scatterInstances(320,(x,z)=>outsideRoute(x,z,3),0.5,1.8),false);
+const treeList = scatterInstances(150,(x,z)=>outsideRoute(x,z,7) && Math.hypot(x,z+55)>62,0.85,1.65);
+const treeSet = makeInstancedSet(buildTreeMesh(),treeList,false);
+for (const t of treeList) colliders.push({x:t.x,z:t.z,r:0.55*t.s});
+const treeShadowSet = makeInstancedSet(shadowMesh,
+  treeList.map(t=>({x:t.x+2.1*t.s,y:t.y+0.06,z:t.z+1.5*t.s,s:3.1*t.s,rot:-0.62,tint:1})),false);
+const siloShadowSet = makeInstancedSet(shadowMesh,[
+  {x:-47.5,y:0.16,z:-26,s:8.5,rot:-0.62,tint:1},
+  {x:-48,y:0.16,z:-9.5,s:9.5,rot:-0.62,tint:1},
+  {x:-47.8,y:0.16,z:5.8,s:8,rot:-0.62,tint:1},
+  {x:-48,y:0.16,z:18,s:8,rot:-0.62,tint:1}
+],false);
+
+const matureCornList=[];
+for (let x=47.5;x<=79;x+=3.15)
+  for (let z=-160;z<=30;z+=2.65)
+    matureCornList.push({x:x+(rng()-0.5)*0.7,y:-0.02,z:z+(rng()-0.5)*0.7,
+      s:1.95+rng()*0.55,rot:rng()*Math.PI*2,tint:0.86+rng()*0.26});
+for (let x=-97;x<=-79;x+=3.15)
+  for (let z=-142;z<=22;z+=2.65)
+    matureCornList.push({x:x+(rng()-0.5)*0.7,y:-0.02,z:z+(rng()-0.5)*0.7,
+      s:1.95+rng()*0.55,rot:rng()*Math.PI*2,tint:0.86+rng()*0.26});
+for (const it of matureCornList) it.y=terrainH(it.x,it.z)-0.03;
+const matureCornSet = makeInstancedSet(buildCornMesh(),matureCornList,false);
+
+const postList=[];
+function fencePosts(x1,z1,x2,z2){
+  const len=Math.hypot(x2-x1,z2-z1), n=Math.round(len/4);
+  for (let i=0;i<=n;i++){
+    const x=lerp(x1,x2,i/n), z=lerp(z1,z2,i/n);
+    postList.push({x:x,y:terrainH(x,z)-0.02,z:z,s:1,rot:Math.atan2(x2-x1,z2-z1),tint:0.9+rng()*0.2});
+  }
+}
+fencePosts(-32,-156,-32,38); fencePosts(32,-156,32,38);
+fencePosts(-32,38,-7,38); fencePosts(7,38,32,38);
+fencePosts(-32,-156,-7,-156); fencePosts(7,-156,32,-156);
+const postSet = makeInstancedSet(buildPostMesh(),postList,false);
+
+const cloudList=[];
+for (let i=0;i<24;i++)
+  cloudList.push({x:-230+rng()*460,y:58+rng()*34,z:-300+rng()*380,
+    s:2.2+rng()*3.4,rot:rng()*Math.PI*2,tint:0.94+rng()*0.1});
+const cloudSet = makeInstancedSet(buildCloudMesh(),cloudList,false);
+
+/* células de plantio: 19 colunas x 51 linhas nas fileiras do talhão */
+for (let i=0;i<19;i++) for (let j=0;j<51;j++){
+  cells.push({x:-23.4+i*2.6, z:24-j*3.4, planted:false, birth:-100,
+              rot:rng()*Math.PI*2, tint:0.88+rng()*0.24});
+}
+const sproutSet = makeInstancedSet(buildSproutMesh(),
+  cells.map(c=>({x:c.x,y:0.05,z:c.z,s:1,rot:c.rot,birth:-100,tint:c.tint})),true);
+sproutSet.count = 0;
+
+/* partículas de poeira (pool fixo, ponto <= 4px no shader) */
+const PART_MAX=260;
+const partPos=new Float32Array(PART_MAX*3), partSize=new Float32Array(PART_MAX), partAlpha=new Float32Array(PART_MAX);
+for (let i=0;i<PART_MAX;i++) particles.push({x:0,y:-50,z:0,vx:0,vy:0,vz:0,life:0,maxLife:1,size:1});
+function partBuffer(data){
+  const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW); return b;
+}
+const partPosBuf=partBuffer(partPos), partSizeBuf=partBuffer(partSize), partAlphaBuf=partBuffer(partAlpha);
+let partCursor=0;
+function spawnDust(x,y,z,spread){
+  if (reducedMotion) return;
+  const p=particles[partCursor]; partCursor=(partCursor+1)%PART_MAX;
+  p.x=x+(rng()-0.5)*spread; p.y=y+rng()*0.3; p.z=z+(rng()-0.5)*spread;
+  p.vx=(rng()-0.5)*0.9+0.55; p.vy=0.55+rng()*0.8; p.vz=(rng()-0.5)*0.9;
+  p.maxLife=0.9+rng()*0.9; p.life=p.maxLife; p.size=0.8+rng()*1.5;
+}
+function updateParticles(dt){
+  for (let i=0;i<PART_MAX;i++){
+    const p=particles[i];
+    if (p.life>0){
+      p.life-=dt;
+      p.x+=p.vx*dt; p.y+=p.vy*dt; p.z+=p.vz*dt;
+      p.vy*= (1-0.7*dt);
+    }
+    partPos[i*3]=p.x; partPos[i*3+1]=(p.life>0?p.y:-50); partPos[i*3+2]=p.z;
+    partSize[i]=p.size;
+    partAlpha[i]=p.life>0 ? 0.34*(p.life/p.maxLife) : 0;
+  }
+}
+
+/* ---------- jogo ---------- */
+const el = id=>document.getElementById(id);
+function showMsg(text){ el("msgText").textContent=text; }
+function resetGame(){
+  tractor={x:0,z:26,yaw:0,speed:0,steer:0,wheelSpin:0};
+  planterOn=true; plantedCount=0; seeds=SEEDS0; timeLeft=TIME0;
+  gameState="jogando"; paused=false; score=0; collisions=0; elapsed=0; hitCooldown=0;
+  for (const c of cells){ c.planted=false; c.birth=-100; }
+  sproutSet.count=0; sproutDirty=true;
+  for (const p of particles) p.life=0;
+  camPos={x:0,y:9.5,z:45};
+  showMsg("Acelere com W e siga pela fileira. A plantadeira já está ligada.");
+  updateHUD();
+}
+function endGame(win,reason){
+  if (gameState!=="jogando") return;
+  gameState=win?"vitoria":"derrota";
+  if (win){ score+=Math.round(timeLeft)*5+seeds*2; }
+  showMsg(reason+" Pontos: "+score+". Aperte R para plantar de novo.");
+  updateHUD();
+}
+function plantCells(){
+  if (!planterOn || tractor.speed<1.2 || seeds<=0) return;
+  const fx=Math.sin(tractor.yaw), fz=-Math.cos(tractor.yaw);
+  const rx=Math.cos(tractor.yaw), rz=Math.sin(tractor.yaw);
+  const px=tractor.x-fx*3.85, pz=tractor.z-fz*3.85;
+  for (const c of cells){
+    if (c.planted || seeds<=0) continue;
+    const dx=c.x-px, dz=c.z-pz;
+    if (Math.abs(dx)>4.5 || Math.abs(dz)>4.5) continue;
+    const lat=dx*rx+dz*rz, lon=dx*fx+dz*fz;
+    if (Math.abs(lat)<=2.65 && Math.abs(lon)<=2.1){
+      c.planted=true; c.birth=elapsed;
+      const i=plantedCount;
+      sproutSet.d1[i*4]=c.x; sproutSet.d1[i*4+1]=0.05; sproutSet.d1[i*4+2]=c.z; sproutSet.d1[i*4+3]=1.05;
+      sproutSet.d2[i*2]=c.rot; sproutSet.d2[i*2+1]=c.birth; sproutSet.d3[i]=c.tint;
+      plantedCount++; seeds--; score+=10; sproutSet.count=plantedCount; sproutDirty=true;
+      if (plantedCount%3===0) spawnDust(c.x,0.25,c.z,1.4);
+    }
+  }
+  if (plantedCount>=GOAL) endGame(true,"Colheita garantida: "+plantedCount+" mudas plantadas!");
+  else if (seeds<=0) endGame(false,"Acabaram as sementes com "+plantedCount+" mudas.");
+}
+function collide(){
+  let hit=false;
+  for (const c of colliders){
+    const dx=tractor.x-c.x, dz=tractor.z-c.z, rr=c.r+1.25;
+    const d2=dx*dx+dz*dz;
+    if (d2<rr*rr && d2>1e-6){
+      const d=Math.sqrt(d2);
+      tractor.x=c.x+dx/d*rr; tractor.z=c.z+dz/d*rr; hit=true;
+    }
+  }
+  for (const s of segColliders){
+    const vx=s.x2-s.x1, vz=s.z2-s.z1;
+    const t=clamp(((tractor.x-s.x1)*vx+(tractor.z-s.z1)*vz)/(vx*vx+vz*vz),0,1);
+    const qx=s.x1+vx*t, qz=s.z1+vz*t;
+    const dx=tractor.x-qx, dz=tractor.z-qz, rr=s.r+1.15, d2=dx*dx+dz*dz;
+    if (d2<rr*rr && d2>1e-6){
+      const d=Math.sqrt(d2);
+      tractor.x=qx+dx/d*rr; tractor.z=qz+dz/d*rr; hit=true;
+    }
+  }
+  tractor.x=clamp(tractor.x,-108,108);
+  tractor.z=clamp(tractor.z,-208,96);
+  if (hit){
+    if (Math.abs(tractor.speed)>2.6 && hitCooldown<=0){
+      collisions++; score=Math.max(0,score-40); hitCooldown=1.2;
+      showMsg("Bateu! Devagar perto de silo, cerca e poste. (-40 pontos)");
+      for (let i=0;i<8;i++) spawnDust(tractor.x,0.7,tractor.z,2.4);
+    }
+    tractor.speed*=0.35;
+  }
+}
+function stepPhysics(dt){
+  if (gameState!=="jogando" || paused) return;
+  elapsed+=dt; timeLeft-=dt; hitCooldown=Math.max(0,hitCooldown-dt);
+  if (timeLeft<=0){
+    timeLeft=0;
+    endGame(false,"O tempo acabou com "+plantedCount+" de "+GOAL+" mudas.");
+    return;
+  }
+  const steerTarget=(inputState.right?1:0)-(inputState.left?1:0);
+  const steerRate=4.2*dt;
+  tractor.steer+=clamp(steerTarget-tractor.steer,-steerRate,steerRate);
+  if (inputState.gas){
+    tractor.speed+=ACCEL*dt*(1-clamp(tractor.speed/MAX_FWD,0,1)*0.55);
+  } else if (inputState.brake){
+    if (tractor.speed>0.3) tractor.speed-=BRAKE*dt;
+    else tractor.speed-=ACCEL*0.72*dt;
+  } else {
+    tractor.speed-=tractor.speed*0.38*dt;
+    tractor.speed-=Math.sign(tractor.speed)*Math.min(Math.abs(tractor.speed),1.1*dt);
+    if (Math.abs(tractor.speed)<0.04) tractor.speed=0;
+  }
+  tractor.speed=clamp(tractor.speed,-MAX_REV,MAX_FWD);
+  tractor.yaw+=tractor.steer*0.58*clamp(tractor.speed/5.5,-1,1)*dt;
+  const fx=Math.sin(tractor.yaw), fz=-Math.cos(tractor.yaw);
+  tractor.x+=fx*tractor.speed*dt;
+  tractor.z+=fz*tractor.speed*dt;
+  tractor.wheelSpin+=tractor.speed*dt/0.96;
+  collide();
+  plantCells();
+  if (Math.abs(tractor.speed)>2.5){
+    dustAcc+=dt*Math.abs(tractor.speed)*(planterOn?1.5:0.8);
+    while (dustAcc>1){
+      dustAcc-=1;
+      spawnDust(tractor.x-fx*2.6,0.3,tractor.z-fz*2.6,2.6);
+    }
+  }
+}
+function updateHUD(){
+  el("plantedCount").textContent=plantedCount+" / "+GOAL;
+  el("seedCount").textContent=seeds;
+  const t=Math.max(0,Math.ceil(timeLeft));
+  el("timeCount").textContent=Math.floor(t/60)+":"+String(t%60).padStart(2,"0");
+  el("speedCount").textContent=Math.round(Math.abs(tractor.speed)*3.6)+" km/h";
+  el("planterState").textContent=planterOn?"Ligada":"Desligada";
+  el("scoreCount").textContent=score;
+  el("progressFill").style.width=clamp(plantedCount/GOAL*100,0,100)+"%";
+}
+
+/* ---------- desenho ---------- */
+let viewProj=IDENTITY, camEye=[0,9.5,45];
+function bindAttribs(mesh,instSet){
+  const L=mainProg.loc;
+  function attr(name,buf,size){
+    const loc=L[name]; if (loc===undefined||loc<0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+    if (extInst) extInst.vertexAttribDivisorANGLE(loc,0);
+  }
+  attr("aPos",mesh.pos,3); attr("aNor",mesh.nor,3);
+  attr("aCol",mesh.col,3); attr("aMat",mesh.mat,1);
+  if (instSet && extInst){
+    const specs=[["aInst",instSet.b1,4],["aInst2",instSet.b2,2],["aInst3",instSet.b3,1]];
+    for (const sp of specs){
+      const loc=L[sp[0]]; if (loc===undefined||loc<0) continue;
+      gl.bindBuffer(gl.ARRAY_BUFFER,sp[1]);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc,sp[2],gl.FLOAT,false,0,0);
+      extInst.vertexAttribDivisorANGLE(loc,1);
+    }
+  } else {
+    if (L.aInst>=0){ gl.disableVertexAttribArray(L.aInst); gl.vertexAttrib4f(L.aInst,0,0,0,1); }
+    if (L.aInst2>=0){ gl.disableVertexAttribArray(L.aInst2); gl.vertexAttrib2f(L.aInst2,0,-100); }
+    if (L.aInst3>=0){ gl.disableVertexAttribArray(L.aInst3); gl.vertexAttrib1f(L.aInst3,1); }
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,mesh.idx);
+}
+function setMainUniforms(model,alpha,sway){
+  const L=mainProg.loc;
+  gl.uniformMatrix4fv(L.uModel,false,model);
+  gl.uniformMatrix4fv(L.uViewProj,false,viewProj);
+  gl.uniform3fv(L.uSunDir,SUN_DIR);
+  gl.uniform3fv(L.uCamPos,camEye);
+  gl.uniform3f(L.uFogColor,0.62,0.78,0.84);
+  gl.uniform1f(L.uFogDensity,0.0036);
+  gl.uniform1f(L.uAlpha,alpha);
+  gl.uniform1f(L.uTime,elapsed);
+  gl.uniform1f(L.uSway,reducedMotion?0:sway);
+}
+function drawMesh(mesh,model,alpha,sway){
+  setMainUniforms(model,alpha===undefined?1:alpha,sway||0);
+  bindAttribs(mesh,null);
+  gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_SHORT,0);
+}
+function drawInstanced(set,alpha,sway,fallbackCap){
+  if (set.count<=0) return;
+  if (set.dynamic && sproutDirty){
+    gl.bindBuffer(gl.ARRAY_BUFFER,set.b1); gl.bufferData(gl.ARRAY_BUFFER,set.d1,gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER,set.b2); gl.bufferData(gl.ARRAY_BUFFER,set.d2,gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER,set.b3); gl.bufferData(gl.ARRAY_BUFFER,set.d3,gl.DYNAMIC_DRAW);
+    sproutDirty=false;
+  }
+  setMainUniforms(IDENTITY,alpha===undefined?1:alpha,sway||0);
+  if (extInst){
+    bindAttribs(set.mesh,set);
+    extInst.drawElementsInstancedANGLE(gl.TRIANGLES,set.mesh.count,gl.UNSIGNED_SHORT,0,set.count);
+  } else {
+    bindAttribs(set.mesh,null);
+    const L=mainProg.loc, n=Math.min(set.count,fallbackCap||set.count);
+    for (let i=0;i<n;i++){
+      if (L.aInst>=0) gl.vertexAttrib4f(L.aInst,set.d1[i*4],set.d1[i*4+1],set.d1[i*4+2],set.d1[i*4+3]);
+      if (L.aInst2>=0) gl.vertexAttrib2f(L.aInst2,set.d2[i*2],set.d2[i*2+1]);
+      if (L.aInst3>=0) gl.vertexAttrib1f(L.aInst3,set.d3[i]);
+      gl.drawElements(gl.TRIANGLES,set.mesh.count,gl.UNSIGNED_SHORT,0);
+    }
+  }
+}
+function drawScene(dt){
+  const fx=Math.sin(tractor.yaw), fz=-Math.cos(tractor.yaw);
+  const groundY=Math.max(0,terrainH(tractor.x,tractor.z));
+  const wantX=tractor.x-fx*17.5, wantZ=tractor.z-fz*17.5;
+  const wantY=groundY+9.2;
+  const camK=1-Math.exp(-(dt||0.016)*4.35);
+  camPos.x=lerp(camPos.x,wantX,camK);
+  camPos.z=lerp(camPos.z,wantZ,camK);
+  camPos.y=lerp(camPos.y,Math.max(wantY,terrainH(camPos.x,camPos.z)+3.2),camK);
+  camEye=[camPos.x,camPos.y,camPos.z];
+  const look=[tractor.x+fx*11,groundY+2.1,tractor.z+fz*11];
+  const aspect=canvas.width/Math.max(1,canvas.height);
+  const fov=(aspect<0.85?1.22:1.02);
+  viewProj=mulMat(perspective(fov,aspect,0.4,900),lookAt(camEye,look,[0,1,0]));
+
+  gl.clearColor(0.62,0.78,0.84,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+  gl.disable(gl.BLEND); gl.depthMask(true);
+
+  // céu primeiro, sem escrever profundidade
+  gl.useProgram(skyProg.prog);
+  gl.depthMask(false); gl.disable(gl.CULL_FACE);
+  gl.uniformMatrix4fv(skyProg.loc.uViewProj,false,viewProj);
+  gl.uniform3fv(skyProg.loc.uCamPos,camEye);
+  gl.uniform3fv(skyProg.loc.uSunDir,SUN_DIR);
+  gl.uniform1f(skyProg.loc.uTime,elapsed);
+  if (skyProg.loc.aPos>=0){
+    gl.bindBuffer(gl.ARRAY_BUFFER,skyMesh.pos);
+    gl.enableVertexAttribArray(skyProg.loc.aPos);
+    gl.vertexAttribPointer(skyProg.loc.aPos,3,gl.FLOAT,false,0,0);
+    if (extInst) extInst.vertexAttribDivisorANGLE(skyProg.loc.aPos,0);
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,skyMesh.idx);
+  gl.drawElements(gl.TRIANGLES,skyMesh.count,gl.UNSIGNED_SHORT,0);
+  gl.depthMask(true); gl.enable(gl.CULL_FACE);
+
+  gl.useProgram(mainProg.prog);
+  drawMesh(terrainMesh,IDENTITY,1,0);
+  drawMesh(fieldMesh,IDENTITY,1,0);
+  drawMesh(worldMesh,IDENTITY,1,0);
+  drawInstanced(cloudSet,1,0,24);
+  drawInstanced(grassSet,1,0.05,650);
+  drawInstanced(matureCornSet,1,0.045,520);
+  drawInstanced(treeSet,1,0.012,150);
+  drawInstanced(bushSet,1,0.02,180);
+  drawInstanced(rockSet,1,0,180);
+  drawInstanced(postSet,1,0,220);
+  drawInstanced(sproutSet,1,0.05,969);
+
+  // sombras de contato translúcidas
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  drawInstanced(treeShadowSet,0.30,0,150);
+  drawInstanced(siloShadowSet,0.34,0,4);
+  const shadowModel=modelMat(tractor.x+1.15,groundY+0.09,tractor.z+0.85,-tractor.yaw-0.62,0,0,2.15,1,4.4);
+  drawMesh(shadowMesh,shadowModel,0.38,0);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+
+  // trator: corpo, rodas (frente esterça), plantadeira e vidro
+  const bounce=(Math.abs(tractor.speed)>1&&gameState==="jogando")?Math.sin(elapsed*17)*0.022*Math.min(1,Math.abs(tractor.speed)/8):0;
+  const bodyModel=modelMat(tractor.x,groundY+bounce,tractor.z,-tractor.yaw,0,0,1);
+  drawMesh(tractorBody,bodyModel,1,0);
+  const steerVis=tractor.steer*0.42;
+  function wheelAt(mesh,lx,ly,lz,steer){
+    const c=Math.cos(tractor.yaw), s=Math.sin(tractor.yaw);
+    // local (lx,lz) -> mundo: direita=(cos,sin), frente=(sin,-cos); lz positivo é trás
+    const wx=tractor.x+lx*c-lz*s, wz=tractor.z+lx*s+lz*c;
+    const m=modelMat(wx,groundY+ly+bounce,wz,-tractor.yaw-steer,-tractor.wheelSpin*(0.96/(ly*2))*2,0,1);
+    drawMesh(mesh,m,1,0);
+  }
+  wheelAt(wheelFront,-1.05,0.55,-1.75,steerVis);
+  wheelAt(wheelFront, 1.05,0.55,-1.75,steerVis);
+  wheelAt(wheelRear,-1.16,0.96,1.05,0);
+  wheelAt(wheelRear, 1.16,0.96,1.05,0);
+  const planterLift=planterOn?0:0.38;
+  const planterModel=modelMat(tractor.x,groundY+bounce*1.6+planterLift,tractor.z,-tractor.yaw,planterOn?0:-0.05,0,1);
+  drawMesh(planterMesh,planterModel,1,0);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  drawMesh(tractorGlass,bodyModel,0.42,0);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+
+  // poeira
+  gl.useProgram(partProg.prog);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.uniformMatrix4fv(partProg.loc.uViewProj,false,viewProj);
+  function partAttr(name,buf,size,data){
+    const loc=partProg.loc[name]; if (loc===undefined||loc<0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+    if (extInst) extInst.vertexAttribDivisorANGLE(loc,0);
+  }
+  partAttr("aPos",partPosBuf,3,partPos);
+  partAttr("aSize",partSizeBuf,1,partSize);
+  partAttr("aAlpha",partAlphaBuf,1,partAlpha);
+  gl.drawArrays(gl.POINTS,0,PART_MAX);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+}
+
+/* ---------- entrada ---------- */
+function togglePlanter(){
+  if (gameState!=="jogando") return;
+  planterOn=!planterOn;
+  showMsg(planterOn?"Plantadeira ligada: sementes caindo nas fileiras.":"Plantadeira levantada: manobre sem gastar semente.");
+  updateHUD();
+}
+window.addEventListener("keydown",e=>{
+  const k=e.code;
+  if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  if (k==="KeyA"||k==="ArrowLeft") inputState.left=true;
+  if (k==="KeyD"||k==="ArrowRight") inputState.right=true;
+  if (k==="KeyW"||k==="ArrowUp") inputState.gas=true;
+  if (k==="KeyS"||k==="ArrowDown") inputState.brake=true;
+  if (k==="Space"&&!e.repeat) togglePlanter();
+  if (k==="KeyR"&&!e.repeat) resetGame();
+  if (k==="KeyP"&&!e.repeat&&gameState==="jogando"){
+    paused=!paused;
+    showMsg(paused?"Pausado. Aperte P para voltar ao plantio.":"De volta ao plantio.");
+  }
+});
+window.addEventListener("keyup",e=>{
+  const k=e.code;
+  if (k==="KeyA"||k==="ArrowLeft") inputState.left=false;
+  if (k==="KeyD"||k==="ArrowRight") inputState.right=false;
+  if (k==="KeyW"||k==="ArrowUp") inputState.gas=false;
+  if (k==="KeyS"||k==="ArrowDown") inputState.brake=false;
+});
+const clearInput=()=>{inputState.left=inputState.right=inputState.gas=inputState.brake=false;};
+window.addEventListener("blur",clearInput);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearInput();});
+function bindHold(id,prop){
+  const b=el(id);
+  const on=e=>{ e.preventDefault(); inputState[prop]=true; };
+  const off=e=>{ e.preventDefault(); inputState[prop]=false; };
+  b.addEventListener("pointerdown",on);
+  b.addEventListener("pointerup",off);
+  b.addEventListener("pointerleave",off);
+  b.addEventListener("pointercancel",off);
+  b.addEventListener("contextmenu",e=>e.preventDefault());
+}
+bindHold("btnLeft","left"); bindHold("btnRight","right");
+bindHold("btnGas","gas"); bindHold("btnBrake","brake");
+el("btnPlant").addEventListener("click",togglePlanter);
+el("restartBtn").addEventListener("click",resetGame);
+
+function resize(){
+  const dpr=Math.min(2,window.devicePixelRatio||1);
+  canvas.width=Math.round(window.innerWidth*dpr);
+  canvas.height=Math.round(window.innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener("resize",resize);
+resize();
+resetGame();
+
+let lastT=performance.now(), hudAcc=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=(now-lastT)/1000; lastT=now;
+  if (dt>0.05) dt=0.05;
+  if (document.hidden) return;
+  stepPhysics(dt);
+  updateParticles(dt);
+  hudAcc+=dt;
+  if (hudAcc>0.12){ hudAcc=0; updateHUD(); }
+  drawScene(dt);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

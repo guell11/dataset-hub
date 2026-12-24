@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Café na cerâmica — hiper-realismo WebGL</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#14100d;
+    font-family:Georgia,"Times New Roman",serif;}
+  #cena{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab;}
+  #cena:active{cursor:grabbing;}
+  /* HUD em bloco sólido opaco: nada de pill translúcida por cima da cena */
+  #hud{position:fixed;left:16px;top:16px;max-width:min(232px,calc(100vw - 32px));
+    background:#171310;color:#f0e6d6;border:1px solid #3a2f24;border-radius:6px;
+    padding:11px 13px 10px;box-shadow:0 10px 30px rgba(0,0,0,.55);pointer-events:none;}
+  #hud h1{margin:0 0 3px;font-size:17px;font-weight:normal;letter-spacing:.02em;}
+  #hud p{margin:0;font-size:12px;line-height:1.45;color:#cbb99c;
+    font-family:Verdana,Geneva,sans-serif;}
+  #hud .dica{margin-top:8px;font-size:11px;color:#8f7d63;letter-spacing:.06em;
+    text-transform:uppercase;}
+  #erro{position:fixed;inset:0;display:none;place-items:center;background:#171310;
+    color:#f0e6d6;font-family:Verdana,Geneva,sans-serif;font-size:14px;padding:24px;
+    text-align:center;}
+  @media (max-width:560px){
+    #hud{left:10px;top:10px;padding:9px 11px;max-width:190px;}
+    #hud h1{font-size:16px;}
+    #hud p{display:none;} #hud .dica{display:block;font-size:10px;}
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Xícara de cerâmica com café, vapor e colher de aço sobre mesa de madeira, em 3D"></canvas>
+<div id="hud">
+  <h1>Café na cerâmica</h1>
+  <p>Esmalte com microfalha, crema com bolhas, vapor volumétrico, aço escovado e madeira com veio.</p>
+  <p class="dica">Arraste para orbitar · role para aproximar</p>
+</div>
+<div id="erro">Seu navegador não liberou WebGL, então a xícara não pôde ser servida.</div>
+<script>
+"use strict";
+/* ============================================================
+   Cena hiper-realista em WebGL puro, offline, sem biblioteca.
+   Tudo é raymarching de SDF (signed distance field) num único
+   fragment shader: xícara oca por subtração CSG, alça em toro,
+   café com crema procedural, colher de aço escovado, mesa de
+   madeira com veio e roughness variando, vapor por integração
+   volumétrica fingida ao longo do raio.
+   Iluminação PBR própria: GGX + Fresnel de Schlick + F0 por
+   material, ambiente procedural com cards brilhantes (a janela
+   que aparece refletida com borda definida), sombra dura de
+   contato, ACES + gamma. Nada de plástico brilhante de IA:
+   cada superfície tem roughness variando com ruído (digital,
+   risco, craquelê, poro, veio) para o brilho quebrar.
+   ============================================================ */
+var canvas = document.getElementById("cena");
+var gl = canvas.getContext("webgl", { antialias: false, depth: false, stencil: false })
+      || canvas.getContext("experimental-webgl");
+if (!gl) { document.getElementById("erro").style.display = "grid"; throw new Error("sem webgl"); }
+
+var VERT = [
+  "attribute vec2 aPos;",
+  "void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }"
+].join("\n");
+
+var FRAG = [
+"precision highp float;",
+"uniform vec2  uRes;",
+"uniform float uTempo;",
+"uniform vec3  uOlho;",      /* posição da câmera, calculada no JS */
+"uniform vec3  uAlvo;",
+"uniform float uExposicao;", /* exposição antes do ACES: 1.10 */
+"",
+"/* ---------- ruído procedural (base de toda imperfeição) ---------- */",
+"float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031);",
+"  p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }",
+"float hash13(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32);",
+"  return fract((p.x + p.y) * p.z); }",
+"float ruido2(vec2 p){ vec2 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  return mix(mix(hash12(i), hash12(i + vec2(1,0)), f.x),",
+"             mix(hash12(i + vec2(0,1)), hash12(i + vec2(1,1)), f.x), f.y); }",
+"float ruido3(vec3 p){ vec3 i = floor(p), f = fract(p);",
+"  f = f * f * (3.0 - 2.0 * f);",
+"  return mix(mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),",
+"                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),",
+"             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),",
+"                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z); }",
+"float fbm2(vec2 p){ float v = 0.0, a = 0.55;",
+"  for(int i = 0; i < 4; i++){ v += a * ruido2(p); p = p * 2.13 + 17.7; a *= 0.5; }",
+"  return v; }",
+"float fbm3(vec3 p){ float v = 0.0, a = 0.55;",
+"  for(int i = 0; i < 4; i++){ v += a * ruido3(p); p = p * 2.07 + 11.3; a *= 0.5; }",
+"  return v; }",
+"/* Voronoi: devolve F2-F1, a distância até a borda da célula.",
+"   Serve pro craquelê do esmalte e pras bolhas da crema. */",
+"float voronoiBorda(vec2 p){ vec2 ip = floor(p), fp = fract(p);",
+"  float f1 = 8.0, f2 = 8.0;",
+"  for(int j = -1; j <= 1; j++) for(int i = -1; i <= 1; i++){",
+"    vec2 g = vec2(float(i), float(j));",
+"    vec2 o = vec2(hash12(ip + g), hash12(ip + g + 19.19));",
+"    float d = length(g + o - fp);",
+"    if(d < f1){ f2 = f1; f1 = d; } else if(d < f2){ f2 = d; } }",
+"  return f2 - f1; }",
+"",
+"/* ---------- primitivas SDF ---------- */",
+"float sdEsfera(vec3 p, float r){ return length(p) - r; }",
+"float sdElipsoide(vec3 p, vec3 r){ float k0 = length(p / r);",
+"  float k1 = length(p / (r * r)); return k0 * (k0 - 1.0) / max(k1, 1e-5); }",
+"float sdToroXZ(vec3 p, vec2 t){ vec2 q = vec2(length(p.xz) - t.x, p.y);",
+"  return length(q) - t.y; }",
+"/* toro no plano XY: é a alça da xícara, eixo em Z */",
+"float sdAlca(vec3 p, float R, float tubo){",
+"  return length(vec2(length(p.xy) - R, p.z)) - tubo; }",
+"float sdConeTampado(vec3 p, float h, float r1, float r2){",
+"  vec2 q = vec2(length(p.xz), p.y);",
+"  vec2 k1 = vec2(r2, h); vec2 k2 = vec2(r2 - r1, 2.0 * h);",
+"  vec2 ca = vec2(q.x - min(q.x, (q.y < 0.0) ? r1 : r2), abs(q.y) - h);",
+"  vec2 cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot(k2, k2), 0.0, 1.0);",
+"  float s = (cb.x < 0.0 && ca.y < 0.0) ? -1.0 : 1.0;",
+"  return s * sqrt(min(dot(ca, ca), dot(cb, cb))); }",
+"float sdCilindro(vec3 p, float h, float r){",
+"  vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);",
+"  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)); }",
+"float sdCapsulaX(vec3 p, float a, float b, float r){",
+"  float t = clamp((p.x - a) / (b - a), 0.0, 1.0);",
+"  return length(p - vec3(mix(a, b, t), 0.0, 0.0)) - r; }",
+"float smin(float a, float b, float k){ float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);",
+"  return mix(b, a, h) - k * h * (1.0 - h); }",
+"mat2 rot2(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }",
+"",
+"/* Materiais: 1 cerâmica, 2 café/crema, 3 aço, 4 madeira, 5 grão, 6 pires */",
+"vec2 junta(vec2 a, vec2 b){ return (a.x < b.x) ? a : b; }",
+"",
+"/* Colher em coordenadas locais: concha elipsoidal côncava + cabo",
+"   em cápsula achatada. Girada no plano da mesa, à frente-direita. */",
+"vec3 colherLocal(vec3 p){ vec3 q = p - vec3(1.13, 0.055, 0.34);",
+"  q.xz = rot2(-0.38) * q.xz; return q; }",
+"float sdColher(vec3 p){ vec3 q = colherLocal(p);",
+"  float concha = sdElipsoide(q - vec3(-0.52, 0.0, 0.0), vec3(0.30, 0.05, 0.205));",
+"  float concavo = sdElipsoide(q - vec3(-0.52, 0.082, 0.0), vec3(0.235, 0.05, 0.145));",
+"  concha = max(concha, -concavo);",
+"  vec3 qc = vec3(q.x, q.y * 2.4, q.z);",
+"  float cabo = sdCapsulaX(qc, -0.30, 0.56, 0.082) / 1.55;",
+"  float d = smin(concha, cabo, 0.05);",
+"  return d; }",
+"/* restinho de café dentro da concha da colher */",
+"float sdResiduo(vec3 p){ vec3 q = colherLocal(p);",
+"  return sdElipsoide(q - vec3(-0.52, 0.020, 0.0), vec3(0.19, 0.020, 0.115)); }",
+"",
+"float sdGrao(vec3 p, vec3 centro, float ang){",
+"  vec3 q = p - centro; q.xz = rot2(ang) * q.xz;",
+"  float corpo = sdElipsoide(q, vec3(0.145, 0.082, 0.102));",
+"  /* sulco central do grão: cápsula fina subtraída por cima */",
+"  vec3 qs = vec3(q.x, (q.y - 0.072) * 1.6, q.z);",
+"  float sulco = sdCapsulaX(qs, -0.08, 0.08, 0.020) / 1.3;",
+"  return max(corpo, -sulco); }",
+"",
+"/* ---------- a cena inteira ---------- */",
+"vec2 cena(vec3 p){",
+"  /* mesa: tampo cilíndrico largo, topo em y=0 */",
+"  vec2 res = vec2(sdCilindro(p - vec3(0.0, -0.13, 0.0), 0.13, 30.0), 4.0);",
+"",
+"  /* esfera envolvente: fora dela, xícara/pires/café não vencem a mesa */",
+"  if(length(p - vec3(0.15, 0.62, 0.0)) - 1.62 < res.x){",
+"  /* pires: cone tampado + borda em toro, com depressão central */",
+"  float pires = sdConeTampado(p - vec3(0.0, 0.045, 0.0), 0.045, 0.55, 1.08);",
+"  pires = smin(pires, sdToroXZ(p - vec3(0.0, 0.088, 0.0), vec2(1.02, 0.05)), 0.04);",
+"  float depressao = sdConeTampado(p - vec3(0.0, 0.125, 0.0), 0.06, 0.42, 0.72);",
+"  pires = max(pires, -depressao);",
+"  res = junta(res, vec2(pires, 6.0));",
+"",
+"  /* xícara oca: cone externo menos a cavidade interna (CSG).",
+"     Base r=0.56 em y=0.08, boca r=0.84 em y=1.18, parede ~0.10. */",
+"  float xicara = sdConeTampado(p - vec3(0.0, 0.63, 0.0), 0.55, 0.56, 0.84);",
+"  float cavidade = sdConeTampado(p - vec3(0.0, 0.73, 0.0), 0.56, 0.45, 0.74);",
+"  xicara = max(xicara, -cavidade);",
+"  /* lábio arredondado da boca e pé anelar da base */",
+"  xicara = smin(xicara, sdToroXZ(p - vec3(0.0, 1.175, 0.0), vec2(0.79, 0.056)), 0.03);",
+"  xicara = smin(xicara, sdToroXZ(p - vec3(0.0, 0.105, 0.0), vec2(0.43, 0.065)), 0.03);",
+"  /* alça: toro vertical cujas pontas entram na parede */",
+"  float alca = sdAlca(p - vec3(0.97, 0.68, 0.0), 0.33, 0.086);",
+"  xicara = smin(xicara, alca, 0.045);",
+"  res = junta(res, vec2(xicara, 1.0));",
+"",
+"  /* café: disco fino um pouco abaixo da boca, com menisco no toro */",
+"  float cafe = sdCilindro(p - vec3(0.0, 1.045, 0.0), 0.026, 0.735);",
+"  cafe = smin(cafe, sdToroXZ(p - vec3(0.0, 1.062, 0.0), vec2(0.715, 0.022)), 0.02);",
+"  res = junta(res, vec2(cafe, 2.0));",
+"  }",
+"",
+"  if(length(p - vec3(1.13, 0.06, 0.34)) - 0.98 < res.x){",
+"    res = junta(res, vec2(sdColher(p), 3.0));",
+"    res = junta(res, vec2(sdResiduo(p), 5.0));",
+"  }",
+"",
+"  /* três grãos torrados largados na mesa, à esquerda */",
+"  if(length(p - vec3(-1.02, 0.06, 0.72)) - 0.52 < res.x){",
+"  float graos = sdGrao(p, vec3(-1.04, 0.075, 0.56), 0.7);",
+"  graos = min(graos, sdGrao(p, vec3(-0.86, 0.075, 0.80), -0.4));",
+"  graos = min(graos, sdGrao(p, vec3(-1.20, 0.075, 0.84), 1.9));",
+"  res = junta(res, vec2(graos, 5.0));",
+"  }",
+"  return res;",
+"}",
+"",
+"vec3 normalCena(vec3 p){",
+"  float e = 0.0016;",
+"  vec2 k = vec2(1.0, -1.0);",
+"  return normalize(k.xyy * cena(p + k.xyy * e).x + k.yyx * cena(p + k.yyx * e).x +",
+"                   k.yxy * cena(p + k.yxy * e).x + k.xxx * cena(p + k.xxx * e).x);",
+"}",
+"",
+"/* Sombra dura: k alto deixa a penumbra curta, contato marcado",
+"   na base da xícara e embaixo da colher, sem névoa lavada. */",
+"float sombraDura(vec3 ro, vec3 rd, float tmax){",
+"  float res = 1.0, t = 0.02;",
+"  for(int i = 0; i < 32; i++){",
+"    float h = cena(ro + rd * t).x;",
+"    if(h < 0.0012) return 0.0;",
+"    res = min(res, 38.0 * h / t);",
+"    t += clamp(h, 0.012, 0.22);",
+"    if(t > tmax) break;",
+"  }",
+"  return clamp(res, 0.0, 1.0);",
+"}",
+"float oclusao(vec3 p, vec3 n){",
+"  float occ = 0.0, escala = 1.0;",
+"  for(int i = 0; i < 5; i++){",
+"    float h = 0.015 + 0.055 * float(i);",
+"    float d = cena(p + n * h).x;",
+"    occ += (h - d) * escala; escala *= 0.72;",
+"  }",
+"  return clamp(1.0 - 2.0 * occ, 0.04, 1.0);",
+"}",
+"",
+"/* ---------- ambiente procedural com cards ---------- */",
+"/* Um card é um retângulo brilhante no céu do shader: é ele que",
+"   desenha a borda definida no reflexo do esmalte e do aço.",
+"   Sem card, reflexo vira borrão de plástico. */",
+"vec3 card(vec3 d, vec3 centro, vec3 dirX, vec3 dirY, vec2 meia, vec3 cor){",
+"  float w = dot(d, centro);",
+"  if(w < 0.05) return vec3(0.0);",
+"  vec2 uv = vec2(dot(d, dirX), dot(d, dirY)) / w;",
+"  vec2 q = abs(uv) - meia;",
+"  float dentro = (1.0 - smoothstep(-0.035, 0.035, max(q.x, q.y)));",
+"  /* caixilho da janela: cruz escura no meio do card principal */",
+"  return cor * dentro;",
+"}",
+"vec3 ambiente(vec3 d, float rough){",
+"  /* fundo fotográfico: parede quente em cima, chão escuro embaixo */",
+"  vec3 ceu = mix(vec3(0.034, 0.026, 0.020), vec3(0.125, 0.100, 0.078),",
+"                 smoothstep(-0.25, 0.85, d.y));",
+"  vec3 env = ceu;",
+"  float borrao = mix(1.0, 0.35, rough); /* roughness espalha e apaga o card */",
+"  /* janela à esquerda-frente: card principal, bem brilhante */",
+"  vec3 cj = normalize(vec3(-0.72, 0.52, 0.46));",
+"  vec3 jx = normalize(cross(vec3(0.0, 1.0, 0.0), cj));",
+"  vec3 jy = cross(cj, jx);",
+"  vec3 janela = card(d, cj, jx, jy, vec2(0.42, 0.62), vec3(5.2, 4.7, 3.9));",
+"  float wj = max(dot(d, cj), 0.001);",
+"  vec2 uvj = vec2(dot(d, jx), dot(d, jy)) / wj;",
+"  float caixilho = smoothstep(0.012, 0.05, abs(uvj.x)) *",
+"                   smoothstep(0.012, 0.05, abs(uvj.y + 0.08));",
+"  env += janela * mix(1.0, caixilho, 1.0 - rough) * borrao;",
+"  /* faixa de teto: strip longo que risca o aço da colher */",
+"  vec3 ct = normalize(vec3(0.15, 0.95, -0.25));",
+"  vec3 tx = normalize(cross(vec3(0.0, 0.0, 1.0), ct));",
+"  vec3 ty = cross(ct, tx);",
+"  env += card(d, ct, tx, ty, vec2(0.85, 0.14), vec3(2.6, 2.5, 2.3)) * borrao;",
+"  /* rebote quente baixo à direita: separa a alça do fundo */",
+"  vec3 cr = normalize(vec3(0.85, 0.08, -0.35));",
+"  vec3 rx = normalize(cross(vec3(0.0, 1.0, 0.0), cr));",
+"  vec3 ry = cross(cr, rx);",
+"  env += card(d, cr, rx, ry, vec2(0.55, 0.30), vec3(0.85, 0.55, 0.32)) * borrao;",
+"  /* card escuro atrás: contraste no reflexo, sem ele tudo lava */",
+"  vec3 ce = normalize(vec3(0.25, 0.35, -0.92));",
+"  float escuro = smoothstep(0.55, 0.95, dot(d, ce));",
+"  env = mix(env, vec3(0.045, 0.04, 0.035), escuro * 0.75 * (1.0 - rough));",
+"  return env;",
+"}",
+"",
+"/* ---------- PBR: GGX + Smith + Schlick ---------- */",
+"float distGGX(vec3 n, vec3 h, float rough){",
+"  float a = rough * rough; float a2 = a * a;",
+"  float ndh = max(dot(n, h), 0.0);",
+"  float den = ndh * ndh * (a2 - 1.0) + 1.0;",
+"  return a2 / (3.14159265 * den * den);",
+"}",
+"float geomSmith(vec3 n, vec3 v, vec3 l, float rough){",
+"  float k = (rough + 1.0) * (rough + 1.0) / 8.0;",
+"  float ndv = max(dot(n, v), 0.0), ndl = max(dot(n, l), 0.0);",
+"  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));",
+"}",
+"vec3 fresnelSchlick(float cosT, vec3 F0){",
+"  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);",
+"}",
+"vec3 luzDireta(vec3 p, vec3 n, vec3 v, vec3 albedo, float rough, float metal,",
+"               vec3 F0, vec3 dirLuz, vec3 corLuz, float sombra){",
+"  vec3 l = normalize(dirLuz);",
+"  vec3 h = normalize(v + l);",
+"  float ndl = max(dot(n, l), 0.0);",
+"  if(ndl <= 0.0) return vec3(0.0);",
+"  float D = distGGX(n, h, rough);",
+"  float G = geomSmith(n, v, l, rough);",
+"  vec3 F = fresnelSchlick(max(dot(h, v), 0.0), F0);",
+"  vec3 espec = (D * G * F) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.001);",
+"  vec3 kd = (1.0 - F) * (1.0 - metal);",
+"  return (kd * albedo / 3.14159265 + espec) * corLuz * ndl * sombra;",
+"}",
+"",
+"/* ---------- materiais: albedo/roughness/metal por superfície ---------- */",
+"/* projeção planar dominante pra textura procedural não esticar */",
+"vec2 projPlana(vec3 p, vec3 n){",
+"  vec3 an = abs(n);",
+"  if(an.y > an.x && an.y > an.z) return p.xz;",
+"  if(an.x > an.z) return p.zy;",
+"  return p.xy;",
+"}",
+"",
+"/* Madeira: tábuas ao longo de X, veio longo com fbm esticado,",
+"   linha de veio escura fina, nó ocasional, poro e junta entre",
+"   tábuas. Roughness segue o veio: veio escuro é mais áspero,",
+"   área gasta no centro é mais lisa e reflete a janela. */",
+"void matMadeira(vec3 p, out vec3 albedo, out float rough, out float altura){",
+"  float larguraTabua = 2.3;",
+"  float idTabua = floor((p.z + 20.0) / larguraTabua);",
+"  float tomTabua = 0.82 + 0.36 * hash12(vec2(idTabua, 7.3));",
+"  float desloc = hash12(vec2(idTabua, 3.1)) * 9.0;",
+"  vec2 q = vec2(p.x + desloc, p.z);",
+"  float ondula = fbm2(vec2(q.x * 0.55, q.y * 1.4)) * 2.4;",
+"  float veio = sin((q.y * 8.5 + ondula * 3.2) + fbm2(vec2(q.x * 0.7, q.y * 2.6)) * 5.0);",
+"  float linhaVeio = smoothstep(0.55, 0.98, veio);",
+"  float estria = fbm2(vec2(q.x * 1.4, q.y * 20.0));",
+"  float poro = smoothstep(0.82, 0.97, ruido2(vec2(q.x * 26.0, q.y * 80.0)));",
+"  /* nó: anéis concêntricos em dois pontos fixos da mesa */",
+"  float no1 = length((p.xz - vec2(-2.3, -1.1)) * vec2(1.0, 1.7));",
+"  float no2 = length((p.xz - vec2(2.6, 1.9)) * vec2(1.0, 1.7));",
+"  float aneis = (1.0 - smoothstep(0.0, 0.5, min(no1, no2))) *",
+"                (0.5 + 0.5 * sin(min(no1, no2) * 24.0));",
+"  vec3 claro = vec3(0.168, 0.098, 0.050);",
+"  vec3 escuro = vec3(0.072, 0.039, 0.019);",
+"  albedo = mix(claro, escuro, linhaVeio * 0.42 + estria * 0.26);",
+"  albedo *= tomTabua;",
+"  albedo = mix(albedo, vec3(0.13, 0.07, 0.035), aneis * 0.65);",
+"  albedo *= 1.0 - poro * 0.15;",
+"  /* junta entre tábuas: linha escura e funda */",
+"  float juntaZ = abs(fract((p.z + 20.0) / larguraTabua) - 0.5) * larguraTabua;",
+"  float junta = (1.0 - smoothstep(0.008, 0.035, juntaZ));",
+"  albedo *= 1.0 - junta * 0.52;",
+"  /* mancha antiga de xícara: anel de café absorvido na madeira */",
+"  float anel = (1.0 - smoothstep(0.0, 0.06, abs(length(p.xz - vec2(1.85, -0.85)) - 0.52)));",
+"  albedo = mix(albedo, vec3(0.16, 0.09, 0.045), anel * 0.5);",
+"  float gasto = (1.0 - smoothstep(0.6, 2.6, length(p.xz)));",
+"  rough = clamp(0.78 - gasto * 0.08 + linhaVeio * 0.16 + poro * 0.2 +",
+"                (estria - 0.5) * 0.18 + junta * 0.20, 0.42, 0.94);",
+"  altura = linhaVeio * 0.22 + estria * 0.18 - junta * 1.1 - poro * 0.25;",
+"}",
+"",
+"/* Cerâmica esmaltada: marfim quente, craquelê finíssimo, pontinhos",
+"   de forno, microfalha (pit) que sobe o roughness, mancha de",
+"   dedo fosca perto da alça e escorrido de café abaixo da boca.",
+"   Brilho uniforme = plástico; aqui o roughness varia 0.10-0.42. */",
+"void matCeramica(vec3 p, vec3 n, float ehPires, out vec3 albedo,",
+"                 out float rough, out float altura){",
+"  vec2 uv = projPlana(p, n);",
+"  float craquele = (1.0 - smoothstep(0.01, 0.07, voronoiBorda(uv * 13.0)));",
+"  float pontinho = step(0.9975, hash12(floor(uv * 64.0)));",
+"  float pit = smoothstep(0.90, 0.985, ruido2(uv * 36.0));",
+"  float digital = fbm2(uv * 3.0 + 4.7);",
+"  albedo = vec3(0.825, 0.778, 0.695);",
+"  albedo *= 0.96 + 0.07 * fbm2(uv * 9.0);",
+"  albedo = mix(albedo, vec3(0.58, 0.50, 0.41), craquele * 0.045);",
+"  albedo = mix(albedo, vec3(0.35, 0.27, 0.19), pontinho * 0.45);",
+"  /* faixa pintada à mão perto da base: azul-petróleo irregular */",
+"  float raio = length(p.xz);",
+"  float faixa = (1.0 - smoothstep(0.0, 0.012, abs(p.y - 0.30 - 0.012 * sin(atan(p.z, p.x) * 3.0)))) *",
+"                step(0.55, raio) * (1.0 - ehPires);",
+"  albedo = mix(albedo, vec3(0.10, 0.28, 0.30), faixa * 0.85);",
+"  /* escorrido de café: fio marrom descendo da boca, lado da alça */",
+"  float ang = atan(p.z, p.x);",
+"  float fio = (1.0 - smoothstep(0.02, 0.10, abs(ang - 0.55))) *",
+"              (1.0 - smoothstep(0.92, 1.16, p.y)) * smoothstep(0.55, 0.85, p.y) *",
+"              step(0.60, raio) * (1.0 - ehPires);",
+"  fio *= 0.55 + 0.45 * ruido2(vec2(ang * 40.0, p.y * 9.0));",
+"  albedo = mix(albedo, vec3(0.23, 0.12, 0.05), clamp(fio, 0.0, 1.0) * 0.75);",
+"  /* anel de café por dentro, na altura onde o nível já esteve */",
+"  float anelDentro = (1.0 - smoothstep(0.0, 0.05, abs(p.y - 1.10))) *",
+"                     step(raio, 0.75) * step(0.55, raio) * (1.0 - ehPires);",
+"  albedo = mix(albedo, vec3(0.30, 0.17, 0.08), anelDentro * 0.55);",
+"  /* pingo seco no pires */",
+"  float pingo = (1.0 - smoothstep(0.05, 0.16, length(p.xz - vec2(0.62, 0.55)))) * ehPires;",
+"  albedo = mix(albedo, vec3(0.20, 0.10, 0.04), pingo * 0.7);",
+"  rough = clamp(0.16 + digital * 0.16 + pit * 0.26 + craquele * 0.05 +",
+"                fio * 0.25 - faixa * 0.04, 0.09, 0.48);",
+"  altura = -pit * 0.45 - craquele * 0.18 + fbm2(uv * 14.0) * 0.10;",
+"}",
+"",
+"/* Café com crema: base quase preta, crema caramelo em redemoinho",
+"   (coordenada polar torcida), bolhas de voronoi encostadas na",
+"   borda, menisco escuro e um véu oleoso iridescente bem sutil.",
+"   Roughness baixo no líquido, alto na espuma: quebra o reflexo. */",
+"void matCafe(vec3 p, out vec3 albedo, out float rough, out float altura){",
+"  float r = length(p.xz);",
+"  float ang = atan(p.z, p.x);",
+"  vec2 giro = rot2(r * 2.6 + 0.4) * p.xz;",
+"  float redemoinho = fbm2(giro * 5.5 + vec2(2.0, 7.0));",
+"  float crema = smoothstep(0.58, 0.90, redemoinho + smoothstep(0.35, 0.72, r) * 0.28);",
+"  float bolhaBorda = voronoiBorda(p.xz * 15.0);",
+"  float bolha = (1.0 - smoothstep(0.03, 0.16, bolhaBorda)) * smoothstep(0.30, 0.62, r);",
+"  float bolhinha = (1.0 - smoothstep(0.02, 0.10, voronoiBorda(p.xz * 26.0 + 9.0))) * crema;",
+"  vec3 liquido = vec3(0.045, 0.022, 0.010);",
+"  vec3 espuma = mix(vec3(0.155, 0.078, 0.034), vec3(0.325, 0.195, 0.095), redemoinho + fbm2(giro * 13.0) * 0.18);",
+"  albedo = mix(liquido, espuma, crema);",
+"  albedo = mix(albedo, vec3(0.46, 0.31, 0.18), bolha * 0.40 + bolhinha * 0.25);",
+"  /* menisco: anel escuro onde o café encosta na cerâmica */",
+"  float menisco = (1.0 - smoothstep(0.0, 0.045, abs(r - 0.705)));",
+"  albedo = mix(albedo, vec3(0.03, 0.015, 0.006), menisco * 0.8);",
+"  /* véu de óleo: leve deslocamento azul/roxo conforme o ângulo */",
+"  float oleo = smoothstep(0.55, 0.85, fbm2(p.xz * 7.0 + 31.0)) * (1.0 - crema);",
+"  albedo += oleo * vec3(0.015, 0.02, 0.045);",
+"  rough = clamp(mix(0.06, 0.42, crema) + bolha * 0.25 - menisco * 0.03, 0.04, 0.65);",
+"  altura = crema * 0.22 + bolha * 0.32 + bolhinha * 0.18;",
+"}",
+"",
+"/* Aço escovado: F0 de aço de verdade, riscos ao longo do cabo,",
+"   arranhões esparsos cruzados e mancha de café seca na concha.",
+"   Metal sem variação de roughness vira espelho de brinquedo. */",
+"void matAco(vec3 p, out vec3 albedo, out float rough, out float altura){",
+"  vec3 q = colherLocal(p);",
+"  float escovado = ruido2(vec2(q.x * 4.0, q.z * 64.0));",
+"  float risco = smoothstep(0.965, 1.0, ruido2(vec2(q.x * 2.0 + 40.0, q.z * 130.0)));",
+"  float cruzado = smoothstep(0.97, 1.0, ruido2(vec2(q.x * 90.0, q.z * 3.0 + 8.0)));",
+"  float mancha = smoothstep(0.45, 0.8, fbm2(q.xz * 6.0 + 13.0));",
+"  albedo = vec3(0.56, 0.57, 0.58); /* F0 do aço, usado como albedo metálico */",
+"  rough = clamp(0.20 + escovado * 0.17 + risco * 0.22 + cruzado * 0.18 +",
+"                mancha * 0.13, 0.13, 0.55);",
+"  altura = escovado * 0.25 - risco * 0.4;",
+"}",
+"",
+"void matGrao(vec3 p, out vec3 albedo, out float rough, out float altura){",
+"  float pele = fbm3(p * 15.0);",
+"  float trinca = smoothstep(0.80, 0.97, ruido3(p * 30.0));",
+"  albedo = mix(vec3(0.068, 0.034, 0.017), vec3(0.155, 0.082, 0.042), pele);",
+"  albedo *= 1.0 - trinca * 0.4;",
+"  /* óleo do grão torrado: brilho baixo e irregular */",
+"  rough = clamp(0.38 + pele * 0.30 - smoothstep(0.6, 0.9, pele) * 0.18, 0.22, 0.75);",
+"  altura = pele * 0.4 - trinca * 0.5;",
+"}",
+"",
+"/* altura procedural por material, pra perturbar a normal (bump) */",
+"float alturaMat(vec3 p, vec3 n, float mat){",
+"  vec3 a; float r, h;",
+"  if(mat < 1.5){ matCeramica(p, n, 0.0, a, r, h); return h; }",
+"  if(mat < 2.5){ matCafe(p, a, r, h); return h; }",
+"  if(mat < 3.5){ matAco(p, a, r, h); return h; }",
+"  if(mat < 4.5){ matMadeira(p, a, r, h); return h; }",
+"  if(mat < 5.5){ matGrao(p, a, r, h); return h; }",
+"  matCeramica(p, n, 1.0, a, r, h); return h;",
+"}",
+"vec3 perturbaNormal(vec3 p, vec3 n, float mat, float forca){",
+"  float e = 0.011;",
+"  vec3 t = normalize(abs(n.y) < 0.9 ? cross(vec3(0.0, 1.0, 0.0), n)",
+"                                    : cross(vec3(1.0, 0.0, 0.0), n));",
+"  vec3 b = cross(n, t);",
+"  float h0 = alturaMat(p, n, mat);",
+"  float ht = alturaMat(p + t * e, n, mat);",
+"  float hb = alturaMat(p + b * e, n, mat);",
+"  vec3 np = n - forca * ((ht - h0) / e * t + (hb - h0) / e * b) * 0.012;",
+"  return normalize(np);",
+"}",
+"",
+"/* ---------- vapor: integração volumétrica fingida ---------- */",
+"/* Marcha ao longo do raio só no trecho acima do café, amostrando",
+"   fbm 3D que sobe e gira com a altura. Coluna que alarga, borda",
+"   suave, densidade baixa: vapor, não fumaça de desenho. */",
+"float densidadeVapor(vec3 p){",
+"  float alturaRel = p.y - 1.07;",
+"  if(alturaRel < 0.0 || alturaRel > 1.95) return 0.0;",
+"  vec2 eixo = rot2(alturaRel * 0.70 - uTempo * 0.10) * p.xz;",
+"  /* voluta: o fio nasce do cafe, curva em S e se desfaz, sem cone */",
+"  eixo.x += sin(alturaRel * 2.3 - uTempo * 0.55) * 0.22 * alturaRel + alturaRel * alturaRel * 0.07;",
+"  eixo.y += cos(alturaRel * 1.9 - uTempo * 0.42) * 0.11 * alturaRel;",
+"  float raioColuna = 0.17 + alturaRel * 0.27;",
+"  float radial = length(eixo) / raioColuna;",
+"  float mascara = (1.0 - smoothstep(0.25, 1.0, radial)) *",
+"                  smoothstep(0.02, 0.30, alturaRel) *",
+"                  (1.0 - smoothstep(0.78, 1.38, alturaRel));",
+"  if(mascara <= 0.001) return 0.0;",
+"  vec3 q = vec3(eixo.x * 1.9, p.y * 0.82 - uTempo * 0.20, eixo.y * 1.9);",
+"  float n = fbm3(q);",
+"  float detalhe = ruido3(q * 2.2 + 5.0);",
+"  float d = smoothstep(0.42, 0.92, n * 0.92 + detalhe * 0.08);",
+"  /* fio garantido nascendo da superficie, desfazendo para cima */",
+"  float base = (1.0 - smoothstep(0.0, 0.75, alturaRel)) * 0.54;",
+"  d = max(d, base * (0.55 + 0.45 * n));",
+"  return d * mascara * 0.58;",
+"}",
+"vec4 vapor(vec3 ro, vec3 rd, float tMax){",
+"  /* trecho do raio entre os planos y=1.05 e y=3.05 */",
+"  float t0 = 0.0, t1 = tMax;",
+"  if(abs(rd.y) > 1e-4){",
+"    float ta = (1.05 - ro.y) / rd.y;",
+"    float tb = (3.05 - ro.y) / rd.y;",
+"    t0 = clamp(min(ta, tb), 0.0, tMax);",
+"    t1 = clamp(max(ta, tb), 0.0, tMax);",
+"  }",
+"  if(t1 <= t0) return vec4(0.0);",
+"  int passos = 32;",
+"  float dt = (t1 - t0) / float(passos);",
+"  float tremida = dt * 0.5; /* sem jitter: jitter vira areia/mosaico */",
+"  vec3 corAcum = vec3(0.0);",
+"  float alfaAcum = 0.0;",
+"  for(int i = 0; i < 26; i++){",
+"    float t = t0 + tremida + (float(i) + 0.5) * dt;",
+"    vec3 p = ro + rd * t;",
+"    float dens = densidadeVapor(p);",
+"    if(dens > 0.002){",
+"      /* lado da janela mais claro, fundo mais azulado e escuro */",
+"      float ladoLuz = clamp(0.55 - p.x * 0.55 + (p.y - 1.07) * 0.10, 0.15, 1.0);",
+"      vec3 corVapor = mix(vec3(0.34, 0.38, 0.46), vec3(1.02, 0.97, 0.90), ladoLuz);",
+"      float a = 1.0 - exp(-dens * dt * 1.45);",
+"      corAcum += (1.0 - alfaAcum) * a * corVapor;",
+"      alfaAcum += (1.0 - alfaAcum) * a;",
+"      if(alfaAcum > 0.97) break;",
+"    }",
+"  }",
+"  return vec4(corAcum, alfaAcum);",
+"}",
+"",
+"/* ---------- fundo fotográfico ---------- */",
+"vec3 fundo(vec3 rd){",
+"  vec3 cor = ambiente(rd, 0.85) * 0.55;",
+"  /* halo quente atrás da xícara, como parede pegando a janela */",
+"  float halo = pow(max(dot(rd, normalize(vec3(-0.35, 0.18, -0.92))), 0.0), 3.0);",
+"  cor += vec3(0.10, 0.07, 0.04) * halo;",
+"  return cor;",
+"}",
+"",
+"vec3 aces(vec3 x){",
+"  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);",
+"}",
+"",
+"void main(){",
+"  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;",
+"  vec3 ro = uOlho;",
+"  vec3 frente = normalize(uAlvo - ro);",
+"  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));",
+"  vec3 cima = cross(direita, frente);",
+"  vec3 rd = normalize(frente * 1.78 + uv.x * direita + uv.y * cima);",
+"",
+"  /* raymarching principal */",
+"  float t = 0.0, mat = -1.0;",
+"  float tMax = 22.0;",
+"  for(int i = 0; i < 84; i++){",
+"    vec3 p = ro + rd * t;",
+"    vec2 d = cena(p);",
+"    if(d.x < 0.0009 * max(t, 1.0)){ mat = d.y; break; }",
+"    t += d.x * 0.92;",
+"    if(t > tMax) break;",
+"  }",
+"",
+"  vec3 cor;",
+"  float tCena = tMax;",
+"  if(mat < 0.0){",
+"    cor = fundo(rd);",
+"  } else {",
+"    tCena = t;",
+"    vec3 p = ro + rd * t;",
+"    vec3 nGeo = normalCena(p);",
+"    vec3 v = -rd;",
+"",
+"    vec3 albedo; float rough; float altura;",
+"    float metal = 0.0;",
+"    vec3 F0 = vec3(0.04); /* dielétrico comum: cerâmica, café, madeira */",
+"    float forcaBump = 0.3;",
+"    if(mat < 1.5){ matCeramica(p, nGeo, 0.0, albedo, rough, altura); forcaBump = 0.10; }",
+"    else if(mat < 2.5){ matCafe(p, albedo, rough, altura); F0 = vec3(0.028); forcaBump = 0.16; }",
+"    else if(mat < 3.5){ matAco(p, albedo, rough, altura); metal = 1.0;",
+"                        F0 = vec3(0.56, 0.57, 0.58); forcaBump = 0.14; }",
+"    else if(mat < 4.5){ matMadeira(p, albedo, rough, altura); forcaBump = 0.26; }",
+"    else if(mat < 5.5){ matGrao(p, albedo, rough, altura); forcaBump = 0.28; }",
+"    else { matCeramica(p, nGeo, 1.0, albedo, rough, altura); forcaBump = 0.10; }",
+"",
+"    vec3 n = perturbaNormal(p, nGeo, mat, forcaBump);",
+"    if(dot(n, v) < 0.0) n = nGeo;",
+"",
+"    float ao = oclusao(p, nGeo);",
+"    /* luz principal da janela, esquerda-frente-alta, sombra dura */",
+"    vec3 dirJanela = normalize(vec3(-0.62, 0.78, 0.42));",
+"    float sombra = sombraDura(p + nGeo * 0.012, dirJanela, 9.0);",
+"    cor = luzDireta(p, n, v, albedo, rough, metal, F0, dirJanela,",
+"                    vec3(4.6, 4.05, 3.35), sombra);",
+"    /* preenchimento frio fraco do lado oposto, sem sombra */",
+"    cor += luzDireta(p, n, v, albedo, rough, metal, F0,",
+"                     normalize(vec3(0.75, 0.35, -0.30)), vec3(0.34, 0.40, 0.52), 1.0);",
+"    /* ambiente: difuso hemisférico + reflexo dos cards via Fresnel */",
+"    vec3 Famb = fresnelSchlick(max(dot(n, v), 0.0), F0);",
+"    vec3 refl = reflect(-v, n);",
+"    refl = normalize(mix(refl, n, rough * 0.35));",
+"    vec3 especAmb = ambiente(refl, rough) * Famb * (1.0 - rough * 0.55);",
+"    vec3 difAmb = ambiente(n, 1.0) * albedo * (1.0 - metal) * 0.55;",
+"    cor += (difAmb + especAmb) * ao;",
+"    /* contato: escurece rente à mesa onde a AO do SDF aperta */",
+"    if(mat > 3.5 && mat < 4.5){",
+"      float sobPires = 1.0 - smoothstep(0.95, 1.30, length(p.xz - vec2(0.20, -0.13)));",
+"      float sobColher = 1.0 - smoothstep(0.16, 0.42, length(p.xz - vec2(1.18, 0.32)));",
+"      cor *= mix(0.58, 1.0, ao) * (1.0 - sobPires * 0.42) * (1.0 - sobColher * 0.30);",
+"    } else cor *= mix(0.84, 1.0, ao);",
+"    /* névoa de distância bem leve pra mesa sumir no fundo */",
+"    float nevoa = smoothstep(5.0, 12.0, t);",
+"    cor = mix(cor, fundo(rd), nevoa * 0.85);",
+"  }",
+"",
+"  /* vapor por cima de tudo que estiver atrás dele */",
+"  vec4 vap = vapor(ro, rd, tCena);",
+"  cor = cor * (1.0 - vap.a) + vap.rgb;",
+"",
+"  cor *= uExposicao;",
+"  cor = aces(cor);",
+"  cor = pow(cor, vec3(1.0 / 2.2));",
+"  /* vinheta fotográfica e grão finíssimo */",
+"  vec2 q = gl_FragCoord.xy / uRes;",
+"  cor *= 0.72 + 0.28 * pow(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), 0.22);",
+"  cor += (hash12(gl_FragCoord.xy + fract(uTempo) * 371.0) - 0.5) * 0.0022;",
+"  gl_FragColor = vec4(clamp(cor, 0.0, 1.0), 1.0);",
+"}"
+].join("\n");
+
+function compilar(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s));
+  }
+  return s;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  document.getElementById("erro").style.display = "grid";
+  throw new Error(gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+var aPos = gl.getAttribLocation(prog, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+var uRes = gl.getUniformLocation(prog, "uRes");
+var uTempo = gl.getUniformLocation(prog, "uTempo");
+var uOlho = gl.getUniformLocation(prog, "uOlho");
+var uAlvo = gl.getUniformLocation(prog, "uAlvo");
+var uExposicao = gl.getUniformLocation(prog, "uExposicao");
+
+/* Câmera orbital: ângulo inicial mostra boca, crema, alça e colher.
+   Órbita lenta automática; arrastar assume o controle e a órbita
+   retoma depois de alguns segundos parado. */
+var reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var azimute = 0.48, elevacao = 0.42, distancia = 3.18;
+var azAlvo = azimute, elAlvo = elevacao, distAlvo = distancia;
+var arrastando = false, ultimoX = 0, ultimoY = 0, ultimoToque = -1e9;
+var tempoCena = reduzMovimento ? 3.7 : 0.0; /* vapor congelado num quadro bonito */
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  var w = Math.max(2, Math.floor(canvas.clientWidth * dpr));
+  var h = Math.max(2, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  azAlvo -= (e.clientX - ultimoX) * 0.0055;
+  elAlvo += (e.clientY - ultimoY) * 0.0042;
+  elAlvo = Math.max(0.14, Math.min(1.25, elAlvo));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+  ultimoToque = performance.now();
+});
+function soltar() { arrastando = false; ultimoToque = performance.now(); }
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  distAlvo = Math.max(2.55, Math.min(7.5, distAlvo + e.deltaY * 0.0035));
+  ultimoToque = performance.now();
+}, { passive: false });
+
+var visivel = true;
+document.addEventListener("visibilitychange", function () {
+  visivel = !document.hidden;
+  if (visivel) { antes = performance.now(); requestAnimationFrame(quadro); }
+});
+
+var antes = performance.now();
+function quadro(agora) {
+  if (!visivel) return;
+  var dt = Math.min(0.05, (agora - antes) / 1000);
+  antes = agora;
+  if (!reduzMovimento) {
+    tempoCena += dt;
+    /* órbita devagar só quando ninguém está mexendo */
+    if (!arrastando && agora - ultimoToque > 3500) azAlvo += dt * 0.055;
+  }
+  /* suavização da câmera: nada de tranco */
+  var k = 1 - Math.exp(-dt * 7.0);
+  azimute += (azAlvo - azimute) * k;
+  elevacao += (elAlvo - elevacao) * k;
+  distancia += (distAlvo - distancia) * k;
+
+  redimensionar();
+  var ce = Math.cos(elevacao), se = Math.sin(elevacao);
+  var olho = [
+    Math.sin(azimute) * ce * distancia,
+    0.74 + se * distancia,
+    Math.cos(azimute) * ce * distancia
+  ];
+  gl.uniform2f(uRes, canvas.width, canvas.height);
+  gl.uniform1f(uTempo, tempoCena);
+  gl.uniform3f(uOlho, olho[0], olho[1], olho[2]);
+  gl.uniform3f(uAlvo, 0.04, 0.74, 0.0);
+  gl.uniform1f(uExposicao, 1.10);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  requestAnimationFrame(quadro);
+}
+redimensionar();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

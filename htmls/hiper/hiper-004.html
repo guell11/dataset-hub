@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carteira de couro marrom — macro hiper-realista</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #14100b; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; z-index: 2;
+    background: #171008; color: #e8dcc8;
+    border: 1px solid #4a3823; border-left: 4px solid #b07a3f;
+    padding: 11px 14px 10px; max-width: min(238px, calc(100vw - 36px));
+  }
+  #hud h1 { font-size: 17px; font-weight: normal; letter-spacing: .02em; line-height: 1.15; }
+  #hud p { font-family: Verdana, Geneva, sans-serif; font-size: 11px; line-height: 1.55; color: #c9b894; margin-top: 6px; }
+  #hud .dica { color: #9a8663; margin-top: 8px; }
+  @media (max-width: 560px) {
+    #hud { left: 10px; bottom: 10px; padding: 9px 11px; max-width: 196px; }
+    #hud h1 { font-size: 15px; }
+    #hud p { font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Carteira de couro marrom em macro, com costura aparente e fivela de latão, sobre mesa escura"></canvas>
+<div id="hud">
+  <h1>Carteira de couro marrom</h1>
+  <p>Couro gasto, costura de sela, fivela de latão.</p>
+  <p class="dica">Arraste para orbitar · role para aproximar</p>
+</div>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+if (!gl) { document.getElementById("hud").innerHTML = "<h1>WebGL indisponível</h1><p>Este navegador não abriu WebGL2.</p>"; throw new Error("sem webgl2"); }
+
+const WALLET_W = 3.4, WALLET_H = 2.25, WALLET_T = 0.34, CORNER_R = 0.22;
+const STRAP_Y = 0.22, STRAP_HALF = 0.21, BUCKLE_X = 0.52;
+const EXPOSURE = 1.06;
+const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function mIdent() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function mMul(a, b) {
+  const o = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    o[c * 4 + r] = s;
+  }
+  return o;
+}
+function mPersp(fovy, asp, near, far) {
+  const f = 1 / Math.tan(fovy / 2), o = new Array(16).fill(0);
+  o[0] = f / asp; o[5] = f; o[10] = (far + near) / (near - far); o[11] = -1;
+  o[14] = 2 * far * near / (near - far); return o;
+}
+function mOrtho(l, r, b, t, n, f) {
+  const o = mIdent();
+  o[0] = 2 / (r - l); o[5] = 2 / (t - b); o[10] = -2 / (f - n);
+  o[12] = -(r + l) / (r - l); o[13] = -(t + b) / (t - b); o[14] = -(f + n) / (f - n);
+  return o;
+}
+function vSub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function vCross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function vNorm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+function mLookAt(eye, at, up) {
+  const z = vNorm(vSub(eye, at)), x = vNorm(vCross(up, z)), y = vCross(z, x);
+  return [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0,
+          -(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]),
+          -(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]),
+          -(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]), 1];
+}
+function mTrans(x, y, z) { const o = mIdent(); o[12] = x; o[13] = y; o[14] = z; return o; }
+function mRotX(a) { const c = Math.cos(a), s = Math.sin(a), o = mIdent(); o[5] = c; o[6] = s; o[9] = -s; o[10] = c; return o; }
+function mRotY(a) { const c = Math.cos(a), s = Math.sin(a), o = mIdent(); o[0] = c; o[2] = -s; o[8] = s; o[10] = c; return o; }
+function mRotZ(a) { const c = Math.cos(a), s = Math.sin(a), o = mIdent(); o[0] = c; o[1] = s; o[4] = -s; o[5] = c; return o; }
+function mNormal(m) {
+  return [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+}
+
+const VERT = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModel, uView, uProj, uLightVP;
+uniform mat3 uNormalMat;
+out vec3 vWorld, vNormal, vLocal;
+out vec2 vUv;
+out vec4 vShadowPos;
+void main(){
+  vec4 w = uModel * vec4(aPos, 1.0);
+  vWorld = w.xyz; vLocal = aPos; vUv = aUv;
+  vNormal = normalize(uNormalMat * aNor);
+  vShadowPos = uLightVP * w;
+  gl_Position = uProj * uView * w;
+}`;
+
+const FRAG = `#version 300 es
+precision highp float;
+in vec3 vWorld, vNormal, vLocal;
+in vec2 vUv;
+in vec4 vShadowPos;
+out vec4 fragColor;
+uniform vec3 uCamPos, uAlbedo, uF0, uKeyDir, uKeyColor;
+uniform float uRough, uMetal, uTime, uExposure;
+uniform int uMatType;
+uniform vec3 uClip; /* hw, hh, raio; hw=0 sem recorte */
+uniform sampler2D uShadowMap;
+
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  float a = hash(i), b = hash(i + vec2(1,0)), c = hash(i + vec2(0,1)), d = hash(i + vec2(1,1));
+  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
+}
+float fbm(vec2 p){
+  float s = 0.0, a = 0.5;
+  for(int i = 0; i < 4; i++){ s += a * vnoise(p); p = p * 2.03 + vec2(17.3, 9.1); a *= 0.5; }
+  return s;
+}
+vec3 voronoi(vec2 p){
+  vec2 ip = floor(p), fp = fract(p);
+  float f1 = 8.0, f2 = 8.0, id = 0.0;
+  for(int j = -1; j <= 1; j++) for(int i = -1; i <= 1; i++){
+    vec2 g = vec2(float(i), float(j));
+    vec2 o = vec2(hash(ip + g), hash(ip + g + 31.7));
+    vec2 r = g + o - fp;
+    float d = dot(r, r);
+    if(d < f1){ f2 = f1; f1 = d; id = hash(ip + g + 7.3); }
+    else if(d < f2){ f2 = d; }
+  }
+  return vec3(sqrt(f1), sqrt(f2), id);
+}
+float sdRoundRect(vec2 p, vec2 b, float r){
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+vec3 envMap(vec3 d){
+  vec3 col = mix(vec3(0.012,0.009,0.007), vec3(0.05,0.042,0.034), smoothstep(-0.6, 0.9, d.y));
+  vec2 w = vec2(dot(d, normalize(vec3(0.25,0.0,-0.97))), d.y);
+  float win = (1.0 - smoothstep(0.40,0.42,abs(w.x + 0.55))) * (1.0 - smoothstep(0.52,0.55,abs(w.y - 0.45)));
+  col += vec3(1.0,0.88,0.72) * win * 6.0 * step(0.0, dot(d, normalize(vec3(-0.75,0.45,0.35))));
+  float strip = (1.0 - smoothstep(0.085,0.10,abs(dot(d, normalize(vec3(0.9,0.15,-0.4))) - 0.72)))
+              * (1.0 - smoothstep(0.6,0.75,abs(d.y - 0.1)));
+  col += vec3(0.75,0.82,0.95) * strip * 3.2;
+  /* rebatida da mesa */
+  col += vec3(0.30,0.17,0.08) * (1.0 - smoothstep(-0.8,0.1,d.y)) * 0.55;
+  col += vec3(0.10,0.09,0.08) * smoothstep(0.55,1.0,d.y);
+  return col;
+}
+vec3 perturbNormal(vec3 N, vec3 pos, float h, float scale){
+  vec3 dpx = dFdx(pos), dpy = dFdy(pos);
+  float dhx = dFdx(h) * scale, dhy = dFdy(h) * scale;
+  vec3 r1 = cross(dpy, N), r2 = cross(N, dpx);
+  float det = dot(dpx, r1);
+  vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+  return normalize(abs(det) * N - grad);
+}
+float ggxD(float ndh, float rough){
+  float a = rough * rough, a2 = a * a;
+  float d = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159 * d * d);
+}
+float smithG(float ndv, float ndl, float rough){
+  float k = rough * rough * 0.5;
+  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+float shadowFactor(vec3 N, vec3 L){
+  vec3 p = vShadowPos.xyz / vShadowPos.w;
+  p = p * 0.5 + 0.5;
+  if(p.z > 1.0 || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) return 1.0;
+  float bias = max(0.0016 * (1.0 - dot(N, L)), 0.00045);
+  float texel = 1.0 / 2048.0;
+  float s = 0.0;
+  for(int j = -1; j <= 1; j++) for(int i = -1; i <= 1; i++){
+    float depth = texture(uShadowMap, p.xy + vec2(float(i), float(j)) * texel * 1.15).r;
+    s += (p.z - bias > depth) ? 0.0 : 1.0;
+  }
+  return s / 9.0;
+}
+
+/* couro: grao, poro, oleo, desgaste -> albedo/rough/altura */
+void leather(vec2 uv, vec3 base, float wearAmt, out vec3 alb, out float rough, out float height){
+  float mottle = fbm(uv * 1.35 + 4.0);
+  float mottle2 = fbm(uv * 4.1 + 40.0);
+  alb = base * (0.68 + 0.62 * mottle) * (0.88 + 0.24 * mottle2);
+  /* grao pebble: celulas grandes, tom/altura proprios, fissura fina */
+  vec2 warp = vec2(fbm(uv * 2.6), fbm(uv * 2.6 + 31.0)) - 0.5;
+  vec3 cell = voronoi((uv + warp * 0.16) * 11.0);
+  float crack = 1.0 - smoothstep(0.004, 0.038, cell.y - cell.x);
+  float dome = clamp(1.0 - cell.x * 1.35, 0.0, 1.0);
+  alb *= 0.86 + 0.28 * cell.z;
+  alb *= 1.0 - 0.16 * crack;
+  height = 0.18 * dome - 0.12 * crack;
+  vec3 cell2 = voronoi(uv * 19.0 + 7.0);
+  alb *= 0.97 + 0.06 * cell2.z;
+  height += 0.05 * clamp(1.0 - cell2.x, 0.0, 1.0);
+  vec3 pore = voronoi(uv * 30.0 + 13.0);
+  float poreHole = (1.0 - smoothstep(0.03, 0.13, pore.x)) * step(0.76, pore.z);
+  alb *= 1.0 - 0.30 * poreHole;
+  height -= 0.5 * poreHole;
+  float fold = exp(-abs(uv.x) * 2.4);
+  float crease = pow(1.0 - abs(vnoise(vec2(uv.y * 7.0, uv.x * 1.6)) - 0.5) * 2.0, 9.0);
+  float wrinkle = pow(1.0 - abs(vnoise(vec2(uv.x * 3.0 + uv.y * 5.0, uv.y * 1.2)) - 0.5) * 2.0, 14.0);
+  alb *= 1.0 - 0.32 * crease * fold - 0.07 * wrinkle;
+  height -= 0.55 * crease * fold + 0.14 * wrinkle;
+  float scr1 = pow(1.0 - abs(vnoise(vec2(uv.x * 1.8, uv.y * 44.0)) - 0.5) * 2.0, 26.0);
+  float scr2 = pow(1.0 - abs(vnoise(vec2(uv.x * 38.0 + 9.0, uv.y * 1.5)) - 0.5) * 2.0, 30.0);
+  float scratch = clamp(scr1 + scr2, 0.0, 1.0) * smoothstep(0.45, 0.8, fbm(uv * 0.8 + 7.0));
+  alb = mix(alb, vec3(0.24, 0.14, 0.07), scratch * 0.25);
+  height -= 0.2 * scratch;
+  /* oleo da mao: regioes polidas contra seco fosco */
+  float oil = smoothstep(0.42, 0.8, fbm(uv * 0.95 + 23.0));
+  rough = mix(0.92, 0.76, oil);
+  rough += 0.07 * (cell.z - 0.5) + 0.13 * crack + 0.09 * poreHole + 0.1 * scratch;
+  rough += 0.09 * (mottle2 - 0.5) + 0.06 * crease * fold;
+  /* desgaste nas bordas: clareia pra tan, aspereza sobe, quebra com ruido */
+  if(wearAmt > 0.001){
+    float d = sdRoundRect(uv, vec2(1.7, 1.125), 0.22);
+    float band = smoothstep(-0.13, -0.015, d);
+    float broken = band * smoothstep(0.3, 0.78, fbm(uv * 6.0 + 3.0) + band * 0.3);
+    float corner = smoothstep(0.5, 1.05, length(uv * vec2(0.62, 0.95))) * band;
+    float wear = clamp(broken * 0.75 + corner * 0.75, 0.0, 1.0) * wearAmt;
+    alb = mix(alb, vec3(0.27, 0.16, 0.08), wear * 0.6);
+    rough = mix(rough, 0.92, wear);
+    height -= 0.22 * wear * vnoise(uv * 42.0);
+  }
+  rough = clamp(rough, 0.55, 0.97);
+}
+void main(){
+  if(uClip.x > 0.0 && sdRoundRect(vUv, uClip.xy, uClip.z) > 0.0) discard;
+  vec3 alb = uAlbedo; float rough = uRough; float metal = uMetal;
+  vec3 f0 = uF0; float height = 0.0; float bumpScale = 0.0; float ao = 1.0; float specScale = 1.0;
+  float wrap = 0.0;
+
+  if(uMatType == 0 || uMatType == 7 || uMatType == 2){
+    /* couro: frente (desgaste total), verso (escuro) ou tira (grao alongado) */
+    vec2 luv = (uMatType == 2) ? vec2(vUv.x * 0.55, vUv.y * 1.6) : vUv;
+    float wearAmt = (uMatType == 0) ? 1.0 : ((uMatType == 7) ? 0.7 : 0.0);
+    leather(luv, uAlbedo, wearAmt, alb, rough, height);
+    bumpScale = (uMatType == 2) ? 0.0007 : 0.0008; wrap = 0.22; specScale = 0.28;
+    if(uMatType == 7) ao = 0.82;
+    if(uMatType == 2){
+      float edgeDark = smoothstep(0.16, 0.21, abs(vUv.y - 0.22));
+      alb *= 1.0 - 0.25 * edgeDark; rough = mix(rough, 0.5, edgeDark);
+    }
+    if(uMatType == 0){
+      vec2 sp = vUv - vec2(1.16, -0.70);
+      float ring = 1.0 - smoothstep(0.006, 0.016, abs(length(sp) - 0.115));
+      float bar = (1.0 - smoothstep(0.005, 0.012, abs(sp.x))) * (1.0 - smoothstep(0.06, 0.075, abs(sp.y)));
+      float stamp = max(ring, bar * 0.8);
+      alb *= 1.0 - 0.38 * stamp; height -= 0.8 * stamp; rough += 0.08 * stamp;
+    }
+  } else if(uMatType == 1){     /* borda brunida: camadas do couro */
+    float layers = sin(vUv.y * 46.0 + fbm(vUv * vec2(3.0, 8.0)) * 3.0);
+    alb = uAlbedo * (0.78 + 0.30 * smoothstep(-1.0, 1.0, layers));
+    float scuff = smoothstep(0.62, 0.85, fbm(vec2(vUv.x * 7.0, vUv.y * 2.0)));
+    alb = mix(alb, vec3(0.38, 0.24, 0.13), scuff * 0.6);
+    rough = mix(0.42, 0.78, scuff) + 0.08 * vnoise(vUv * vec2(60.0, 20.0));
+    height = 0.3 * layers; bumpScale = 0.004; wrap = 0.15;
+  } else if(uMatType == 3){     /* linha encerada creme */
+    float fiber = vnoise(vec2(vUv.x * 260.0, vUv.y * 30.0));
+    float twist = sin((vUv.x * 90.0 + vUv.y * 14.0) * 6.2831);
+    alb = uAlbedo * (0.82 + 0.24 * fiber) * (0.92 + 0.08 * twist);
+    rough = 0.72 + 0.18 * fiber;
+    height = 0.4 * twist; bumpScale = 0.003; wrap = 0.35;
+  } else if(uMatType == 4){     /* latao: F0 colorido, riscos, patina */
+    float patina = smoothstep(0.55, 0.82, fbm(vUv * vec2(2.4, 3.2) + 5.0));
+    float streak = vnoise(vec2(vUv.x * 3.0, vUv.y * 90.0));
+    float microScr = pow(1.0 - abs(vnoise(vec2(vUv.x * 40.0, vUv.y * 160.0)) - 0.5) * 2.0, 14.0);
+    alb = mix(uAlbedo, vec3(0.16, 0.13, 0.07), patina * 0.75);
+    alb *= 0.9 + 0.18 * streak;
+    rough = 0.26 + 0.34 * patina + 0.14 * streak + 0.18 * microScr;
+    height = -0.3 * microScr - 0.2 * patina; bumpScale = 0.0025;
+    f0 = alb;
+  } else if(uMatType == 5){     /* mesa de madeira fosca */
+    /* veios longos ao longo de x, deformados devagar; junta de tabua em z */
+    float warpT = fbm(vec2(vUv.x * 0.35, vUv.y * 0.8)) * 1.6;
+    float rings = sin((vUv.y * 5.2 + warpT) * 6.2831);
+    float vein = smoothstep(0.55, 0.98, rings) * 0.5 + smoothstep(0.1, 0.9, fbm(vec2(vUv.x * 0.8, vUv.y * 3.4))) * 0.5;
+    float seam = 1.0 - smoothstep(0.008, 0.03, abs(fract(vUv.y / 1.55 + 0.5) - 0.5) * 1.55);
+    float poreW = step(0.93, vnoise(vec2(vUv.x * 26.0, vUv.y * 150.0)));
+    alb = uAlbedo * (0.78 + 0.42 * vein) * (1.0 - 0.32 * seam) * (1.0 - 0.25 * poreW);
+    rough = 0.9 + 0.06 * vein - 0.04 * seam;
+    height = 0.25 * vein - 0.6 * seam; bumpScale = 0.0011; specScale = 0.22;
+    /* contato duro: nucleo preto colado na base, penumbra curta */
+    float ca = cos(-0.16), sa = sin(-0.16);
+    vec2 fp = mat2(ca, -sa, sa, ca) * (vUv - vec2(0.14, -0.04));
+    float d = sdRoundRect(fp, vec2(1.82, 1.08), 0.32);
+    ao = mix(0.13, 1.0, smoothstep(-0.03, 0.17, d));
+    ao *= mix(0.55, 1.0, smoothstep(-0.45, 0.02, d));
+  } else {                      /* furos: interior escuro */
+    alb = uAlbedo * (0.8 + 0.3 * vnoise(vUv * 80.0));
+    rough = 0.92; ao = 0.55;
+  }
+
+  vec3 N = normalize(vNormal);
+  if(bumpScale > 0.0) N = perturbNormal(N, vWorld, height, bumpScale);
+  vec3 V = normalize(uCamPos - vWorld);
+  vec3 L = normalize(uKeyDir);
+  float shadow = shadowFactor(N, L);
+
+  vec3 col = vec3(0.0);
+  {
+    vec3 H = normalize(L + V);
+    float ndl = dot(N, L);
+    float ndlWrap = clamp((ndl + wrap) / (1.0 + wrap), 0.0, 1.0);
+    float ndv = max(dot(N, V), 0.001);
+    float ndh = max(dot(N, H), 0.0);
+    float vdh = max(dot(V, H), 0.0);
+    vec3 F = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    float D = ggxD(ndh, rough);
+    float G = smithG(ndv, max(ndl, 0.001), rough);
+    vec3 spec = D * G * F / max(4.0 * ndv * max(ndl, 0.001), 0.001);
+    vec3 diff = alb * (1.0 - metal) / 3.14159;
+    col += (diff * ndlWrap + spec * specScale * max(ndl, 0.0)) * uKeyColor * shadow;
+  }
+  {
+    vec3 L2 = normalize(vec3(0.8, 0.35, 0.55));
+    float ndl = clamp((dot(N, L2) + wrap) / (1.0 + wrap), 0.0, 1.0);
+    col += alb * (1.0 - metal) * ndl * vec3(0.10, 0.12, 0.16);
+  }
+  {
+    vec3 R = reflect(-V, N);
+    R = normalize(mix(R, N, rough * rough * 0.55));
+    float ndv = max(dot(N, V), 0.0);
+    vec3 F = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
+    vec3 envSpec = envMap(R) * F * (1.0 - rough * 0.72) * mix(0.38, 1.0, metal);
+    if(uMatType == 5) envSpec *= 0.12;
+    if(uMatType == 0 || uMatType == 2 || uMatType == 7) envSpec *= 0.30;
+    vec3 envDiff = mix(vec3(0.030,0.020,0.012), vec3(0.085,0.078,0.070), N.y * 0.5 + 0.5)
+                 * alb * (1.0 - metal);
+    col += (envSpec + envDiff) * ao;
+  }
+  if(wrap > 0.0){
+    float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    col += alb * fres * 0.05 * shadow;
+  }
+  col *= ao * uExposure;
+  float dist = length(uCamPos - vWorld);
+  col = mix(col, vec3(0.016, 0.012, 0.009), smoothstep(9.0, 20.0, dist));
+  col = clamp((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), 0.0, 1.0);
+  col = pow(col, vec3(1.0 / 2.2));
+  col += (hash(gl_FragCoord.xy + uTime) - 0.5) / 255.0;
+  fragColor = vec4(col, 1.0);
+}`;
+
+const DEPTH_VERT = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=2) in vec2 aUv;
+uniform mat4 uModel, uLightVP;
+out vec2 vUv;
+void main(){ vUv = aUv; gl_Position = uLightVP * uModel * vec4(aPos, 1.0); }`;
+const DEPTH_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform vec3 uClip;
+float sdRoundRect(vec2 p, vec2 b, float r){
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+void main(){ if(uClip.x > 0.0 && sdRoundRect(vUv, uClip.xy, uClip.z) > 0.0) discard; }`;
+
+function makeProgram(vs, fs) {
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const uni = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); uni[info.name] = gl.getUniformLocation(p, info.name); }
+  return { p, uni };
+}
+const prog = makeProgram(VERT, FRAG);
+const depthProg = makeProgram(DEPTH_VERT, DEPTH_FRAG);
+
+function frontZ(x, y) {
+  const xn = x / (WALLET_W / 2), yn = y / (WALLET_H / 2);
+  const bulge = 0.16 * Math.pow(Math.max(0, 1 - xn * xn), 0.7) * Math.pow(Math.max(0, 1 - yn * yn), 0.7);
+  const lift = 0.06 * Math.pow(Math.abs(xn), 4) + 0.02 * Math.pow(Math.abs(yn), 4);
+  const fold = -0.075 * Math.exp(-Math.pow(x / 0.17, 2));
+  return bulge + lift + fold;
+}
+function surfNormal(x, y, flip) {
+  const e = 0.012;
+  const dzdx = (frontZ(x + e, y) - frontZ(x - e, y)) / (2 * e);
+  const dzdy = (frontZ(x, y + e) - frontZ(x, y - e)) / (2 * e);
+  const n = vNorm([-dzdx, -dzdy, 1]);
+  return flip ? [-n[0], -n[1], -n[2]] : n;
+}
+class Builder {
+  constructor() { this.pos = []; this.nor = []; this.uv = []; }
+  vert(p, n, u, v) { this.pos.push(p[0], p[1], p[2]); this.nor.push(n[0], n[1], n[2]); this.uv.push(u, v); }
+  tri(a, b, c) { this.vert(...a); this.vert(...b); this.vert(...c); }
+  quad(a, b, c, d) { this.tri(a, b, c); this.tri(a, c, d); }
+  mesh() {
+    const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+    const mk = (data, loc, size) => {
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    };
+    mk(this.pos, 0, 3); mk(this.nor, 1, 3); mk(this.uv, 2, 2);
+    gl.bindVertexArray(null);
+    return { vao, count: this.pos.length / 3 };
+  }
+}
+function buildPanel(flip) {
+  const b = new Builder(), NX = 84, NY = 54;
+  const hw = WALLET_W / 2, hh = WALLET_H / 2;
+  const grid = [];
+  for (let j = 0; j <= NY; j++) { grid.push([]);
+    for (let i = 0; i <= NX; i++) {
+      const x = -hw + WALLET_W * i / NX, y = -hh + WALLET_H * j / NY;
+      const z = frontZ(x, y) - (flip ? WALLET_T : 0);
+      grid[j].push([[x, y, z], surfNormal(x, y, flip), x, y]);
+    }
+  }
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+    const a = grid[j][i], c = grid[j][i + 1], d = grid[j + 1][i + 1], e = grid[j + 1][i];
+    if (flip) b.quad(a, e, d, c); else b.quad(a, c, d, e);
+  }
+  return b.mesh();
+}
+function roundedRectPath(hw, hh, r, segCorner) {
+  const pts = [];
+  const corners = [[hw - r, hh - r, 0], [-(hw - r), hh - r, Math.PI / 2],
+                   [-(hw - r), -(hh - r), Math.PI], [hw - r, -(hh - r), Math.PI * 1.5]];
+  for (const [cx, cy, a0] of corners) {
+    for (let i = 0; i <= segCorner; i++) {
+      const a = a0 + (i / segCorner) * Math.PI / 2;
+      pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r, Math.cos(a), Math.sin(a)]);
+    }
+  }
+  let arc = 0; pts[0].push(0);
+  for (let i = 1; i <= pts.length; i++) {
+    const p = pts[i % pts.length], q = pts[i - 1];
+    arc += Math.hypot(p[0] - q[0], p[1] - q[1]);
+    if (i < pts.length) pts[i].push(arc);
+  }
+  return { pts, total: arc };
+}
+function buildRim() {
+  const b = new Builder();
+  const { pts } = roundedRectPath(WALLET_W / 2, WALLET_H / 2, CORNER_R, 14);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    const mk = (s, top) => {
+      const z = frontZ(s[0], s[1]) - (top ? 0.012 : WALLET_T - 0.012);
+      return [[s[0], s[1], z], vNorm([s[2], s[3], top ? 0.35 : -0.35]), s[4], top ? 1 : 0];
+    };
+    b.quad(mk(p, true), mk(q, true), mk(q, false), mk(p, false));
+  }
+  return b.mesh();
+}
+function addEllipsoid(b, cx, cy, cz, rx, ry, rz, ang) {
+  const SEG = 9, RING = 6, ca = Math.cos(ang), sa = Math.sin(ang);
+  const cache = {};
+  const pt = (i, j) => {
+    const key = i + "," + j;
+    if (cache[key]) return cache[key];
+    const th = i / SEG * Math.PI * 2, ph = j / RING * Math.PI;
+    const lx = Math.cos(th) * Math.sin(ph) * rx, ly = Math.cos(ph) * ry, lz = Math.sin(th) * Math.sin(ph) * rz;
+    const nx = Math.cos(th) * Math.sin(ph) / rx, ny = Math.cos(ph) / ry, nz = Math.sin(th) * Math.sin(ph) / rz;
+    return cache[key] = [[cx + lx * ca - ly * sa, cy + lx * sa + ly * ca, cz + lz],
+            vNorm([nx * ca - ny * sa, nx * sa + ny * ca, nz]), i / SEG, j / RING];
+  };
+  for (let j = 0; j < RING; j++) for (let i = 0; i < SEG; i++)
+    b.quad(pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+}
+function strapTopZ(x) { return frontZ(Math.max(-1.66, Math.min(1.66, x)), STRAP_Y) + 0.052; }
+function buildStitches() {
+  const thread = new Builder(), holes = new Builder();
+  const inset = 0.155;
+  const { pts, total } = roundedRectPath(WALLET_W / 2 - inset, WALLET_H / 2 - inset, CORNER_R - 0.06, 20);
+  const spacing = 0.148, count = Math.floor(total / spacing);
+  const at = (s) => {
+    s = ((s % total) + total) % total;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], q = pts[(i + 1) % pts.length];
+      const segLen = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      const start = p[4];
+      if (s >= start && s <= start + segLen) {
+        const t = segLen ? (s - start) / segLen : 0;
+        return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t,
+                Math.atan2(q[1] - p[1], q[0] - p[0])];
+      }
+    }
+    return [pts[0][0], pts[0][1], 0];
+  };
+  for (let i = 0; i < count; i++) {
+    const [x, y, tang] = at(i * spacing + 0.04);
+    const ang = tang + 0.44; /* inclinacao do ponto de sela */
+    const z = frontZ(x, y) + 0.010;
+    addEllipsoid(thread, x, y, z, 0.054, 0.0165, 0.017, ang);
+    for (const sgn of [-1, 1]) {
+      const hx = x + Math.cos(ang) * 0.056 * sgn, hy = y + Math.sin(ang) * 0.056 * sgn;
+      addEllipsoid(holes, hx, hy, frontZ(hx, hy) + 0.004, 0.016, 0.013, 0.007, ang);
+    }
+  }
+  for (const dy of [-0.152, 0.152]) {
+    for (let x = -1.58; x <= 1.30; x += 0.135) {
+      if (Math.abs(x - BUCKLE_X) < 0.40) continue;
+      const y = STRAP_Y + dy;
+      addEllipsoid(thread, x, y, strapTopZ(x) + 0.004, 0.046, 0.014, 0.014, 0.40);
+    }
+  }
+  return { thread: thread.mesh(), holes: holes.mesh() };
+}
+function strapPoint(x, dy) {
+  let px = x, z = frontZ(Math.max(-1.66, Math.min(1.66, x)), STRAP_Y) + 0.030;
+  if (x < -1.64) {
+    const t = Math.min(1, (-1.64 - x) / 0.30);
+    px = -1.64 - 0.13 * Math.sin(t * 1.35);
+    z -= 0.36 * t * t;
+  }
+  const crown = 0.022 * Math.max(0, 1 - Math.pow(dy / STRAP_HALF, 2));
+  return [px, STRAP_Y + dy, z + crown];
+}
+function buildStrap() {
+  const b = new Builder(), NX = 110, NY = 8;
+  const widthAt = (x) => x > 1.28 ? Math.max(0.06, 1 - (x - 1.28) / 0.46) : 1;
+  const cache = {};
+  const pt = (i, j, drop) => {
+    const key = i + "," + j + "," + drop;
+    if (cache[key]) return cache[key];
+    const x = -1.94 + (1.74 + 1.94) * i / NX;
+    const dy = (-STRAP_HALF + 2 * STRAP_HALF * j / NY) * widthAt(x);
+    const p = strapPoint(x, dy);
+    const e = 0.02;
+    const pz = strapPoint(x, dy + e)[2], px2 = strapPoint(x + e, dy);
+    const n = vNorm([-(px2[2] - p[2]) / e, -(pz - p[2]) / e, 1]);
+    return cache[key] = [[p[0], p[1], p[2] - drop], n, x, STRAP_Y + dy];
+  };
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++)
+    b.quad(pt(i, j, 0), pt(i + 1, j, 0), pt(i + 1, j + 1, 0), pt(i, j + 1, 0));
+  for (const jEdge of [0, NY]) {
+    for (let i = 0; i < NX; i++) {
+      const a = pt(i, jEdge, 0), c = pt(i + 1, jEdge, 0);
+      const a2 = pt(i, jEdge, 0.038), c2 = pt(i + 1, jEdge, 0.038);
+      if (jEdge === 0) b.quad(a, a2, c2, c); else b.quad(a, c, c2, a2);
+    }
+  }
+  return b.mesh();
+}
+function addTube(b, pathPts, radiusFn, radialSegs, flatZ) {
+  const cache = {};
+  const pt = (i, j) => {
+    const key = (i % pathPts.length) + "," + j;
+    if (cache[key]) return cache[key];
+    const p = pathPts[i % pathPts.length], q = pathPts[(i + 1) % pathPts.length];
+    const tang = vNorm([q[0] - p[0], q[1] - p[1], 0]);
+    const side = [-tang[1], tang[0], 0];
+    const a = j / radialSegs * Math.PI * 2, r = radiusFn(i);
+    const off = [side[0] * Math.cos(a) * r, side[1] * Math.cos(a) * r, Math.sin(a) * r * flatZ];
+    return cache[key] = [[p[0] + off[0], p[1] + off[1], p[2] + off[2]],
+            vNorm([off[0], off[1], off[2] / (flatZ * flatZ)]), (i % pathPts.length) * 0.09, j / radialSegs];
+  };
+  for (let i = 0; i < pathPts.length; i++)
+    for (let j = 0; j < radialSegs; j++)
+      b.quad(pt(i, j), pt(i + 1, j), pt(i + 1, j + 1), pt(i, j + 1));
+}
+function addCylinder(b, a, c, r0, r1, segs) {
+  const axis = vNorm(vSub(c, a));
+  const helper = Math.abs(axis[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+  const u = vNorm(vCross(axis, helper)), v = vCross(axis, u);
+  const pt = (t, j) => {
+    const ang = j / segs * Math.PI * 2, r = r0 + (r1 - r0) * t;
+    const off = [ (u[0] * Math.cos(ang) + v[0] * Math.sin(ang)) * r,
+                  (u[1] * Math.cos(ang) + v[1] * Math.sin(ang)) * r,
+                  (u[2] * Math.cos(ang) + v[2] * Math.sin(ang)) * r ];
+    const base = [a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t, a[2] + (c[2] - a[2]) * t];
+    return [[base[0] + off[0], base[1] + off[1], base[2] + off[2]], vNorm(off), t * 1.4, j / segs];
+  };
+  const STEPS = 6;
+  for (let i = 0; i < STEPS; i++) for (let j = 0; j < segs; j++)
+    b.quad(pt(i / STEPS, j), pt((i + 1) / STEPS, j), pt((i + 1) / STEPS, j + 1), pt(i / STEPS, j + 1));
+}
+function buildBuckle() {
+  const b = new Builder();
+  const zc = strapTopZ(BUCKLE_X) + 0.045;
+  const { pts } = roundedRectPath(0.385, 0.335, 0.12, 12);
+  const path = pts.map(p => [BUCKLE_X + p[0], STRAP_Y + p[1], zc]);
+  addTube(b, path, () => 0.048, 14, 0.72);
+  addCylinder(b, [BUCKLE_X, STRAP_Y - 0.32, zc], [BUCKLE_X, STRAP_Y + 0.32, zc], 0.032, 0.032, 12);
+  addCylinder(b, [BUCKLE_X, STRAP_Y, zc + 0.012],
+                 [0.97, STRAP_Y - 0.015, strapTopZ(0.97) + 0.012], 0.027, 0.007, 12);
+  addEllipsoid(b, -1.38, STRAP_Y, strapTopZ(-1.38) + 0.002, 0.052, 0.052, 0.026, 0);
+  addEllipsoid(b, -1.13, STRAP_Y, strapTopZ(-1.13) + 0.002, 0.052, 0.052, 0.026, 0);
+  return b.mesh();
+}
+function buildStrapHoles() {
+  const b = new Builder();
+  for (const x of [0.97, 1.14, 1.31, 1.48]) {
+    addEllipsoid(b, x, STRAP_Y - 0.015, strapTopZ(x) - 0.004, 0.034, 0.034, 0.016, 0);
+  }
+  return b.mesh();
+}
+function buildTable() {
+  const b = new Builder(), S = 16;
+  const pt = (x, z) => [[x, -0.66, z], [0, 1, 0], x, z];
+  b.quad(pt(-S, S), pt(S, S), pt(S, -S), pt(-S, -S));
+  return b.mesh();
+}
+
+const MATS = {
+  front:  { type: 0, albedo: [0.043, 0.020, 0.009], rough: 0.62, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [WALLET_W/2, WALLET_H/2, CORNER_R] },
+  back:   { type: 7, albedo: [0.038, 0.018, 0.008], rough: 0.70, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [WALLET_W/2, WALLET_H/2, CORNER_R] },
+  rim:    { type: 1, albedo: [0.066, 0.032, 0.015], rough: 0.45, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [0, 0, 0] },
+  strap:  { type: 2, albedo: [0.029, 0.013, 0.006], rough: 0.60, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [0, 0, 0] },
+  thread: { type: 3, albedo: [0.44, 0.35, 0.23], rough: 0.80, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [0, 0, 0] },
+  brass:  { type: 4, albedo: [0.83, 0.52, 0.20], rough: 0.32, metal: 1.0, f0: [0.83, 0.52, 0.20], clip: [0, 0, 0] },
+  hole:   { type: 6, albedo: [0.012, 0.008, 0.005], rough: 0.92, metal: 0.0, f0: [0.02, 0.02, 0.02], clip: [0, 0, 0] },
+  table:  { type: 5, albedo: [0.034, 0.023, 0.015], rough: 0.92, metal: 0.0, f0: [0.04, 0.04, 0.04], clip: [0, 0, 0] }
+};
+const stitches = buildStitches();
+const walletModel = mMul(mTrans(0.08, -0.27, 0), mMul(mRotZ(-0.16), mRotX(-1.25)));
+const objects = [
+  { mesh: buildTable(), mat: MATS.table, model: mIdent(), cast: false },
+  { mesh: buildPanel(false), mat: MATS.front, model: walletModel, cast: true },
+  { mesh: buildPanel(true), mat: MATS.back, model: walletModel, cast: true },
+  { mesh: buildRim(), mat: MATS.rim, model: walletModel, cast: true },
+  { mesh: buildStrap(), mat: MATS.strap, model: walletModel, cast: true },
+  { mesh: stitches.thread, mat: MATS.thread, model: walletModel, cast: true },
+  { mesh: stitches.holes, mat: MATS.hole, model: walletModel, cast: false },
+  { mesh: buildStrapHoles(), mat: MATS.hole, model: walletModel, cast: false },
+  { mesh: buildBuckle(), mat: MATS.brass, model: walletModel, cast: true }
+];
+
+const shadowTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, 2048, 2048, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+const shadowFbo = gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+let azimuth = 0.12, elevation = 0.70, radius = 4.75;
+let dragAz = 0, dragEl = 0, dragging = false, lastX = 0, lastY = 0;
+const pointers = new Map(); let pinchDist = 0;
+canvas.addEventListener("pointerdown", (e) => {
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, [e.clientX, e.clientY]);
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinchDist > 0) radius = Math.max(3.1, Math.min(6.0, radius * pinchDist / d));
+    pinchDist = d; return;
+  }
+  if (!dragging) return;
+  dragAz += (e.clientX - lastX) * 0.005;
+  dragEl = Math.max(-0.38, Math.min(0.42, dragEl + (e.clientY - lastY) * 0.004));
+  lastX = e.clientX; lastY = e.clientY;
+});
+const endPointer = (e) => { pointers.delete(e.pointerId); pinchDist = 0; if (!pointers.size) dragging = false; };
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  radius = Math.max(3.1, Math.min(6.0, radius * (1 + Math.sign(e.deltaY) * 0.07)));
+}, { passive: false });
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", resize);
+resize();
+
+let raf = 0, startTime = performance.now();
+function frame(now) {
+  raf = requestAnimationFrame(frame);
+  const t = (now - startTime) / 1000;
+  const autoAz = reduced ? 0 : Math.sin(t * 0.11) * 0.30;
+  const az = azimuth + autoAz + dragAz;
+  const el = Math.max(0.30, Math.min(1.12, elevation + dragEl + (reduced ? 0 : Math.sin(t * 0.07) * 0.045)));
+  const asp = canvas.width / canvas.height;
+  const effR = radius * Math.max(1, Math.min(2.0, 1.12 / asp));
+  const offX = asp < 1 ? -0.08 : -0.42;
+  const eye = [Math.sin(az) * Math.cos(el) * effR + offX,
+               Math.sin(el) * effR - 0.32,
+               Math.cos(az) * Math.cos(el) * effR];
+  const view = mLookAt(eye, [offX, -0.32, 0], [0, 1, 0]);
+  const proj = mPersp(0.63, asp, 0.1, 40);
+  const sway = reduced ? 0 : Math.sin(t * 0.13) * 0.35;
+  const lightPos = [-3.2 + sway, 5.2, 3.0];
+  const lightVP = mMul(mOrtho(-3.1, 3.1, -3.1, 3.1, 0.5, 14), mLookAt(lightPos, [0, -0.2, 0], [0, 1, 0]));
+  const keyDir = vNorm(vSub(lightPos, [0, -0.2, 0]));
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+  gl.viewport(0, 0, 2048, 2048);
+  gl.enable(gl.DEPTH_TEST); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(depthProg.p);
+  gl.uniformMatrix4fv(depthProg.uni.uLightVP, false, lightVP);
+  for (const o of objects) {
+    if (!o.cast) continue;
+    gl.uniformMatrix4fv(depthProg.uni.uModel, false, o.model);
+    gl.uniform3f(depthProg.uni.uClip, o.mat.clip[0], o.mat.clip[1], o.mat.clip[2]);
+    gl.bindVertexArray(o.mesh.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, o.mesh.count);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.055, 0.043, 0.032, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(prog.p);
+  const u = prog.uni;
+  gl.uniformMatrix4fv(u.uView, false, view);
+  gl.uniformMatrix4fv(u.uProj, false, proj);
+  gl.uniformMatrix4fv(u.uLightVP, false, lightVP);
+  gl.uniform3f(u.uCamPos, eye[0], eye[1], eye[2]);
+  gl.uniform3f(u.uKeyDir, keyDir[0], keyDir[1], keyDir[2]);
+  gl.uniform3f(u.uKeyColor, 2.85, 2.48, 2.02);
+  gl.uniform1f(u.uTime, t % 10);
+  gl.uniform1f(u.uExposure, EXPOSURE);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.uniform1i(u.uShadowMap, 0);
+  for (const o of objects) {
+    gl.uniformMatrix4fv(u.uModel, false, o.model);
+    gl.uniformMatrix3fv(u.uNormalMat, false, mNormal(o.model));
+    gl.uniform1i(u.uMatType, o.mat.type);
+    gl.uniform3f(u.uAlbedo, o.mat.albedo[0], o.mat.albedo[1], o.mat.albedo[2]);
+    gl.uniform3f(u.uF0, o.mat.f0[0], o.mat.f0[1], o.mat.f0[2]);
+    gl.uniform1f(u.uRough, o.mat.rough);
+    gl.uniform1f(u.uMetal, o.mat.metal);
+    gl.uniform3f(u.uClip, o.mat.clip[0], o.mat.clip[1], o.mat.clip[2]);
+    gl.bindVertexArray(o.mesh.vao);
+    gl.drawArrays(gl.TRIANGLES, 0, o.mesh.count);
+  }
+  gl.bindVertexArray(null);
+}
+raf = requestAnimationFrame(frame);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { cancelAnimationFrame(raf); raf = 0; }
+  else if (!raf) { startTime = performance.now() - 4000; raf = requestAnimationFrame(frame); }
+});
+</script>
+</body>
+</html>

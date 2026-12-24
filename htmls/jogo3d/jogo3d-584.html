@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Quadriciclo no Salar</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#bfd9e8;font-family:Verdana,Geneva,sans-serif}
+#gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{position:fixed;background:#14202b;color:#f4f1e6;border:3px solid #f4f1e6;border-radius:10px;padding:10px 14px;z-index:5}
+#hud{top:14px;left:14px;min-width:210px}
+#hud h1{font-size:17px;letter-spacing:.04em;margin-bottom:6px;color:#ffd166}
+#hud p{font-size:14px;line-height:1.55}
+#hud b{color:#7fe3d0}
+#hint{left:14px;bottom:14px;font-size:13px;line-height:1.5}
+#msg{top:14px;right:14px;font-size:15px;font-weight:bold;color:#ffd166;text-align:right;max-width:300px}
+#end{top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;display:none;z-index:9;padding:24px 34px}
+#end h2{font-size:30px;color:#ffd166;margin-bottom:10px}
+#end p{font-size:15px;line-height:1.6;margin-bottom:16px}
+button{font:inherit;font-weight:bold;background:#e4572e;color:#fff;border:3px solid #f4f1e6;border-radius:10px;padding:10px 18px;cursor:pointer}
+button:active{background:#b53e1c}
+.touch{position:fixed;bottom:16px;z-index:6;display:none;gap:10px}
+#touchL{left:14px}#touchR{right:14px}
+.touch button{width:64px;height:64px;font-size:22px;padding:0;background:#14202b;touch-action:none;user-select:none;-webkit-user-select:none}
+@media(pointer:coarse){.touch{display:flex}#hint{display:none}}
+@media(max-width:640px){#hud{min-width:160px;padding:8px 10px}#hud p{font-size:12px}#msg{font-size:12px;max-width:170px}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div class="panel" id="hud">
+<h1>QUADRICICLO NO SALAR</h1>
+<p>Portões: <b id="gates">0 / 8</b><br>Tempo: <b id="time">100</b>s<br>Velocidade: <b id="speed">0</b> km/h<br>Próximo portão: <b id="dist">--</b> m</p>
+</div>
+<div class="panel" id="msg">Atravessa os 8 portões de bandeiras antes do tempo acabar.</div>
+<div class="panel" id="hint">W acelera · S freia/ré · A esquerda · D direita<br>Espaço freio forte · R reinicia</div>
+<div class="panel" id="end"><h2 id="endTitle"></h2><p id="endText"></p><button id="again">Jogar outra vez (R)</button></div>
+<div class="touch" id="touchL"><button id="btnL" aria-label="Esquerda">&#9664;</button><button id="btnR" aria-label="Direita">&#9654;</button></div>
+<div class="touch" id="touchR"><button id="btnB" aria-label="Freio">S</button><button id="btnG" aria-label="Acelerar">W</button></div>
+<script>
+"use strict";
+const canvas=document.getElementById("gl");
+const gl=canvas.getContext("webgl2",{antialias:true});
+if(!gl){document.getElementById("msg").textContent="Este jogo precisa de WebGL2.";throw new Error("sem WebGL2");}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const sstep=(a,b,v)=>{const t=clamp((v-a)/(b-a),0,1);return t*t*(3-2*t);};
+let seed=584123;
+const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+function hash2(x,z){const s=Math.sin(x*127.1+z*311.7)*43758.5453;return s-Math.floor(s);}
+function vnoise(x,z){const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi,u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+return lerp(lerp(hash2(xi,zi),hash2(xi+1,zi),u),lerp(hash2(xi,zi+1),hash2(xi+1,zi+1),u),v);}
+function fbm(x,z){let a=0.5,f=1,s=0,n=0;for(let i=0;i<5;i++){s+=a*vnoise(x*f,z*f);n+=a;a*=0.52;f*=2.03;}return s/n;}
+const routeX=z=>14*Math.sin(z*0.012)+8*Math.sin(z*0.004+1.3);
+function terrainH(x,z){
+  const d=Math.abs(x-routeX(z));
+  const m=sstep(30,95,d);
+  const ridge=1-Math.abs(2*fbm(x*0.016+9,z*0.016)-1);
+  let h=m*(5+30*fbm(x*0.02,z*0.02)+16*ridge*ridge);
+  h+=sstep(-470,-540,z)*26+sstep(48,110,z)*20;
+  h+=0.06*vnoise(x*0.8,z*0.8)*sstep(4,11,d);
+  return h;
+}
+const GATES=[];for(let i=0;i<8;i++){const z=-45-i*55;GATES.push({x:routeX(z),z:z});}
+/* ---------- matrizes ---------- */
+function persp(fov,asp,n,f){const t=1/Math.tan(fov/2),m=new Float32Array(16);
+m[0]=t/asp;m[5]=t;m[10]=(f+n)/(n-f);m[11]=-1;m[14]=2*f*n/(n-f);return m;}
+function lookAt(e,c,up){let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];let l=Math.hypot(zx,zy,zz);zx/=l;zy/=l;zz/=l;
+let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;l=Math.hypot(xx,xy,xz)||1;xx/=l;xy/=l;xz/=l;
+const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;const m=new Float32Array(16);
+m[0]=xx;m[1]=yx;m[2]=zx;m[4]=xy;m[5]=yy;m[6]=zy;m[8]=xz;m[9]=yz;m[10]=zz;
+m[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);m[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);m[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);m[15]=1;return m;}
+function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function model(x,y,z,ry,rx,rz,sx,sy,sz){ry=ry||0;rx=rx||0;rz=rz||0;sx=sx===undefined?1:sx;sy=sy===undefined?sx:sy;sz=sz===undefined?sx:sz;
+const cy=Math.cos(ry),sy2=Math.sin(ry),cx=Math.cos(rx),sx2=Math.sin(rx),cz=Math.cos(rz),sz2=Math.sin(rz);
+const m=new Float32Array(16);
+m[0]=(cy*cz+sy2*sx2*sz2)*sx;m[1]=(cx*sz2)*sx;m[2]=(-sy2*cz+cy*sx2*sz2)*sx;
+m[4]=(-cy*sz2+sy2*sx2*cz)*sy;m[5]=(cx*cz)*sy;m[6]=(sy2*sz2+cy*sx2*cz)*sy;
+m[8]=(sy2*cx)*sz;m[9]=(-sx2)*sz;m[10]=(cy*cx)*sz;
+m[12]=x;m[13]=y;m[14]=z;m[15]=1;return m;}
+/* ---------- geometria ---------- */
+function Geo(){this.p=[];this.n=[];this.c=[];this.w=[];this.k=[];}
+Geo.prototype.tri=function(a,b,c,col,kind,wa,wb,wc){
+  const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  const pts=[a,b,c],ws=[wa||0,wb||0,wc||0];
+  for(let i=0;i<3;i++){this.p.push(pts[i][0],pts[i][1],pts[i][2]);this.n.push(nx,ny,nz);
+  this.c.push(col[0],col[1],col[2]);this.w.push(ws[i]);this.k.push(kind||0);}};
+Geo.prototype.quad=function(a,b,c,d,col,kind,wa,wb,wc,wd){this.tri(a,b,c,col,kind,wa,wb,wc);this.tri(a,c,d,col,kind,wa,wc,wd);};
+Geo.prototype.box=function(cx,cy,cz,w,h,d,col,ry,rx){ /* caixa chanfrada: faces recuadas + biséis + cantos */
+  const x=w/2,y=h/2,z=d/2,c=Math.min(w,h,d)*0.22,cy2=Math.cos(ry||0),sy2=Math.sin(ry||0);
+  const cx2=Math.cos(rx||0),sx2=Math.sin(rx||0);
+  const P=(px,py,pz)=>{const qy=py*cx2-pz*sx2,qz=py*sx2+pz*cx2;
+    return[cx+px*cy2+qz*sy2,cy+qy,cz-px*sy2+qz*cy2];};
+  const F=[ /* face: eixo fixo, sinal */
+    [[x,-(y-c),-(z-c)],[x,y-c,-(z-c)],[x,y-c,z-c],[x,-(y-c),z-c]],
+    [[-x,-(y-c),z-c],[-x,y-c,z-c],[-x,y-c,-(z-c)],[-x,-(y-c),-(z-c)]],
+    [[-(x-c),y,z-c],[x-c,y,z-c],[x-c,y,-(z-c)],[-(x-c),y,-(z-c)]],
+    [[-(x-c),-y,-(z-c)],[x-c,-y,-(z-c)],[x-c,-y,z-c],[-(x-c),-y,z-c]],
+    [[-(x-c),-(y-c),z],[x-c,-(y-c),z],[x-c,y-c,z],[-(x-c),y-c,z]],
+    [[x-c,-(y-c),-z],[-(x-c),-(y-c),-z],[-(x-c),y-c,-z],[x-c,y-c,-z]]];
+  for(const f of F)this.quad(P(...f[0]),P(...f[1]),P(...f[2]),P(...f[3]),col);
+  const E=[ /* 12 biséis de aresta */
+    [[x,y-c,-(z-c)],[x,y-c,z-c],[x-c,y,z-c],[x-c,y,-(z-c)]],
+    [[x,-(y-c),z-c],[x,-(y-c),-(z-c)],[x-c,-y,-(z-c)],[x-c,-y,z-c]],
+    [[-x,y-c,z-c],[-x,y-c,-(z-c)],[-(x-c),y,-(z-c)],[-(x-c),y,z-c]],
+    [[-x,-(y-c),-(z-c)],[-x,-(y-c),z-c],[-(x-c),-y,z-c],[-(x-c),-y,-(z-c)]],
+    [[x,-(y-c),-(z-c)],[x,y-c,-(z-c)],[x-c,y-c,-z],[x-c,-(y-c),-z]],
+    [[x,y-c,z-c],[x,-(y-c),z-c],[x-c,-(y-c),z],[x-c,y-c,z]],
+    [[-x,y-c,-(z-c)],[-x,-(y-c),-(z-c)],[-(x-c),-(y-c),-z],[-(x-c),y-c,-z]],
+    [[-x,-(y-c),z-c],[-x,y-c,z-c],[-(x-c),y-c,z],[-(x-c),-(y-c),z]],
+    [[-(x-c),y,-(z-c)],[x-c,y,-(z-c)],[x-c,y-c,-z],[-(x-c),y-c,-z]],
+    [[x-c,y,z-c],[-(x-c),y,z-c],[-(x-c),y-c,z],[x-c,y-c,z]],
+    [[x-c,-y,-(z-c)],[-(x-c),-y,-(z-c)],[-(x-c),-(y-c),-z],[x-c,-(y-c),-z]],
+    [[-(x-c),-y,z-c],[x-c,-y,z-c],[x-c,-(y-c),z],[-(x-c),-(y-c),z]]];
+  for(let ei=0;ei<E.length;ei++){const e=E[ei]; /* winding p/ fora, medido tri a tri */
+    if(ei<8)this.quad(P(...e[0]),P(...e[3]),P(...e[2]),P(...e[1]),col);
+    else this.quad(P(...e[0]),P(...e[1]),P(...e[2]),P(...e[3]),col);}
+  for(const sx of[1,-1])for(const sy3 of[1,-1])for(const sz of[1,-1]){
+    const a=P(sx*x,sy3*(y-c),sz*(z-c)),b=P(sx*(x-c),sy3*y,sz*(z-c)),d=P(sx*(x-c),sy3*(y-c),sz*z);
+    if(sx*sy3*sz>0)this.tri(a,b,d,col);else this.tri(a,d,b,col);}
+};
+Geo.prototype.cyl=function(a,b,r,col,seg){seg=seg||10;
+  let dx=b[0]-a[0],dy=b[1]-a[1],dz=b[2]-a[2];const l=Math.hypot(dx,dy,dz)||1;dx/=l;dy/=l;dz/=l;
+  let ux=0,uy=1,uz=0;if(Math.abs(dy)>0.9){ux=1;uy=0;}
+  let vx=dy*uz-dz*uy,vy=dz*ux-dx*uz,vz=dx*uy-dy*ux;const vl=Math.hypot(vx,vy,vz)||1;vx/=vl;vy/=vl;vz/=vl;
+  const wx=dy*vz-dz*vy,wy=dz*vx-dx*vz,wz=dx*vy-dy*vx;
+  for(let i=0;i<seg;i++){const t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+    const o0=[(vx*Math.cos(t0)+wx*Math.sin(t0))*r,(vy*Math.cos(t0)+wy*Math.sin(t0))*r,(vz*Math.cos(t0)+wz*Math.sin(t0))*r];
+    const o1=[(vx*Math.cos(t1)+wx*Math.sin(t1))*r,(vy*Math.cos(t1)+wy*Math.sin(t1))*r,(vz*Math.cos(t1)+wz*Math.sin(t1))*r];
+    this.quad([a[0]+o0[0],a[1]+o0[1],a[2]+o0[2]],[a[0]+o1[0],a[1]+o1[1],a[2]+o1[2]],
+              [b[0]+o1[0],b[1]+o1[1],b[2]+o1[2]],[b[0]+o0[0],b[1]+o0[1],b[2]+o0[2]],col);
+    this.tri(a,[a[0]+o1[0],a[1]+o1[1],a[2]+o1[2]],[a[0]+o0[0],a[1]+o0[1],a[2]+o0[2]],col);
+    this.tri(b,[b[0]+o0[0],b[1]+o0[1],b[2]+o0[2]],[b[0]+o1[0],b[1]+o1[1],b[2]+o1[2]],col);}};
+Geo.prototype.sphere=function(cx,cy,cz,r,col,squash,la,lo){la=la||10;lo=lo||14;
+  const pt=(i,j)=>{const th=i/la*Math.PI,ph=j/lo*Math.PI*2;
+    return[cx+r*Math.sin(th)*Math.cos(ph),cy+r*Math.cos(th)*(squash||1),cz+r*Math.sin(th)*Math.sin(ph)];};
+  for(let i=0;i<la;i++)for(let j=0;j<lo;j++)this.quad(pt(i,j),pt(i,j+1),pt(i+1,j+1),pt(i+1,j),col);};
+Geo.prototype.cone=function(cx,cy,cz,r,h,col,seg){seg=seg||7;
+  for(let i=0;i<seg;i++){const t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+    const a=[cx+Math.cos(t0)*r,cy,cz+Math.sin(t0)*r],b=[cx+Math.cos(t1)*r,cy,cz+Math.sin(t1)*r];
+    this.tri(b,a,[cx,cy+h,cz],col);this.tri([cx,cy,cz],a,b,col);}};
+Geo.prototype.rock=function(cx,cy,cz,r,col){const la=9,lo=13;
+  const pt=(i,j)=>{const th=i/la*Math.PI,ph=j/lo*Math.PI*2;
+    const dx=Math.sin(th)*Math.cos(ph),dy=Math.cos(th),dz=Math.sin(th)*Math.sin(ph);
+    const rr=r*(0.82+0.36*hash2(dx*4.7+dy*3.1,dz*4.7-dy*2.3));
+    return[cx+dx*rr,cy+dy*rr*0.62,cz+dz*rr];};
+  for(let i=0;i<la;i++)for(let j=0;j<lo;j++)this.quad(pt(i,j),pt(i,j+1),pt(i+1,j+1),pt(i+1,j),col);};
+function makeBuffer(geo){const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const data=new Float32Array(geo.p.length/3*11);
+  for(let i=0,j=0;i<geo.p.length/3;i++,j+=11){
+    data[j]=geo.p[i*3];data[j+1]=geo.p[i*3+1];data[j+2]=geo.p[i*3+2];
+    data[j+3]=geo.n[i*3];data[j+4]=geo.n[i*3+1];data[j+5]=geo.n[i*3+2];
+    data[j+6]=geo.c[i*3];data[j+7]=geo.c[i*3+1];data[j+8]=geo.c[i*3+2];
+    data[j+9]=geo.w[i];data[j+10]=geo.k[i];}
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+  const attrs=[[0,3,0],[1,3,3],[2,3,6],[3,1,9],[4,1,10]];
+  for(const at of attrs){gl.enableVertexAttribArray(at[0]);gl.vertexAttribPointer(at[0],at[1],gl.FLOAT,false,44,at[2]*4);}
+  gl.bindVertexArray(null);return{vao:vao,count:geo.p.length/3};}
+function makeInstanced(geo,inst){const base=makeBuffer(geo);gl.bindVertexArray(base.vao);
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(inst),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(5);gl.vertexAttribPointer(5,3,gl.FLOAT,false,32,0);gl.vertexAttribDivisor(5,1);
+  gl.enableVertexAttribArray(6);gl.vertexAttribPointer(6,2,gl.FLOAT,false,32,12);gl.vertexAttribDivisor(6,1);
+  gl.enableVertexAttribArray(7);gl.vertexAttribPointer(7,3,gl.FLOAT,false,32,20);gl.vertexAttribDivisor(7,1);
+  gl.bindVertexArray(null);base.instances=inst.length/8;return base;}
+/* ---------- terreno denso fBm, normais suaves ---------- */
+function buildTerrain(){const g=new Geo(),NX=150,NZ=230,X0=-150,X1=150,Z0=70,Z1=-540;
+  const pos=[],col=[],nor=[],H=[];
+  for(let j=0;j<=NZ;j++)for(let i=0;i<=NX;i++)
+    H.push(terrainH(lerp(X0,X1,i/NX),lerp(Z0,Z1,j/NZ)));
+  const dx=(X1-X0)/NX,dz=(Z0-Z1)/NZ;
+  for(let j=0;j<=NZ;j++)for(let i=0;i<=NX;i++){
+    const x=lerp(X0,X1,i/NX),z=lerp(Z0,Z1,j/NZ),h=H[j*(NX+1)+i];
+    const hx=H[j*(NX+1)+Math.min(NX,i+1)]-H[j*(NX+1)+Math.max(0,i-1)];
+    const hz=H[Math.max(0,j-1)*(NX+1)+i]-H[Math.min(NZ,j+1)*(NX+1)+i];
+    let nx=-hx/(2*dx),ny=1,nz=-hz/(2*dz);const l=Math.hypot(nx,ny,nz);nx/=l;ny/=l;nz/=l;
+    pos.push([x,h,z]);nor.push([nx,ny,nz]);
+    const salt=[0.96,0.95,0.92],tint=0.94+0.09*fbm(x*0.05,z*0.05);
+    let c=[salt[0]*tint,salt[1]*tint,salt[2]*tint];
+    const strata=0.5+0.5*Math.sin(h*0.75+fbm(x*0.03,z*0.03)*4);
+    const rock=[lerp(0.42,0.66,strata),lerp(0.27,0.42,strata),lerp(0.20,0.30,strata)];
+    const rm=sstep(0.8,5,h)*0.92+sstep(0.92,0.72,ny)*0.5;
+    c=[lerp(c[0],rock[0],clamp(rm,0,1)),lerp(c[1],rock[1],clamp(rm,0,1)),lerp(c[2],rock[2],clamp(rm,0,1))];
+    const snow=sstep(23,32,h)*sstep(0.55,0.8,ny);
+    c=[lerp(c[0],0.97,snow),lerp(c[1],0.97,snow),lerp(c[2],0.99,snow)];
+    col.push(c);}
+  const idx=(i,j)=>j*(NX+1)+i;
+  for(let j=0;j<NZ;j++)for(let i=0;i<NX;i++){
+    const quad=[idx(i,j),idx(i+1,j),idx(i+1,j+1),idx(i,j+1)];
+    const tris=[[quad[0],quad[2],quad[1]],[quad[0],quad[3],quad[2]]];
+    for(const t of tris)for(const vi of t){
+      g.p.push(pos[vi][0],pos[vi][1],pos[vi][2]);g.n.push(nor[vi][0],nor[vi][1],nor[vi][2]);
+      g.c.push(col[vi][0],col[vi][1],col[vi][2]);g.w.push(0);
+      g.k.push(pos[vi][1]<0.8&&nor[vi][1]>0.9?1:0);}}
+  return g;}
+function buildTrack(){const g=new Geo();let prev=null;
+  for(let z=42;z>=-478;z-=4){const cx=routeX(z),slope=(routeX(z-2)-routeX(z+2))/4;
+    const px=1/Math.hypot(1,slope),pz=slope/Math.hypot(1,slope);
+    const L=[cx-px*4.2,0,z-pz*4.2],R=[cx+px*4.2,0,z+pz*4.2];
+    L[1]=terrainH(L[0],L[2])+0.07;R[1]=terrainH(R[0],R[2])+0.07;
+    if(prev)g.quad(prev[0],prev[1],R,L,[0.88,0.83,0.72],2,-1,1,1,-1);
+    prev=[L,R];}
+  return g;}
+function buildGates(){const g=new Geo();const cols=[[0.05,0.62,0.58],[0.92,0.36,0.14]];
+  GATES.forEach((gt,gi)=>{const col=cols[gi%2];
+    for(const side of[-1,1]){const px=gt.x+side*6,pz=gt.z,base=terrainH(px,pz);
+      for(let s=0;s<6;s++)g.cyl([px,base+s*0.85,pz],[px,base+(s+1)*0.85,pz],0.14,s%2?[0.95,0.94,0.90]:col,8);
+      g.sphere(px,base+5.35,pz,0.24,col,1,6,8);
+      for(let f=0;f<4;f++){const y0=base+5.0-f*0.85,inw=-side;
+        const a=[px,y0,pz],b=[px+inw*1.7,y0-0.42,pz],c=[px,y0-0.85,pz];
+        g.tri(a,b,c,f%2?[0.98,0.80,0.25]:col,0,0,1,0);
+        g.tri(a,c,b,f%2?[0.98,0.80,0.25]:col,0,0,0,1);}}
+    g.cyl([gt.x-6,terrainH(gt.x-6,gt.z)+5.1,gt.z],[gt.x+6,terrainH(gt.x+6,gt.z)+5.1,gt.z],0.05,[0.16,0.18,0.20],6);
+    for(let f=0;f<9;f++){const fx=gt.x-4.8+f*1.2,fy=terrainH(gt.x,gt.z)+5.1;
+      const fc=f%2?[0.98,0.80,0.25]:col;
+      g.tri([fx,fy,gt.z],[fx+0.55,fy,gt.z],[fx+0.27,fy-0.8,gt.z],fc,0,0,0.4,1);
+      g.tri([fx,fy,gt.z],[fx+0.27,fy-0.8,gt.z],[fx+0.55,fy,gt.z],fc,0,0,1,0.4);}});
+  return g;}
+/* ---------- quadriciclo: partes chanfradas ---------- */
+const TEAL=[0.04,0.55,0.52],DARK=[0.10,0.11,0.12],STEEL=[0.55,0.58,0.60],ORANGE=[0.92,0.36,0.14];
+function buildQuad(){const g=new Geo();
+  g.box(0,0.62,0,1.05,0.42,2.15,TEAL);                 /* corpo */
+  g.box(0,0.92,-0.78,0.92,0.34,0.85,TEAL);              /* frente inclinada visual */
+  g.box(0,1.02,-1.12,0.7,0.3,0.4,ORANGE);               /* focinho */
+  g.box(0,0.98,0.42,0.62,0.22,1.05,DARK);               /* banco */
+  g.box(0,0.42,0,0.8,0.3,1.5,STEEL);                    /* chassi */
+  for(const s of[-1,1]){
+    g.box(s*0.62,0.95,-0.82,0.34,0.14,0.95,TEAL);       /* para-lama dianteiro */
+    g.box(s*0.64,0.98,0.82,0.36,0.14,1.0,TEAL);         /* para-lama traseiro */
+    g.box(s*0.58,0.5,0.05,0.3,0.08,0.9,DARK);           /* estribo */
+    g.cyl([s*0.3,0.55,-0.8],[s*0.62,0.42,-0.85],0.055,STEEL,7);
+    g.cyl([s*0.3,0.55,0.8],[s*0.64,0.45,0.85],0.055,STEEL,7);}
+  g.cyl([0,0.95,-0.55],[0,1.32,-0.72],0.05,STEEL,7);    /* coluna direção */
+  g.cyl([-0.42,1.36,-0.74],[0.42,1.36,-0.74],0.045,DARK,7); /* guidão */
+  for(const s of[-1,1])g.cyl([s*0.42,1.36,-0.74],[s*0.52,1.36,-0.6],0.055,DARK,7);
+  g.box(0,1.18,-1.28,0.5,0.22,0.12,[0.98,0.88,0.55]);   /* farol */
+  g.box(0,0.95,1.18,0.85,0.08,0.45,STEEL);              /* grelha traseira */
+  g.cyl([0.34,0.55,0.7],[0.38,0.62,1.25],0.09,STEEL,9); /* escape */
+  g.cyl([0.38,0.62,1.25],[0.38,0.64,1.38],0.07,DARK,9); /* ponteira */
+  for(const s of[-1,1]){
+    g.box(s*0.54,0.78,-0.15,0.04,0.16,1.15,ORANGE);     /* faixa lateral */
+    g.box(s*0.64,0.55,1.32,0.34,0.5,0.05,DARK);         /* para-barro traseiro */
+    g.box(s*0.62,0.52,-1.32,0.32,0.42,0.05,DARK);}      /* para-barro dianteiro */
+  for(let i=-1;i<=1;i++)g.cyl([i*0.3,1.13,-1.05],[i*0.3,1.13,-0.55],0.03,STEEL,6); /* grelha dianteira */
+  g.cyl([-0.36,1.13,-1.05],[0.36,1.13,-1.05],0.03,STEEL,6);
+  g.box(0,0.82,-1.36,0.44,0.3,0.04,[0.96,0.95,0.90]);   /* placa dianteira */
+  /* piloto */
+  g.box(0,1.45,0.28,0.52,0.72,0.36,ORANGE);             /* tronco */
+  g.sphere(0,2.02,0.22,0.27,[0.95,0.94,0.90],1.05,12,16); /* capacete */
+  g.box(0,2.26,0.22,0.13,0.07,0.46,ORANGE);             /* faixa do capacete */
+  g.box(0,1.98,-0.02,0.42,0.16,0.1,DARK);               /* viseira */
+  for(const s of[-1,1]){
+    g.cyl([s*0.3,1.68,0.22],[s*0.46,1.38,-0.66],0.09,ORANGE,8); /* braço */
+    g.cyl([s*0.22,1.12,0.35],[s*0.55,0.62,0.05],0.11,[0.16,0.20,0.34],8); /* perna */
+    g.box(s*0.57,0.56,-0.08,0.16,0.12,0.42,DARK);       /* bota */
+    g.sphere(s*0.47,1.37,-0.68,0.1,DARK,1,6,8);}        /* luva */
+  return g;}
+function buildWheel(){const g=new Geo();const R=0.42,W=0.3,seg=18;
+  for(let i=0;i<seg;i++){const t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+    const p=(t,x,r)=>[x,Math.sin(t)*r,Math.cos(t)*r];
+    g.quad(p(t0,-W/2,R),p(t0,W/2,R),p(t1,W/2,R),p(t1,-W/2,R),[0.07,0.07,0.08]);
+    g.quad(p(t0,-W/2,R*0.55),p(t0,-W/2,R),p(t1,-W/2,R),p(t1,-W/2,R*0.55),[0.12,0.12,0.13]);
+    g.quad(p(t0,W/2,R),p(t0,W/2,R*0.55),p(t1,W/2,R*0.55),p(t1,W/2,R),[0.12,0.12,0.13]);
+    if(i%2===0)g.box(0,Math.sin(t0)*R,Math.cos(t0)*R,W+0.04,0.09,0.16,[0.16,0.16,0.17],0,Math.PI/2-t0);}
+  g.cyl([-W/2-0.02,0,0],[W/2+0.02,0,0],R*0.5,STEEL,12);
+  g.cyl([-W/2-0.05,0,0],[W/2+0.05,0,0],0.09,ORANGE,8);
+  return g;}
+function buildRing(){const g=new Geo();const seg=40;
+  for(let i=0;i<seg;i++){const t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+    g.quad([Math.cos(t0)*5.4,0,Math.sin(t0)*5.4],[Math.cos(t1)*5.4,0,Math.sin(t1)*5.4],
+           [Math.cos(t1)*6.1,0,Math.sin(t1)*6.1],[Math.cos(t0)*6.1,0,Math.sin(t0)*6.1],[0.98,0.75,0.2]);}
+  return g;}
+function buildBlob(){const g=new Geo();const seg=24;
+  for(let i=0;i<seg;i++){const t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+    g.tri([0,0,0],[Math.cos(t1),0,Math.sin(t1)],[Math.cos(t0),0,Math.sin(t0)],[0.05,0.06,0.07]);}
+  return g;}
+function buildChevron(){const g=new Geo();
+  g.cone(0,-0.55,0,0.85,1.1,[0.98,0.75,0.2],4);return g;} /* desenhado com rx=PI: ponta p/ baixo */
+/* instanciados: milhares fora da rota */
+function scatter(count,minD,maxX,scaleMin,scaleMax,palette,colliders){
+  const inst=[];let guard=0;
+  while(inst.length/8<count&&guard++<count*40){
+    const x=(rnd()*2-1)*maxX,z=45-rnd()*525;
+    if(Math.abs(x-routeX(z))<minD)continue;
+    const h=terrainH(x,z);if(h>20)continue;
+    if(Math.abs(terrainH(x+1.4,z)-h)>0.8||Math.abs(terrainH(x,z+1.4)-h)>0.8)continue;
+    const s=scaleMin+rnd()*(scaleMax-scaleMin);
+    const c=palette[Math.floor(rnd()*palette.length)];
+    inst.push(x,h-0.05-0.1*s,z,s,rnd()*Math.PI*2,c[0],c[1],c[2]);
+    if(colliders)colliders.push({x:x,z:z,r:s*0.85});}
+  return inst;}
+const rockColliders=[];
+const crystalGeo=new Geo();crystalGeo.cone(0,0,0,0.32,1,[1,1,1],6);
+crystalGeo.cone(0.27,0,0.12,0.2,0.62,[0.92,0.97,0.98],5);crystalGeo.cone(-0.24,0,-0.14,0.16,0.45,[0.88,0.94,0.95],5);
+const rockGeo=new Geo();rockGeo.rock(0,0.25,0,0.8,[1,1,1]);
+const shrubGeo=new Geo();
+for(let i=0;i<7;i++){const a=i/7*Math.PI*2,lean=0.35+0.12*(i%3);
+  shrubGeo.cyl([0,0,0],[Math.cos(a)*lean,0.62+0.1*(i%2),Math.sin(a)*lean],0.035,[0.45,0.38,0.28],4);}
+shrubGeo.cone(0,0.3,0,0.5,0.62,[1,1,1],7);shrubGeo.cone(0.3,0.22,-0.15,0.36,0.45,[0.9,0.92,0.85],6);
+const cloudGeo=new Geo();cloudGeo.sphere(0,0,0,1,[1,1,1],0.22,7,12);
+cloudGeo.sphere(0.85,-0.04,0.15,0.68,[0.97,0.98,1],0.2,7,12);cloudGeo.sphere(-0.8,-0.03,-0.1,0.6,[0.97,0.98,1],0.2,7,12);
+const terrainMesh=makeBuffer(buildTerrain());
+const trackMesh=makeBuffer(buildTrack());
+const gatesMesh=makeBuffer(buildGates());
+const quadMesh=makeBuffer(buildQuad());
+const wheelMesh=makeBuffer(buildWheel());
+const ringMesh=makeBuffer(buildRing());
+const blobMesh=makeBuffer(buildBlob());
+const chevronMesh=makeBuffer(buildChevron());
+const crystalMesh=makeInstanced(crystalGeo,scatter(3200,10,135,0.35,1.5,
+  [[0.97,0.96,0.92],[0.85,0.93,0.94],[0.75,0.88,0.86],[0.94,0.88,0.78]],null));
+const shrubMesh=makeInstanced(shrubGeo,scatter(900,11,120,0.5,1.3,
+  [[0.42,0.45,0.26],[0.55,0.50,0.28],[0.36,0.42,0.24]],null));
+const rockMesh=makeInstanced(rockGeo,scatter(150,11,125,0.7,2.1,
+  [[0.55,0.42,0.33],[0.62,0.48,0.37],[0.48,0.38,0.32]],rockColliders));
+const cloudInst=[];for(let i=0;i<18;i++)
+  cloudInst.push((rnd()*2-1)*260,54+rnd()*30,60-rnd()*620,10+rnd()*12,rnd()*Math.PI,0.96,0.97,1.0);
+const cloudMesh=makeInstanced(cloudGeo,cloudInst);
+/* ---------- shaders ---------- */
+function prog(vs,fs){function sh(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+  const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p;}
+const mainProg=prog(`#version 300 es
+layout(location=0) in vec3 aPos;layout(location=1) in vec3 aNor;layout(location=2) in vec3 aCol;
+layout(location=3) in float aWave;layout(location=4) in float aKind;
+layout(location=5) in vec3 iPos;layout(location=6) in vec2 iSR;layout(location=7) in vec3 iCol;
+uniform mat4 uMVP;uniform mat4 uModel;uniform float uTime;uniform float uInst;
+out vec3 vCol;out vec3 vNor;out vec3 vWorld;out float vKind;out float vWave;
+void main(){vec3 p=aPos;vec3 n=aNor;vec3 col=aCol;
+ if(uInst>0.5){float c=cos(iSR.y),s=sin(iSR.y);
+   p=vec3((p.x*c+p.z*s)*iSR.x,p.y*iSR.x,(-p.x*s+p.z*c)*iSR.x)+iPos;
+   n=vec3(n.x*c+n.z*s,n.y,-n.x*s+n.z*c);col*=iCol;}
+ p.x+=sin(uTime*3.2+aPos.y*2.0+aPos.z*0.35)*0.16*aWave;
+ p.z+=cos(uTime*2.6+aPos.x)*0.10*aWave;
+ vec4 w=uModel*vec4(p,1.0);vWorld=w.xyz;
+ vNor=normalize(mat3(uModel)*n);vCol=col;vKind=aKind;vWave=aWave;
+ gl_Position=uMVP*vec4(p,1.0);}`,
+`#version 300 es
+precision highp float;
+in vec3 vCol;in vec3 vNor;in vec3 vWorld;in float vKind;in float vWave;
+uniform vec3 uCam;uniform float uAlpha;uniform float uTime;
+out vec4 outCol;
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){vec3 n=normalize(vNor);if(!gl_FrontFacing)n=-n;
+ vec3 alb=vCol;
+ if(vKind>0.5&&vKind<1.5){ /* sal: polígonos de Voronoi procedurais */
+   vec2 g=vWorld.xz*0.42;vec2 id=floor(g);vec2 f=fract(g);
+   float f1=8.0;float f2=8.0;float cell=0.0;
+   for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+     vec2 o=vec2(float(i),float(j));
+     vec2 pt=o+vec2(hash(id+o),hash(id+o+19.7))-f;
+     float d=dot(pt,pt);
+     if(d<f1){f2=f1;f1=d;cell=hash(id+o+7.3);}else if(d<f2){f2=d;}}
+   float crack=1.0-smoothstep(0.02,0.10,sqrt(f2)-sqrt(f1));
+   alb*=0.93+0.10*cell;alb=mix(alb,vec3(0.76,0.74,0.68),crack*0.55);
+   alb*=0.97+0.05*sin(vWorld.x*7.0)*sin(vWorld.z*6.0);}
+ if(vKind>1.5){ /* trilha: sulcos de pneu */
+   float rut=1.0-smoothstep(0.05,0.16,abs(abs(vWave)-0.30));
+   alb=mix(alb,vec3(0.60,0.52,0.41),rut*0.7);
+   alb=mix(alb,vec3(0.93,0.92,0.89),smoothstep(0.82,1.0,abs(vWave))*0.65);
+   alb*=0.95+0.08*hash(floor(vWorld.xz*3.0));}
+ vec3 sunDir=normalize(vec3(-0.55,0.30,-0.35));
+ float diff=max(dot(n,sunDir),0.0);
+ vec3 viewDir=normalize(uCam-vWorld);
+ vec3 hv=normalize(sunDir+viewDir);
+ float spec=pow(max(dot(n,hv),0.0),42.0)*0.22;
+ vec3 skyAmb=mix(vec3(0.36,0.30,0.24),vec3(0.45,0.58,0.72),n.y*0.5+0.5);
+ vec3 col=alb*(skyAmb*0.85+vec3(1.42,1.14,0.84)*diff)+spec*vec3(1.0,0.9,0.75);
+ float dist=length(uCam-vWorld);
+ float fog=1.0-exp(-dist*dist*0.000007);
+ col=mix(col,vec3(0.88,0.80,0.68),clamp(fog,0.0,0.92));
+ col=aces(col*1.12);
+ outCol=vec4(pow(col,vec3(0.92)),uAlpha);}`);
+const skyProg=prog(`#version 300 es
+layout(location=0) in vec2 aXY;out vec2 vXY;
+void main(){vXY=aXY;gl_Position=vec4(aXY,0.999,1.0);}`,
+`#version 300 es
+precision highp float;in vec2 vXY;uniform vec3 uFwd;uniform vec3 uRight;uniform vec3 uUp;
+uniform float uAsp;uniform float uTan;
+out vec4 outCol;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){vec3 dir=normalize(uFwd+vXY.x*uAsp*uTan*uRight+vXY.y*uTan*uUp);
+ float t=clamp(dir.y,0.0,1.0);
+ vec3 col=mix(vec3(0.86,0.88,0.90),vec3(0.24,0.48,0.78),pow(t,0.62));
+ col=mix(vec3(0.96,0.82,0.62),col,smoothstep(-0.02,0.20,dir.y));
+ vec3 sunDir=normalize(vec3(-0.55,0.30,-0.35));
+ float s=max(dot(dir,sunDir),0.0);
+ col+=vec3(1.0,0.82,0.55)*(pow(s,420.0)*1.7+pow(s,90.0)*0.5+pow(s,10.0)*0.22);
+ outCol=vec4(pow(aces(col*1.1),vec3(0.92)),1.0);}`);
+const skyVao=gl.createVertexArray();gl.bindVertexArray(skyVao);
+const skyBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,skyBuf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);gl.bindVertexArray(null);
+/* partículas de poeira, teto de 4px */
+const MAXP=240;const pPos=new Float32Array(MAXP*3),pLife=new Float32Array(MAXP);
+const partProg=prog(`#version 300 es
+layout(location=0) in vec3 aPos;layout(location=1) in float aLife;
+uniform mat4 uVP;out float vLife;
+void main(){vLife=aLife;vec4 mv=uVP*vec4(aPos,1.0);
+ gl_PointSize=clamp(130.0/max(1.0,mv.w),1.0,9.0);
+ gl_Position=mv;}`,
+`#version 300 es
+precision highp float;in float vLife;out vec4 outCol;
+void main(){vec2 d=gl_PointCoord-0.5;if(dot(d,d)>0.25)discard;
+ outCol=vec4(0.92,0.88,0.78,vLife*0.38);}`);
+const partVao=gl.createVertexArray();gl.bindVertexArray(partVao);
+const partBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,partBuf);
+gl.bufferData(gl.ARRAY_BUFFER,MAXP*16,gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
+gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,1,gl.FLOAT,false,16,12);
+gl.bindVertexArray(null);
+const U={};for(const n of["uMVP","uModel","uTime","uInst","uCam","uAlpha"])U[n]=gl.getUniformLocation(mainProg,n);
+const US={};for(const n of["uFwd","uRight","uUp","uAsp","uTan"])US[n]=gl.getUniformLocation(skyProg,n);
+const UP=gl.getUniformLocation(partProg,"uVP");
+/* ---------- estado do jogo ---------- */
+const keys={};
+let px,pz,heading,speed,gateIdx,timeLeft,state,wheelSpin,steerVis,elapsed,camHeading,dustAcc;
+const el=id=>document.getElementById(id);
+function reset(){px=routeX(28);pz=28;heading=0;speed=0;gateIdx=0;timeLeft=100;state="play";
+  wheelSpin=0;steerVis=0;elapsed=0;camHeading=0;dustAcc=0;pLife.fill(0);
+  el("end").style.display="none";
+  el("msg").textContent="Atravessa os 8 portões de bandeiras antes do tempo acabar.";}
+reset();
+addEventListener("keydown",e=>{keys[e.code]=true;
+  if(["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code))e.preventDefault();
+  if(e.code==="KeyR")reset();});
+addEventListener("keyup",e=>{keys[e.code]=false;});
+function bindBtn(id,code){const b=el(id);
+  const on=e=>{e.preventDefault();keys[code]=true;},off=e=>{e.preventDefault();keys[code]=false;};
+  b.addEventListener("pointerdown",on);b.addEventListener("pointerup",off);
+  b.addEventListener("pointerleave",off);b.addEventListener("pointercancel",off);}
+bindBtn("btnL","KeyA");bindBtn("btnR","KeyD");bindBtn("btnG","KeyW");bindBtn("btnB","KeyS");
+el("again").addEventListener("click",reset);
+function endGame(win,text){state=win?"win":"lose";el("endTitle").textContent=win?"Travessia completa!":"Fim da travessia";
+  el("endText").textContent=text;el("end").style.display="block";}
+let pCursor=0;
+function spawnDust(x,y,z){const i=pCursor;pCursor=(pCursor+1)%MAXP;
+  pPos[i*3]=x+(rnd()-0.5)*0.8;pPos[i*3+1]=y+0.15;pPos[i*3+2]=z+(rnd()-0.5)*0.8;pLife[i]=1;}
+function step(dt){elapsed+=dt;
+  if(state!=="play"){speed*=Math.max(0,1-2.2*dt);}
+  else{
+    timeLeft-=dt;
+    if(timeLeft<=0){timeLeft=0;endGame(false,"O tempo acabou no portão "+(gateIdx+1)+" de 8. Aperta R e tenta de novo.");}
+    const gas=keys.KeyW||keys.ArrowUp,brake=keys.KeyS||keys.ArrowDown;
+    if(gas)speed+=9.5*dt;
+    if(brake)speed-=(speed>0.5?16:6)*dt;
+    if(keys.Space)speed-=Math.sign(speed)*Math.min(Math.abs(speed),22*dt);
+    speed-=speed*0.32*dt;
+    speed=clamp(speed,-7,26);
+    /* A esquerda, D direita: frente=(sin h,-cos h); A diminui h e aponta para -X (esquerda de quem olha -Z) */
+    let steer=0;if(keys.KeyA||keys.ArrowLeft)steer-=1;if(keys.KeyD||keys.ArrowRight)steer+=1;
+    steerVis=lerp(steerVis,steer,Math.min(1,dt*9));
+    const grip=clamp(Math.abs(speed)/7,0,1)*Math.sign(speed||1);
+    heading+=steer*1.18*grip*dt;
+    const fx=Math.sin(heading),fz=-Math.cos(heading);
+    const prevX=px,prevZ=pz;
+    let nx=px+fx*speed*dt,nz=pz+fz*speed*dt;
+    if(terrainH(nx,nz)<=3.2){px=nx;pz=nz;}
+    else if(terrainH(nx,pz)<=3.2){px=nx;}        /* desliza ao longo da encosta */
+    else if(terrainH(px,nz)<=3.2){pz=nz;}
+    else{speed*=Math.max(0,1-4*dt);el("msg").textContent="Encosta íngreme demais: volta para o salar plano.";}
+    px=clamp(px,-135,135);pz=clamp(pz,-492,52);
+    for(const r of rockColliders){const dx=px-r.x,dz=pz-r.z,d2=dx*dx+dz*dz,rr=r.r+1.05;
+      if(d2<rr*rr&&d2>0.0001){const d=Math.sqrt(d2),nx2=dx/d,nz2=dz/d;
+        px=r.x+nx2*rr;pz=r.z+nz2*rr;
+        const vn=fx*nx2+fz*nz2; /* desliza ao redor da rocha, nunca trava de frente */
+        if(vn<0){px+=(fx-vn*nx2)*speed*dt*0.85;pz+=(fz-vn*nz2)*speed*dt*0.85;
+          if(Math.abs(speed)>4)el("msg").textContent="Bateste numa rocha. Desvia e segue para o portão.";
+          speed*=Math.max(0,1-3*dt);}}}
+    if(gateIdx<GATES.length){const gt=GATES[gateIdx];
+      if((prevZ-gt.z)*(pz-gt.z)<=0&&prevZ!==pz){ /* cruzou o plano do portão */
+        const crossX=prevX+(px-prevX)*(prevZ-gt.z)/(prevZ-pz);
+        if(Math.abs(crossX-gt.x)<=5.6){gateIdx++; /* entre os postes (±6m) */
+          if(gateIdx>=GATES.length)endGame(true,"Passaste os 8 portões em "+Math.round(100-timeLeft)+"s, com "+Math.ceil(timeLeft)+"s de sobra. O salar é teu.");
+          else el("msg").textContent="Portão "+gateIdx+" de 8. Segue as bandeiras, o anel dourado marca o próximo.";}
+        else if(Math.abs(crossX-gt.x)<11)
+          el("msg").textContent="Passaste ao lado do portão: tem que ser entre os postes.";}}
+    if(Math.abs(speed)>5){dustAcc+=dt*42; /* poeira por segundo, não por frame */
+      while(dustAcc>=1){dustAcc-=1;spawnDust(px-fx*1.1,terrainH(px,pz),pz-fz*1.1);}}
+  }
+  wheelSpin+=speed*dt/0.42;
+  for(let i=0;i<MAXP;i++){if(pLife[i]>0){pLife[i]=Math.max(0,pLife[i]-dt*0.8);
+    pPos[i*3+1]+=dt*0.7;pPos[i*3]+=dt*0.6;}}
+  el("gates").textContent=gateIdx+" / 8";
+  el("time").textContent=Math.ceil(timeLeft);
+  el("speed").textContent=Math.round(Math.abs(speed)*3.6);
+  el("dist").textContent=gateIdx<GATES.length?Math.round(Math.hypot(px-GATES[gateIdx].x,pz-GATES[gateIdx].z)):"--";
+}
+function drawMesh(mesh,vp,modelM,time,cam,alpha,instanced){
+  gl.bindVertexArray(mesh.vao);
+  gl.uniformMatrix4fv(U.uModel,false,modelM);
+  gl.uniformMatrix4fv(U.uMVP,false,mul(vp,modelM));
+  gl.uniform1f(U.uTime,time);gl.uniform1f(U.uInst,instanced?1:0);
+  gl.uniform3fv(U.uCam,cam);gl.uniform1f(U.uAlpha,alpha===undefined?1:alpha);
+  if(instanced)gl.drawArraysInstanced(gl.TRIANGLES,0,mesh.count,mesh.instances);
+  else gl.drawArrays(gl.TRIANGLES,0,mesh.count);}
+const IDENTITY=model(0,0,0,0);
+function frame(now){requestAnimationFrame(frame);
+  const dt=Math.min(0.05,(now-(frame.last||now))/1000);frame.last=now;
+  step(dt);
+  const w=Math.max(1,canvas.clientWidth),h=Math.max(1,canvas.clientHeight),dpr=Math.min(2,devicePixelRatio||1);
+  if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){
+    canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);}
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.clearColor(0.88,0.80,0.68,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  let dh=heading-camHeading;while(dh>Math.PI)dh-=2*Math.PI;while(dh<-Math.PI)dh+=2*Math.PI;
+  camHeading+=dh*Math.min(1,dt*6);
+  const fx=Math.sin(heading),fz=-Math.cos(heading);
+  const cfx=Math.sin(camHeading),cfz=-Math.cos(camHeading);
+  const py=terrainH(px,pz);
+  const cam=[px-cfx*9.5,py+4.4,pz-cfz*9.5];
+  cam[1]=Math.max(cam[1],terrainH(cam[0],cam[2])+2.2);
+  const look=[px+fx*7.5,py+1.4,pz+fz*7.5];
+  const asp=w/h,fov=asp<1?1.25:1.02;
+  const vp=mul(persp(fov,asp,0.1,900),lookAt(cam,look,[0,1,0]));
+  /* céu */
+  gl.disable(gl.DEPTH_TEST);gl.depthMask(false);
+  gl.useProgram(skyProg);gl.bindVertexArray(skyVao);
+  let fwd=[look[0]-cam[0],look[1]-cam[1],look[2]-cam[2]];
+  const fl=Math.hypot(...fwd);fwd=fwd.map(v=>v/fl);
+  let right=[-fwd[2],0,fwd[0]];const rl=Math.hypot(...right)||1;right=right.map(v=>v/rl);
+  const up=[right[1]*fwd[2]-right[2]*fwd[1],right[2]*fwd[0]-right[0]*fwd[2],right[0]*fwd[1]-right[1]*fwd[0]];
+  gl.uniform3fv(US.uFwd,fwd);gl.uniform3fv(US.uRight,right);gl.uniform3fv(US.uUp,up);
+  gl.uniform1f(US.uAsp,asp);gl.uniform1f(US.uTan,Math.tan(fov/2));
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  gl.enable(gl.DEPTH_TEST);gl.depthMask(true);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+  gl.useProgram(mainProg);
+  const t=elapsed;
+  drawMesh(terrainMesh,vp,IDENTITY,t,cam);
+  drawMesh(trackMesh,vp,IDENTITY,t,cam);
+  drawMesh(gatesMesh,vp,IDENTITY,t,cam);
+  drawMesh(crystalMesh,vp,IDENTITY,t,cam,1,true);
+  drawMesh(shrubMesh,vp,IDENTITY,t,cam,1,true);
+  drawMesh(rockMesh,vp,IDENTITY,t,cam,1,true);
+  drawMesh(cloudMesh,vp,IDENTITY,t,cam,1,true);
+  /* quadriciclo: inclinação nas curvas e no declive */
+  const slope=(terrainH(px+fx*1.4,pz+fz*1.4)-terrainH(px-fx*1.4,pz-fz*1.4))/2.8;
+  const pitch=Math.atan(slope)*0.8;
+  const roll=clamp(-steerVis*speed*0.006,-0.16,0.16);
+  const bodyM=model(px,py+0.42,pz,-heading,pitch,roll);
+  drawMesh(quadMesh,vp,bodyM,t,cam);
+  const wheelPos=[[-0.62,-0.85,1],[0.62,-0.85,1],[-0.64,0.85,0],[0.64,0.85,0]];
+  for(const wp of wheelPos){
+    const local=model(wp[0],0,wp[1],wp[2]?-steerVis*0.42:0,wheelSpin,0);
+    drawMesh(wheelMesh,vp,mul(bodyM,local),t,cam);}
+  /* transparentes depois do opaco: anel+chevron do portão e sombra de contato */
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  if(gateIdx<GATES.length&&state==="play"){const gt=GATES[gateIdx];
+    const pulse=1+Math.sin(t*4)*0.05,gy=terrainH(gt.x,gt.z);
+    drawMesh(ringMesh,vp,model(gt.x,gy+0.12,gt.z,0,0,0,pulse),t,cam,0.85);
+    drawMesh(chevronMesh,vp,model(gt.x,gy+7.6+Math.sin(t*3)*0.35,gt.z,t*1.6,Math.PI),t,cam,0.9);}
+  drawMesh(blobMesh,vp,model(px+0.95,py+0.06,pz+0.6,-heading,0,0,1.15,1,1.7),t,cam,0.42);
+  gl.depthMask(true);gl.disable(gl.BLEND);
+  /* poeira */
+  const pdata=new Float32Array(MAXP*4);
+  for(let i=0;i<MAXP;i++){pdata[i*4]=pPos[i*3];pdata[i*4+1]=pPos[i*3+1];pdata[i*4+2]=pPos[i*3+2];pdata[i*4+3]=pLife[i];}
+  gl.useProgram(partProg);gl.bindVertexArray(partVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,partBuf);gl.bufferSubData(gl.ARRAY_BUFFER,0,pdata);
+  gl.uniformMatrix4fv(UP,false,vp);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+  gl.drawArrays(gl.POINTS,0,MAXP);
+  gl.depthMask(true);gl.disable(gl.BLEND);gl.bindVertexArray(null);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

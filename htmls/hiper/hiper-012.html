@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oceano ao entardecer — Gerstner e espuma</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a2b33; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  .hud {
+    position: fixed; top: 18px; left: 18px; z-index: 2;
+    max-width: min(330px, calc(100vw - 36px));
+    background: #10222b; color: #f3e7d3;
+    border-left: 5px solid #e07840; padding: 14px 16px 12px;
+  }
+  .hud h1 { margin: 0 0 5px; font-size: 21px; line-height: 1.15; font-weight: normal; letter-spacing: .01em; }
+  .hud p { margin: 0; font-size: 13px; line-height: 1.45; color: #c9d6d2; }
+  .hud .material { margin-top: 8px; font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: #e8a06a; }
+  .dica {
+    position: fixed; left: 18px; bottom: 18px; z-index: 2;
+    max-width: calc(100vw - 36px);
+    background: #10222b; color: #d8e2de; padding: 8px 12px;
+    font-size: 12.5px; line-height: 1.4;
+  }
+  @media (max-width: 560px) {
+    .hud { top: 12px; left: 12px; padding: 10px 12px 9px; max-width: calc(100vw - 24px); }
+    .hud h1 { font-size: 17px; }
+    .hud p { font-size: 12px; }
+    .dica { left: 12px; bottom: 12px; font-size: 11.5px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hud, .dica { transition: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Oceano ao entardecer com ondas de Gerstner, espuma nas cristas e uma boia vermelha desgastada"></canvas>
+<header class="hud" id="hud">
+  <h1>Oceano ao entardecer</h1>
+  <p>Quatro ondas de Gerstner, espuma rendada na crista e a luz baixa entrando de lado, que nem janela aberta no fim da tarde.</p>
+  <p class="material">Água PBR · espuma · boia de metal pintado</p>
+</header>
+<p class="dica" id="dica">Arraste para orbitar · role para aproximar</p>
+
+<script>
+"use strict";
+/* Oceano ao entardecer — WebGL puro, PBR proprio (GGX + Fresnel Schlick),
+   ambiente procedural com cards de borda definida, ACES + gamma.
+   Sem biblioteca, sem imagem externa: tudo nasce do shader. */
+
+// ---------- constantes planejadas (mesmos nomes do planejamento) ----------
+const EXPOSICAO_ACES = 1.15;
+const ROUGH_AGUA_MIN = 0.08;
+const ROUGH_AGUA_MAX = 0.28;
+const AZIMUTE_INICIAL = 0.42;
+const ELEVACAO_INICIAL = 0.34;
+const DISTANCIA_INICIAL = 9.5;
+const VELOCIDADE_ORBITA = 0.028; // rad/s, bem devagar
+const BOIA_X = 1.45;
+const BOIA_Z = -0.7;
+// ondas principais espelhadas no shader (direcao, comprimento, amplitude aprox.)
+const ONDAS = [
+  { dx: 0.86, dz: 0.51, comprimento: 13.0, amplitude: 0.34 },
+  { dx: 0.62, dz: -0.78, comprimento: 8.5, amplitude: 0.22 },
+  { dx: -0.34, dz: 0.94, comprimento: 5.2, amplitude: 0.12 },
+  { dx: 0.97, dz: -0.24, comprimento: 3.1, amplitude: 0.055 }
+];
+
+let azimute = AZIMUTE_INICIAL;
+let elevacao = ELEVACAO_INICIAL;
+let distancia = DISTANCIA_INICIAL;
+let arrastando = false;
+let ultimoX = 0;
+let ultimoY = 0;
+let tempoAnterior = 0;
+let tempoCena = 0;
+let rafId = 0;
+const movimentoReduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+if (!gl) {
+  document.getElementById("dica").textContent = "Este aparelho nao abriu o WebGL, visse? Tenta noutro navegador.";
+  throw new Error("WebGL indisponivel");
+}
+
+// ---------- shaders ----------
+const VERT = `
+attribute vec3 aPos;
+attribute vec3 aNorm;
+attribute vec2 aUV;
+uniform mat4 uProj;
+uniform mat4 uView;
+uniform float uTempo;
+uniform float uModo;      // 0 ceu, 1 oceano, 2 boia
+uniform vec3 uCentro;     // centro da peca da boia
+uniform vec3 uEscala;     // escala da peca da boia
+uniform float uInclinacao;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUV;
+varying float vCrista;
+varying float vAltura;
+varying vec3 vLocal;
+
+// Uma onda de Gerstner: desloca na horizontal e na vertical, afiando a crista.
+void ondaGerstner(vec2 p, vec2 dir, float inclinacao, float comprimento, float t,
+                  inout vec3 desloc, inout vec3 tangente, inout vec3 binormal,
+                  inout float crista) {
+  float k = 6.2831853 / comprimento;
+  float c = sqrt(9.8 / k);
+  vec2 d = normalize(dir);
+  float f = k * (dot(d, p) - c * t);
+  float a = inclinacao / k;
+  float s = sin(f);
+  float co = cos(f);
+  desloc.x += d.x * a * co;
+  desloc.z += d.y * a * co;
+  desloc.y += a * s;
+  float wa = k * a;
+  tangente += vec3(-d.x * d.x * wa * s, d.x * wa * co, -d.x * d.y * wa * s);
+  binormal += vec3(-d.x * d.y * wa * s, d.y * wa * co, -d.y * d.y * wa * s);
+  crista += inclinacao * max(s, 0.0);
+}
+
+void main() {
+  vUV = aUV;
+  vCrista = 0.0;
+  vAltura = 0.0;
+  vLocal = aPos;
+  if (uModo < 0.5) {
+    // ceu: triangulo de tela cheia, o fragmento resolve a direcao do raio
+    vMundo = vec3(aPos.xy, 0.0);
+    vNormal = vec3(0.0, 0.0, 1.0);
+    gl_Position = vec4(aPos.xy, 0.999, 1.0);
+    return;
+  }
+  vec3 mundo;
+  vec3 normal;
+  if (uModo < 1.5) {
+    vec2 p = aPos.xz;
+    vec3 desloc = vec3(0.0);
+    vec3 tangente = vec3(1.0, 0.0, 0.0);
+    vec3 binormal = vec3(0.0, 0.0, 1.0);
+    float crista = 0.0;
+    ondaGerstner(p, vec2(0.86, 0.51), 0.16, 13.0, uTempo, desloc, tangente, binormal, crista);
+    ondaGerstner(p, vec2(0.62, -0.78), 0.18, 8.5, uTempo, desloc, tangente, binormal, crista);
+    ondaGerstner(p, vec2(-0.34, 0.94), 0.20, 5.2, uTempo, desloc, tangente, binormal, crista);
+    ondaGerstner(p, vec2(0.97, -0.24), 0.22, 3.1, uTempo, desloc, tangente, binormal, crista);
+    mundo = vec3(p.x + desloc.x, desloc.y, p.y + desloc.z);
+    normal = normalize(cross(binormal, tangente));
+    vCrista = crista;
+    vAltura = desloc.y;
+  } else {
+    // boia: esfera escalada, inclinando com a onda
+    float ci = cos(uInclinacao);
+    float si = sin(uInclinacao);
+    vec3 local = aPos * uEscala;
+    vec3 girado = vec3(local.x, ci * local.y - si * local.z, si * local.y + ci * local.z);
+    mundo = uCentro + girado;
+    vec3 n = aNorm / uEscala;
+    normal = normalize(vec3(n.x, ci * n.y - si * n.z, si * n.y + ci * n.z));
+  }
+  vMundo = mundo;
+  vNormal = normal;
+  gl_Position = uProj * uView * vec4(mundo, 1.0);
+}
+`;
+
+const FRAG = `
+precision highp float;
+uniform float uTempo;
+uniform float uModo;
+uniform float uPeca;        // boia: 0 corpo pintado, 1 argola de metal
+uniform vec3 uCamPos;
+uniform vec3 uCamDir;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTanFov;
+uniform float uAspecto;
+uniform vec2 uBoiaXZ;
+uniform float uExposicao;
+uniform float uRoughMin;
+uniform float uRoughMax;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUV;
+varying float vCrista;
+varying float vAltura;
+varying vec3 vLocal;
+
+// Luz baixa lateral, como janela aberta a esquerda no fim da tarde.
+const vec3 DIR_SOL = vec3(-0.58, 0.30, -0.62);
+const vec3 COR_SOL = vec3(1.00, 0.55, 0.30);
+const vec3 F0_AGUA = vec3(0.02, 0.02, 0.02);       // dieletrico: reflexo fraco de frente
+const vec3 F0_METAL = vec3(0.56, 0.57, 0.58);      // ferro gasto da argola
+
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 5; i++) {
+    v += amp * ruido(p);
+    p = p * 2.03 + vec2(17.3, 9.1);
+    amp *= 0.5;
+  }
+  return v;
+}
+
+// Card retangular do ambiente procedural: borda definida no reflexo.
+float card(vec3 d, vec3 centro, vec2 meia, float suavidade) {
+  vec3 c = normalize(centro);
+  float denom = dot(d, c);
+  if (denom < 0.05) return 0.0;
+  vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), c));
+  vec3 u = cross(c, r);
+  vec2 q = vec2(dot(d, r), dot(d, u)) / denom;
+  vec2 borda = vec2(1.0) - smoothstep(meia - vec2(suavidade), meia, abs(q));
+  return borda.x * borda.y;
+}
+
+// Ambiente procedural: ceu do entardecer + cards brilhantes (janela, faixa fria, teto).
+vec3 ambiente(vec3 d, float rough) {
+  float h = clamp(d.y, -1.0, 1.0);
+  vec3 horizonte = vec3(0.98, 0.52, 0.30);
+  vec3 meio = vec3(0.36, 0.42, 0.52);
+  vec3 zenite = vec3(0.10, 0.19, 0.32);
+  vec3 ceu = mix(horizonte, meio, smoothstep(0.0, 0.22, h));
+  ceu = mix(ceu, zenite, smoothstep(0.18, 0.75, h));
+  ceu = mix(vec3(0.05, 0.13, 0.16), ceu, smoothstep(-0.25, 0.02, h));
+  float espalha = 0.03 + rough * 0.55; // roughness borra a borda do card
+  ceu += vec3(1.00, 0.58, 0.30) * card(d, vec3(-0.58, 0.30, -0.62), vec2(0.30, 0.20), espalha) * 5.2;
+  ceu += vec3(0.75, 0.84, 0.95) * card(d, vec3(0.72, 0.42, -0.35), vec2(0.42, 0.10), espalha) * 1.15;
+  ceu += vec3(0.55, 0.65, 0.80) * card(d, vec3(0.05, 1.0, 0.10), vec2(0.70, 0.45), espalha + 0.25) * 0.55;
+  ceu += vec3(0.95, 0.45, 0.22) * pow(max(dot(d, normalize(DIR_SOL)), 0.0), 24.0) * 0.9;
+  return ceu;
+}
+
+float distribuicaoGGX(vec3 n, vec3 h, float rough) {
+  float a = rough * rough;
+  float a2 = a * a;
+  float ndh = max(dot(n, h), 0.0);
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * den * den);
+}
+float geometriaSmith(vec3 n, vec3 v, vec3 l, float rough) {
+  float r = rough + 1.0;
+  float k = (r * r) / 8.0;
+  float ndv = max(dot(n, v), 0.0);
+  float ndl = max(dot(n, l), 0.0);
+  float gv = ndv / (ndv * (1.0 - k) + k + 0.0001);
+  float gl2 = ndl / (ndl * (1.0 - k) + k + 0.0001);
+  return gv * gl2;
+}
+vec3 fresnelSchlick(float cosT, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+vec3 finalizar(vec3 cor) {
+  return pow(aces(cor * uExposicao), vec3(1.0 / 2.2));
+}
+
+// Normal de detalhe da agua: ondulacao fina andando em duas direcoes.
+vec3 normalDetalhe(vec2 p, float t) {
+  float e = 0.14;
+  vec2 q1 = p * 1.35 + vec2(t * 0.55, t * 0.32);
+  vec2 q2 = p * 3.1 + vec2(-t * 0.42, t * 0.61);
+  float h0 = fbm(q1) * 0.65 + fbm(q2) * 0.35;
+  float hx = fbm(q1 + vec2(e, 0.0)) * 0.65 + fbm(q2 + vec2(e, 0.0)) * 0.35;
+  float hz = fbm(q1 + vec2(0.0, e)) * 0.65 + fbm(q2 + vec2(0.0, e)) * 0.35;
+  return normalize(vec3(-(hx - h0) * 0.55, 1.0, -(hz - h0) * 0.55));
+}
+
+vec3 corCeu(vec3 d) {
+  vec3 cor = ambiente(d, 0.35);
+  // nuvens em faixa, esticadas no horizonte
+  float faixa = smoothstep(0.02, 0.16, d.y) * (1.0 - smoothstep(0.25, 0.65, d.y));
+  float nuvem = fbm(vec2(atan(d.x, -d.z) * 3.2 + uTempo * 0.004, d.y * 14.0));
+  float mascara = smoothstep(0.52, 0.78, nuvem) * faixa;
+  cor = mix(cor, vec3(0.32, 0.30, 0.38), mascara * 0.55);
+  cor += vec3(1.0, 0.50, 0.24) * mascara * pow(max(dot(d, normalize(DIR_SOL)), 0.0), 3.0) * 0.55;
+  // morro distante em silhueta, com neblina quente por cima
+  float az = atan(d.x, -d.z);
+  float morro = 0.015 + 0.05 * fbm(vec2(az * 2.4 + 4.0, 0.7));
+  float silhueta = (1.0 - smoothstep(morro - 0.012, morro, d.y)) * (1.0 - smoothstep(0.55, 1.25, abs(az)));
+  cor = mix(cor, vec3(0.10, 0.14, 0.17), silhueta * 0.85);
+  return cor;
+}
+
+void main() {
+  vec3 cor;
+  if (uModo < 0.5) {
+    vec2 ndc = vMundo.xy;
+    vec3 d = normalize(uCamDir + uCamRight * (ndc.x * uTanFov * uAspecto) + uCamUp * (ndc.y * uTanFov));
+    cor = corCeu(d);
+    gl_FragColor = vec4(finalizar(cor), 1.0);
+    return;
+  }
+
+  vec3 v = normalize(uCamPos - vMundo);
+  vec3 l = normalize(DIR_SOL);
+  vec3 h = normalize(v + l);
+  float dist = length(uCamPos - vMundo);
+
+  if (uModo < 1.5) {
+    // ---------- oceano ----------
+    vec3 nBase = normalize(vNormal);
+    vec3 nDet = normalDetalhe(vMundo.xz, uTempo);
+    float forcaDetalhe = mix(0.85, 0.30, smoothstep(6.0, 30.0, dist));
+    vec3 n = normalize(mix(nBase, normalize(nBase + vec3(nDet.x, 0.0, nDet.z) * 0.9), forcaDetalhe));
+
+    // espuma: nasce na crista de Gerstner, rendada pelo ruido, some no vale
+    float renda = fbm(vMundo.xz * 2.6 + vec2(uTempo * 0.22, -uTempo * 0.15));
+    float fio = fbm(vMundo.xz * 7.5 - vec2(uTempo * 0.35, uTempo * 0.2));
+    float limiar = 0.30 - renda * 0.16;
+    float espuma = smoothstep(limiar, limiar + 0.13, vCrista) * smoothstep(0.34, 0.62, fio + renda * 0.45);
+    espuma = clamp(espuma * 1.35, 0.0, 1.0);
+
+    // roughness variando na superficie: lisa no vale, aspera na espuma e nas marolas
+    float variacao = fbm(vMundo.xz * 1.8 + uTempo * 0.05);
+    float rough = mix(uRoughMin, uRoughMax, variacao);
+    rough = mix(rough, 0.68, espuma);
+
+    vec3 profundo = vec3(0.008, 0.075, 0.10);
+    vec3 raso = vec3(0.02, 0.20, 0.20);
+    vec3 albedo = mix(profundo, raso, clamp(vAltura * 1.4 + 0.45, 0.0, 1.0));
+    albedo = mix(albedo, vec3(0.82, 0.85, 0.83), espuma);
+
+    float ndl = max(dot(n, l), 0.0);
+    float wrap = clamp((dot(n, l) + 0.45) / 1.45, 0.0, 1.0); // luz atravessando a crista
+    vec3 difusa = albedo * COR_SOL * (ndl * 0.55 + wrap * wrap * 0.75) * 1.35;
+    // espalhamento subsuperficie falso: crista acende contra o sol
+    float contraLuz = pow(max(dot(v, -l), 0.0), 3.0);
+    difusa += vec3(0.02, 0.42, 0.36) * contraLuz * clamp(vCrista * 2.2, 0.0, 1.0) * (1.0 - espuma) * 0.8;
+    difusa += albedo * vec3(0.30, 0.42, 0.55) * 0.35; // preenchimento do ceu
+
+    vec3 f = fresnelSchlick(max(dot(h, v), 0.0), F0_AGUA);
+    float dggx = distribuicaoGGX(n, h, rough);
+    float g = geometriaSmith(n, v, l, rough);
+    vec3 especularSol = (dggx * g * f) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.001);
+    especularSol *= COR_SOL * ndl * 3.2;
+
+    vec3 r = reflect(-v, n);
+    r.y = abs(r.y) * 0.92 + 0.04;
+    vec3 fVista = fresnelSchlick(max(dot(n, v), 0.0), F0_AGUA);
+    vec3 reflexo = ambiente(normalize(r), rough) * fVista * (1.0 - espuma * 0.85);
+
+    cor = difusa + especularSol + reflexo;
+    // bloom so no highlight: halo quente onde o sol estoura na agua
+    cor += COR_SOL * pow(max(dot(r, l), 0.0), 90.0) * 0.55 * (1.0 - espuma);
+
+    // sombra de contato da boia + vale mais escuro (oclusao da propria onda)
+    float distBoia = length(vMundo.xz - uBoiaXZ);
+    float sombraContato = (1.0 - smoothstep(0.45, 1.75, distBoia)) * 0.52;
+    float oclusaoVale = clamp(0.78 + vAltura * 0.55, 0.62, 1.05);
+    cor *= (1.0 - sombraContato) * oclusaoVale;
+
+    // neblina do horizonte fundindo com o ceu
+    float neblina = smoothstep(16.0, 42.0, dist);
+    cor = mix(cor, vec3(0.62, 0.40, 0.30), neblina * 0.72);
+  } else {
+    // ---------- boia de metal pintado, gasto de sal e sol ----------
+    vec3 n = normalize(vNormal);
+    float yLocal = vLocal.y;
+    vec3 vermelho = vec3(0.42, 0.045, 0.03);
+    vec3 faixaBranca = vec3(0.72, 0.70, 0.64);
+    vec3 fundoEscuro = vec3(0.05, 0.07, 0.07);
+    vec3 albedo = vermelho;
+    albedo = mix(fundoEscuro, albedo, smoothstep(-0.55, -0.38, yLocal));
+    float faixa = smoothstep(0.02, 0.10, yLocal) * (1.0 - smoothstep(0.34, 0.42, yLocal));
+    albedo = mix(albedo, faixaBranca, faixa);
+    // ferrugem, risco e sal: roughness e cor variando, nada de plastico liso
+    float ferrugem = smoothstep(0.58, 0.82, fbm(vLocal.xz * 6.0 + vLocal.yy * 5.0));
+    float risco = smoothstep(0.75, 0.95, ruido(vec2(atan(vLocal.z, vLocal.x) * 22.0, yLocal * 60.0)));
+    float sal = smoothstep(0.62, 0.9, fbm(vLocal.xy * 9.0 + 3.0));
+    albedo = mix(albedo, vec3(0.30, 0.13, 0.05), ferrugem * 0.75);
+    albedo = mix(albedo, vec3(0.55, 0.56, 0.55), risco * 0.5);
+    albedo = mix(albedo, vec3(0.80, 0.80, 0.76), sal * 0.28);
+    float rough = clamp(0.34 + ferrugem * 0.42 + sal * 0.18 - risco * 0.14, 0.22, 0.85);
+    vec3 f0 = mix(vec3(0.04), F0_METAL, max(risco, ferrugem * 0.4));
+    if (uPeca > 0.5) {
+      albedo = vec3(0.16, 0.16, 0.17);
+      rough = 0.42 + ferrugem * 0.3;
+      f0 = F0_METAL;
+    }
+    float ndl = max(dot(n, l), 0.0);
+    vec3 difusa = albedo * (COR_SOL * ndl * 1.5 + vec3(0.30, 0.42, 0.55) * (0.30 + 0.35 * max(n.y, 0.0)));
+    vec3 f = fresnelSchlick(max(dot(h, v), 0.0), f0);
+    float dggx = distribuicaoGGX(n, h, rough);
+    float g = geometriaSmith(n, v, l, rough);
+    vec3 especularSol = (dggx * g * f) / max(4.0 * max(dot(n, v), 0.0) * ndl, 0.001);
+    especularSol *= COR_SOL * ndl * 2.6;
+    vec3 r = reflect(-v, n);
+    vec3 fVista = fresnelSchlick(max(dot(n, v), 0.0), f0);
+    vec3 reflexo = ambiente(r, rough) * fVista * 0.85;
+    cor = difusa + especularSol + reflexo;
+    cor += COR_SOL * pow(max(dot(r, l), 0.0), 60.0) * 0.30;
+    // linha d'agua escura onde a boia encosta no mar
+    cor *= mix(0.55, 1.0, smoothstep(-0.95, -0.45, yLocal));
+  }
+  gl_FragColor = vec4(finalizar(cor), 1.0);
+}
+`;
+
+// ---------- utilidades de programa e geometria ----------
+function compilarShader(tipo, fonte) {
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+function criarPrograma() {
+  const programa = gl.createProgram();
+  gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(programa));
+  }
+  return programa;
+}
+const programa = criarPrograma();
+gl.useProgram(programa);
+const loc = {};
+["aPos", "aNorm", "aUV"].forEach(function (nome) { loc[nome] = gl.getAttribLocation(programa, nome); });
+["uProj", "uView", "uTempo", "uModo", "uCentro", "uEscala", "uInclinacao", "uPeca",
+ "uCamPos", "uCamDir", "uCamRight", "uCamUp", "uTanFov", "uAspecto", "uBoiaXZ",
+ "uExposicao", "uRoughMin", "uRoughMax"].forEach(function (nome) {
+  loc[nome] = gl.getUniformLocation(programa, nome);
+});
+
+function subirMalha(posicoes, normais, uvs, indices) {
+  function buffer(alvo, dados, tipo) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(alvo, b);
+    gl.bufferData(alvo, new tipo(dados), gl.STATIC_DRAW);
+    return b;
+  }
+  return {
+    pos: buffer(gl.ARRAY_BUFFER, posicoes, Float32Array),
+    norm: buffer(gl.ARRAY_BUFFER, normais, Float32Array),
+    uv: buffer(gl.ARRAY_BUFFER, uvs, Float32Array),
+    idx: buffer(gl.ELEMENT_ARRAY_BUFFER, indices, Uint16Array),
+    total: indices.length
+  };
+}
+function criarCeu() {
+  return subirMalha([-1, -1, 0, 3, -1, 0, -1, 3, 0],
+    [0, 0, 1, 0, 0, 1, 0, 0, 1], [0, 0, 2, 0, 0, 2], [0, 1, 2]);
+}
+function criarGradeOceano() {
+  const seg = 192;
+  const tamanho = 76;
+  const pos = [], norm = [], uv = [], idx = [];
+  for (let j = 0; j <= seg; j++) {
+    for (let i = 0; i <= seg; i++) {
+      const x = (i / seg - 0.5) * tamanho;
+      const z = (j / seg - 0.5) * tamanho;
+      pos.push(x, 0, z);
+      norm.push(0, 1, 0);
+      uv.push(i / seg, j / seg);
+    }
+  }
+  for (let j = 0; j < seg; j++) {
+    for (let i = 0; i < seg; i++) {
+      const a = j * (seg + 1) + i;
+      const b = a + 1;
+      const c = a + seg + 1;
+      const d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+  }
+  return subirMalha(pos, norm, uv, idx);
+}
+function criarEsfera() {
+  const lat = 40, lon = 56;
+  const pos = [], norm = [], uv = [], idx = [];
+  for (let j = 0; j <= lat; j++) {
+    const phi = (j / lat) * Math.PI;
+    for (let i = 0; i <= lon; i++) {
+      const teta = (i / lon) * Math.PI * 2;
+      const x = Math.sin(phi) * Math.cos(teta);
+      const y = Math.cos(phi);
+      const z = Math.sin(phi) * Math.sin(teta);
+      pos.push(x, y, z);
+      norm.push(x, y, z);
+      uv.push(i / lon, j / lat);
+    }
+  }
+  for (let j = 0; j < lat; j++) {
+    for (let i = 0; i < lon; i++) {
+      const a = j * (lon + 1) + i;
+      const b = a + 1;
+      const c = a + lon + 1;
+      const d = c + 1;
+      idx.push(a, b, c, b, d, c);
+    }
+  }
+  return subirMalha(pos, norm, uv, idx);
+}
+const malhaCeu = criarCeu();
+const malhaOceano = criarGradeOceano();
+const malhaEsfera = criarEsfera();
+
+function ligarMalha(malha) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.pos);
+  gl.enableVertexAttribArray(loc.aPos);
+  gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.norm);
+  gl.enableVertexAttribArray(loc.aNorm);
+  gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.uv);
+  gl.enableVertexAttribArray(loc.aUV);
+  gl.vertexAttribPointer(loc.aUV, 2, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, malha.idx);
+}
+
+// ---------- matematica minima de camera ----------
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2);
+  const m = new Float32Array(16);
+  m[0] = f / aspecto; m[5] = f;
+  m[10] = (longe + perto) / (perto - longe);
+  m[11] = -1;
+  m[14] = (2 * longe * perto) / (perto - longe);
+  return m;
+}
+function normalizar(v) {
+  const c = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / c, v[1] / c, v[2] / c];
+}
+function cruzado(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function olharPara(olho, alvo) {
+  const frente = normalizar([alvo[0] - olho[0], alvo[1] - olho[1], alvo[2] - olho[2]]);
+  const direita = normalizar(cruzado(frente, [0, 1, 0]));
+  const cima = cruzado(direita, frente);
+  const m = new Float32Array(16);
+  m[0] = direita[0]; m[4] = direita[1]; m[8] = direita[2];
+  m[1] = cima[0]; m[5] = cima[1]; m[9] = cima[2];
+  m[2] = -frente[0]; m[6] = -frente[1]; m[10] = -frente[2];
+  m[12] = -(direita[0] * olho[0] + direita[1] * olho[1] + direita[2] * olho[2]);
+  m[13] = -(cima[0] * olho[0] + cima[1] * olho[1] + cima[2] * olho[2]);
+  m[14] = frente[0] * olho[0] + frente[1] * olho[1] + frente[2] * olho[2];
+  m[15] = 1;
+  return { matriz: m, frente: frente, direita: direita, cima: cima };
+}
+
+// altura aproximada da onda num ponto, para a boia boiar junto
+function alturaOnda(x, z, t) {
+  let y = 0;
+  for (const onda of ONDAS) {
+    const k = (Math.PI * 2) / onda.comprimento;
+    const c = Math.sqrt(9.8 / k);
+    const inv = 1 / Math.hypot(onda.dx, onda.dz);
+    y += onda.amplitude * Math.sin(k * ((onda.dx * inv) * x + (onda.dz * inv) * z - c * t));
+  }
+  return y;
+}
+
+// ---------- desenho ----------
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const largura = Math.floor(window.innerWidth * dpr);
+  const altura = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== largura || canvas.height !== altura) {
+    canvas.width = largura;
+    canvas.height = altura;
+  }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+
+function desenhar(agoraMs) {
+  rafId = requestAnimationFrame(desenhar);
+  const agora = agoraMs / 1000;
+  let dt = Math.min(agora - tempoAnterior, 0.05);
+  if (tempoAnterior === 0) dt = 0.016;
+  tempoAnterior = agora;
+  tempoCena += dt;
+  if (!arrastando && !movimentoReduzido) azimute += VELOCIDADE_ORBITA * dt;
+
+  redimensionar();
+  const aspecto = canvas.width / Math.max(canvas.height, 1);
+  const fov = 0.92;
+  const alvo = [0, 0.55, 0];
+  const olho = [
+    alvo[0] + distancia * Math.cos(elevacao) * Math.sin(azimute),
+    alvo[1] + distancia * Math.sin(elevacao),
+    alvo[2] + distancia * Math.cos(elevacao) * Math.cos(azimute)
+  ];
+  const camera = olharPara(olho, alvo);
+  const boiaY = alturaOnda(BOIA_X, BOIA_Z, tempoCena) - 0.18;
+  const inclinacao = Math.sin(tempoCena * 0.7) * 0.10 + Math.cos(tempoCena * 0.53) * 0.06;
+
+  gl.disable(gl.DEPTH_TEST);
+  gl.uniformMatrix4fv(loc.uProj, false, perspectiva(fov, aspecto, 0.1, 140));
+  gl.uniformMatrix4fv(loc.uView, false, camera.matriz);
+  gl.uniform1f(loc.uTempo, tempoCena);
+  gl.uniform3fv(loc.uCamPos, olho);
+  gl.uniform3fv(loc.uCamDir, camera.frente);
+  gl.uniform3fv(loc.uCamRight, camera.direita);
+  gl.uniform3fv(loc.uCamUp, camera.cima);
+  gl.uniform1f(loc.uTanFov, Math.tan(fov / 2));
+  gl.uniform1f(loc.uAspecto, aspecto);
+  gl.uniform2f(loc.uBoiaXZ, BOIA_X, BOIA_Z);
+  gl.uniform1f(loc.uExposicao, EXPOSICAO_ACES);
+  gl.uniform1f(loc.uRoughMin, ROUGH_AGUA_MIN);
+  gl.uniform1f(loc.uRoughMax, ROUGH_AGUA_MAX);
+  gl.uniform3f(loc.uCentro, 0, 0, 0);
+  gl.uniform3f(loc.uEscala, 1, 1, 1);
+  gl.uniform1f(loc.uInclinacao, 0);
+  gl.uniform1f(loc.uPeca, 0);
+
+  // ceu primeiro, sem profundidade
+  gl.uniform1f(loc.uModo, 0);
+  ligarMalha(malhaCeu);
+  gl.drawElements(gl.TRIANGLES, malhaCeu.total, gl.UNSIGNED_SHORT, 0);
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+
+  // oceano protagonista, ocupando a cena inteira
+  gl.uniform1f(loc.uModo, 1);
+  ligarMalha(malhaOceano);
+  gl.drawElements(gl.TRIANGLES, malhaOceano.total, gl.UNSIGNED_SHORT, 0);
+
+  // corpo da boia e argola de metal no topo
+  gl.uniform1f(loc.uModo, 2);
+  ligarMalha(malhaEsfera);
+  gl.uniform1f(loc.uPeca, 0);
+  gl.uniform3f(loc.uCentro, BOIA_X, boiaY, BOIA_Z);
+  gl.uniform3f(loc.uEscala, 0.82, 0.94, 0.82);
+  gl.uniform1f(loc.uInclinacao, inclinacao);
+  gl.drawElements(gl.TRIANGLES, malhaEsfera.total, gl.UNSIGNED_SHORT, 0);
+  gl.uniform1f(loc.uPeca, 1);
+  gl.uniform3f(loc.uCentro, BOIA_X, boiaY + 0.98, BOIA_Z - Math.sin(inclinacao) * 0.4);
+  gl.uniform3f(loc.uEscala, 0.20, 0.16, 0.20);
+  gl.drawElements(gl.TRIANGLES, malhaEsfera.total, gl.UNSIGNED_SHORT, 0);
+}
+
+// ---------- interacao: arrastar orbita, roda aproxima ----------
+function ligarArrasto() {
+  canvas.addEventListener("pointerdown", function (evento) {
+    arrastando = true;
+    ultimoX = evento.clientX;
+    ultimoY = evento.clientY;
+    canvas.setPointerCapture(evento.pointerId);
+  });
+  canvas.addEventListener("pointermove", function (evento) {
+    if (!arrastando) return;
+    azimute -= (evento.clientX - ultimoX) * 0.005;
+    elevacao += (evento.clientY - ultimoY) * 0.004;
+    elevacao = Math.max(0.16, Math.min(0.78, elevacao));
+    ultimoX = evento.clientX;
+    ultimoY = evento.clientY;
+  });
+  function soltar() { arrastando = false; }
+  canvas.addEventListener("pointerup", soltar);
+  canvas.addEventListener("pointercancel", soltar);
+  canvas.addEventListener("wheel", function (evento) {
+    evento.preventDefault();
+    distancia = Math.max(6.5, Math.min(13.5, distancia + evento.deltaY * 0.01));
+  }, { passive: false });
+}
+ligarArrasto();
+window.addEventListener("resize", redimensionar);
+document.addEventListener("visibilitychange", function () {
+  if (document.hidden) {
+    cancelAnimationFrame(rafId);
+    tempoAnterior = 0;
+  } else {
+    rafId = requestAnimationFrame(desenhar);
+  }
+});
+rafId = requestAnimationFrame(desenhar);
+</script>
+</body>
+</html>

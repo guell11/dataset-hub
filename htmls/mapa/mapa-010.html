@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Mapa Hex — Reino de Valdéria</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #87b5d6;
+    font-family: Georgia, "Times New Roman", serif; color: #2b2118; }
+  #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; cursor: grab; }
+  #scene:active { cursor: grabbing; }
+  .panel { position: fixed; z-index: 5; background: #f3e5c3; border: 3px solid #6b4a26;
+    border-radius: 14px; box-shadow: 0 6px 22px rgba(30,20,8,.45); padding: 12px 16px; }
+  #hud { top: 14px; left: 14px; max-width: 330px; }
+  #hud h1 { font-size: 21px; letter-spacing: .4px; color: #4a2f14; }
+  #hud p { font-size: 13px; line-height: 1.45; margin-top: 4px; }
+  #stats { font-weight: bold; color: #6b4a26; }
+  #infoHex { margin-top: 7px; padding-top: 7px; border-top: 1px solid #c9ab72;
+    font-size: 13px; min-height: 34px; }
+  #sunRow { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+  #sunRange { flex: 1; accent-color: #b07a2a; }
+  #controls { right: 14px; bottom: 14px; display: flex; gap: 8px; padding: 10px; }
+  #controls button { font: inherit; font-size: 14px; font-weight: bold; cursor: pointer;
+    background: #6b4a26; color: #f7ecd2; border: 2px solid #4a2f14; border-radius: 10px;
+    padding: 9px 13px; }
+  #controls button:hover { background: #856034; }
+  #controls button.on { background: #b07a2a; }
+  #miniWrap { left: 14px; bottom: 14px; padding: 8px; text-align: center; }
+  #miniWrap span { display: block; font-size: 11px; font-weight: bold; letter-spacing: 1px;
+    color: #6b4a26; margin-bottom: 4px; }
+  #mini { display: block; width: 132px; height: 132px; border: 2px solid #6b4a26;
+    border-radius: 8px; background: #2e5f7a; }
+  @media (max-width: 640px) {
+    #hud { max-width: calc(100vw - 28px); padding: 9px 12px; }
+    #hud h1 { font-size: 17px; }
+    #hud .keys { display: none; }
+    #mini { width: 84px; height: 84px; }
+    #controls button { padding: 8px 10px; font-size: 13px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #controls button { transition: none; }
+  }
+  #vignette{position:fixed;inset:0;z-index:2;pointer-events:none;background:radial-gradient(ellipse at center,transparent 55%,rgba(10,15,25,.26) 100%)}
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="vignette" aria-hidden="true"></div>
+
+<header class="panel" id="hud">
+  <h1>⚔ Reino de Valdéria</h1>
+  <p id="stats">gerando o reino…</p>
+  <p class="keys">WASD voa · arrasta pra olhar · Q/E desce/sobe · roda aproxima ·
+     clica num hex pra inspecionar. Os batedores revelam o fog of war.</p>
+  <div id="sunRow"><label for="sunRange">☀ hora</label>
+    <input id="sunRange" type="range" min="6" max="19" step="0.25" value="10.5">
+    <b id="sunLabel">10h30</b></div>
+  <p id="infoHex">Nenhum hex selecionado. Clica no mapa, vai.</p>
+</header>
+
+<div class="panel" id="miniWrap"><span>MAPA</span><canvas id="mini" width="132" height="132"></canvas></div>
+
+<nav class="panel" id="controls">
+  <button id="btnTour" type="button">▶ Tour</button>
+  <button id="btnDown" type="button" aria-label="Descer">▼</button>
+  <button id="btnUp" type="button" aria-label="Subir">▲</button>
+</nav>
+
+<script>
+"use strict";
+/* Mapa hex de estratégia: heightmap fBm + hex overlay + fog of war, WebGL puro. */
+const SEED = 1010, GRID = 192, WORLD = 240, WATER_Y = 0, HEX_R = 6;
+const MAX_TREES = 3200, MAX_ROCKS = 650, CAPITAL = { x: -16, z: 18 };
+const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const canvas = document.getElementById("scene");
+const gl = canvas.getContext("webgl", { antialias: true });
+if (!gl) {
+  document.getElementById("stats").textContent = "WebGL não rolou neste navegador.";
+  throw new Error("sem WebGL");
+}
+canvas.addEventListener("webglcontextlost", e => {
+  e.preventDefault();
+  document.getElementById("stats").textContent = "O contexto WebGL caiu — recarrega a página que o reino volta.";
+});
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+
+/* ---------- RNG e ruído com seed ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(SEED);
+function hash2(x, y) {
+  const n = Math.sin(x * 127.1 + y * 311.7 + SEED * 0.137) * 43758.5453;
+  return n - Math.floor(n);
+}
+function valueNoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y) {
+  let s = 0, amp = 0.5, f = 1;
+  for (let i = 0; i < 5; i++) { s += amp * valueNoise(x * f, y * f); f *= 2.03; amp *= 0.5; }
+  return s / 0.96875;
+}
+function heightAt(x, z) {
+  const d = Math.hypot(x, z) / (WORLD * 0.5);
+  const base = fbm(x * 0.011 + 13.7, z * 0.011 + 7.3);
+  const ridge = 1 - Math.abs(2 * fbm(x * 0.017 - 4.2, z * 0.017 + 9.1) - 1);
+  let h = (base - 0.40) * 24 + Math.pow(ridge, 3) * 13 - Math.pow(d, 2.4) * 22 + 2.5;
+  const dc = Math.hypot(x - CAPITAL.x, z - CAPITAL.z);
+  const t = Math.max(0, Math.min(1, (26 - dc) / 16)), k = t * t * (3 - 2 * t);
+  return h * (1 - k) + 3.4 * k; /* planície da capital */
+}
+const heights = new Float32Array(GRID * GRID);
+for (let iz = 0; iz < GRID; iz++)
+  for (let ix = 0; ix < GRID; ix++)
+    heights[iz * GRID + ix] = heightAt(-WORLD / 2 + WORLD * ix / (GRID - 1),
+                                       -WORLD / 2 + WORLD * iz / (GRID - 1));
+function sampleHeight(x, z) {
+  const gx = Math.max(0, Math.min(GRID - 1.001, (x + WORLD / 2) / WORLD * (GRID - 1)));
+  const gz = Math.max(0, Math.min(GRID - 1.001, (z + WORLD / 2) / WORLD * (GRID - 1)));
+  const ix = Math.floor(gx), iz = Math.floor(gz), fx = gx - ix, fz = gz - iz;
+  const a = heights[iz * GRID + ix], b = heights[iz * GRID + ix + 1];
+  const c = heights[(iz + 1) * GRID + ix], d = heights[(iz + 1) * GRID + ix + 1];
+  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+}
+function slopeAt(x, z) {
+  const e = 1.6;
+  return Math.hypot(sampleHeight(x + e, z) - sampleHeight(x - e, z),
+                    sampleHeight(x, z + e) - sampleHeight(x, z - e)) / (2 * e);
+}
+
+/* ---------- matrizes ---------- */
+function perspective(fov, asp, near, far) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / asp; m[5] = f; m[10] = (far + near) / (near - far); m[11] = -1;
+  m[14] = 2 * far * near / (near - far); return m;
+}
+function multiply(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    o[c * 4 + r] = s;
+  } return o;
+}
+const cam = { x: 62, y: 52, z: 96, yaw: 0, pitch: -0.42 };
+function camBasis() {
+  const cp = Math.cos(cam.pitch);
+  const fwd = [Math.sin(cam.yaw) * cp, Math.sin(cam.pitch), -Math.cos(cam.yaw) * cp];
+  const right = [Math.cos(cam.yaw), 0, Math.sin(cam.yaw)];
+  const up = [right[1] * fwd[2] - right[2] * fwd[1],
+              right[2] * fwd[0] - right[0] * fwd[2],
+              right[0] * fwd[1] - right[1] * fwd[0]];
+  return { fwd, right, up };
+}
+function viewMatrix() {
+  const b = camBasis(), m = new Float32Array(16);
+  m[0] = b.right[0]; m[4] = b.right[1]; m[8] = b.right[2];
+  m[1] = b.up[0]; m[5] = b.up[1]; m[9] = b.up[2];
+  m[2] = -b.fwd[0]; m[6] = -b.fwd[1]; m[10] = -b.fwd[2];
+  m[12] = -(b.right[0] * cam.x + b.right[1] * cam.y + b.right[2] * cam.z);
+  m[13] = -(b.up[0] * cam.x + b.up[1] * cam.y + b.up[2] * cam.z);
+  m[14] = b.fwd[0] * cam.x + b.fwd[1] * cam.y + b.fwd[2] * cam.z;
+  m[15] = 1; return m;
+}
+function lookAtPoint(tx, ty, tz) {
+  const dx = tx - cam.x, dy = ty - cam.y, dz = tz - cam.z;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  cam.yaw = Math.atan2(dx, -dz);
+  cam.pitch = Math.asin(Math.max(-1, Math.min(1, dy / len)));
+}
+
+/* ---------- shaders ---------- */
+const COMMON = `
+  uniform vec3 uCamPos; uniform vec3 uSunDir; uniform vec3 uSunColor;
+  uniform vec3 uFogColor; uniform vec4 uReveal[4];
+  float visibility(vec2 p){
+    float v = 0.0;
+    for(int i=0;i<4;i++){
+      float d = distance(p, uReveal[i].xy);
+      v = max(v, 1.0 - smoothstep(uReveal[i].z*0.52, uReveal[i].z, d));
+    }
+    return v;
+  }
+  vec3 applyFog(vec3 col, vec3 wp, float vis){
+    vec3 hidden = mix(col*0.32, vec3(0.13,0.17,0.24), 0.62);
+    col = mix(hidden, col, vis);
+    float dist = distance(uCamPos, wp);
+    float f = 1.0 - exp(-dist*0.0016);
+    return mix(col, uFogColor, clamp(f,0.0,0.85));
+  }`;
+function makeProgram(vs, fs) {
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      throw new Error("shader: " + gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error("link: " + gl.getProgramInfoLog(p));
+  const loc = {};
+  const nA = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (let i = 0; i < nA; i++) { const a = gl.getActiveAttrib(p, i); loc[a.name] = gl.getAttribLocation(p, a.name); }
+  const nU = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < nU; i++) { const u = gl.getActiveUniform(p, i); loc[u.name] = gl.getUniformLocation(p, u.name); }
+  return { p, loc };
+}
+const terrainProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute vec3 aNormal;
+  uniform mat4 uMVP;
+  varying vec3 vPos; varying vec3 vNormal;
+  void main(){ vPos=aPos; vNormal=aNormal; gl_Position=uMVP*vec4(aPos,1.0); }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  varying vec3 vPos; varying vec3 vNormal;
+  uniform vec2 uSelHex; uniform float uHasSel;
+  ${COMMON}
+  vec2 hexCell(vec2 p, float s){
+    float q=(0.5773503*p.x-0.3333333*p.y)/s;
+    float r=(0.6666667*p.y)/s;
+    float cx=q, cz=r, cy=-cx-cz;
+    float rx=floor(cx+0.5), ry=floor(cy+0.5), rz=floor(cz+0.5);
+    float dx=abs(rx-cx), dy=abs(ry-cy), dz=abs(rz-cz);
+    if(dx>dy && dx>dz) rx=-ry-rz; else if(dy>dz) ry=-rx-rz; else rz=-rx-ry;
+    return vec2(rx,rz);
+  }
+  float hashCell(vec2 c){ return fract(sin(dot(c,vec2(127.1,311.7)))*43758.5453); }
+  void main(){
+    vec3 n=normalize(vNormal);
+    float h=vPos.y, slope=1.0-n.y;
+    vec3 sand=vec3(0.85,0.74,0.50), grass=vec3(0.36,0.58,0.26);
+    vec3 forest=vec3(0.16,0.38,0.20), rock=vec3(0.46,0.42,0.40), snow=vec3(0.94,0.96,0.99);
+    vec3 col=mix(sand,grass,smoothstep(0.4,2.2,h));
+    col=mix(col,forest,smoothstep(4.5,8.5,h));
+    col=mix(col,rock,smoothstep(0.18,0.42,slope));
+    col=mix(col,rock,smoothstep(10.5,14.0,h)*0.7);
+    col=mix(col,snow,smoothstep(14.5,17.5,h)*(1.0-smoothstep(0.30,0.55,slope)));
+    if(h<0.0) col=mix(vec3(0.55,0.52,0.38),vec3(0.20,0.32,0.34),(1.0-smoothstep(-7.0,0.0,h)));
+    /* grade hex + variação por célula */
+    vec2 cell=hexCell(vPos.xz,${HEX_R}.0);
+    float tint=0.92+hashCell(cell)*0.16;
+    col*=tint;
+    vec2 center=vec2(${HEX_R}.0*1.7320508*(cell.x+cell.y*0.5), ${HEX_R}.0*1.5*cell.y);
+    vec2 lp=abs(vPos.xz-center);
+    float hd=max(lp.x, 0.5*lp.x+0.8660254*lp.y);
+    float border=smoothstep(${HEX_R}.0*0.80,${HEX_R}.0*0.866,hd);
+    float vis=visibility(vPos.xz);
+    col=mix(col, vec3(0.23,0.17,0.10), border*mix(0.10,0.38,vis));
+    if(uHasSel>0.5 && abs(cell.x-uSelHex.x)<0.5 && abs(cell.y-uSelHex.y)<0.5)
+      col=mix(col, vec3(1.0,0.78,0.25), 0.35+0.45*border);
+    float diff=max(dot(n,uSunDir),0.0);
+    col*=0.42+0.75*diff*uSunColor;
+    gl_FragColor=vec4(applyFog(col,vPos,vis),1.0);
+  }`);
+const waterProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute float aGround;
+  uniform mat4 uMVP; uniform float uTime;
+  varying vec3 vPos; varying float vGround;
+  void main(){
+    vec3 p=aPos;
+    p.y+=sin(p.x*0.35+uTime*1.6)*0.07+cos(p.z*0.42+uTime*1.25)*0.07;
+    vPos=p; vGround=aGround;
+    gl_Position=uMVP*vec4(p,1.0);
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  varying vec3 vPos; varying float vGround;
+  uniform float uTime; uniform vec3 uSkyColor;
+  ${COMMON}
+  void main(){
+    vec3 viewDir=normalize(uCamPos-vPos);
+    float fres=pow(1.0-max(viewDir.y,0.0),2.0);
+    float depth=clamp(-vGround/9.0,0.0,1.0);
+    vec3 col=mix(vec3(0.20,0.55,0.62),vec3(0.05,0.25,0.45),depth);
+    col=mix(col,uSkyColor,0.25+0.5*fres);
+    float sparkle=sin(vPos.x*2.1+uTime*2.2)*sin(vPos.z*1.7-uTime*1.8);
+    col+=vec3(0.06)*smoothstep(0.75,1.0,sparkle);
+    float foamBand=smoothstep(-1.15,-0.12,vGround)*(1.0-smoothstep(-0.05,0.35,vGround));
+    float foam=foamBand*smoothstep(0.25,0.9,sin(vGround*9.0-uTime*2.4+vPos.x*0.35+vPos.z*0.3)*0.5+0.5);
+    col=mix(col,vec3(0.97),clamp(foam,0.0,0.9));
+    float vis=visibility(vPos.xz);
+    gl_FragColor=vec4(applyFog(col,vPos,vis),0.93);
+  }`);
+const solidProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aColor;
+  uniform mat4 uMVP; uniform vec3 uOffset;
+  varying vec3 vPos; varying vec3 vNormal; varying vec3 vColor;
+  void main(){
+    vec3 p=aPos+uOffset; vPos=p; vNormal=aNormal; vColor=aColor;
+    gl_Position=uMVP*vec4(p,1.0);
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  varying vec3 vPos; varying vec3 vNormal; varying vec3 vColor;
+  ${COMMON}
+  void main(){
+    vec3 n=normalize(vNormal);
+    float diff=max(dot(n,uSunDir),0.0);
+    vec3 col=vColor*(0.40+0.80*diff*uSunColor);
+    float vis=visibility(vPos.xz);
+    gl_FragColor=vec4(applyFog(col,vPos,vis),1.0);
+  }`);
+const skyProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; uniform mat4 uMVP; uniform vec3 uCamPos;
+  varying vec3 vDir;
+  void main(){ vDir=aPos; gl_Position=uMVP*vec4(aPos+uCamPos,1.0); }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  varying vec3 vDir;
+  uniform vec3 uSkyTop; uniform vec3 uSkyHorizon; uniform vec3 uSunDir; uniform vec3 uSunColor;
+  void main(){
+    vec3 d=normalize(vDir);
+    vec3 col=mix(uSkyHorizon,uSkyTop,smoothstep(-0.04,0.55,d.y));
+    float s=max(dot(d,uSunDir),0.0);
+    col+=uSunColor*(pow(s,350.0)*1.4+pow(s,18.0)*0.28);
+    gl_FragColor=vec4(col,1.0);
+  }`);
+
+/* ---------- geometria do terreno ---------- */
+function makeBuffer(data, isIndex) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(isIndex ? gl.ELEMENT_ARRAY_BUFFER : gl.ARRAY_BUFFER, b);
+  gl.bufferData(isIndex ? gl.ELEMENT_ARRAY_BUFFER : gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  return b;
+}
+function buildTerrain() {
+  const pos = new Float32Array(GRID * GRID * 3), nor = new Float32Array(GRID * GRID * 3);
+  const step = WORLD / (GRID - 1);
+  for (let iz = 0; iz < GRID; iz++) for (let ix = 0; ix < GRID; ix++) {
+    const i = iz * GRID + ix, x = -WORLD / 2 + ix * step, z = -WORLD / 2 + iz * step;
+    pos.set([x, heights[i], z], i * 3);
+    const hl = heights[iz * GRID + Math.max(0, ix - 1)], hr = heights[iz * GRID + Math.min(GRID - 1, ix + 1)];
+    const hd = heights[Math.max(0, iz - 1) * GRID + ix], hu = heights[Math.min(GRID - 1, iz + 1) * GRID + ix];
+    let nx = (hl - hr) / (2 * step), nz = (hd - hu) / (2 * step);
+    const il = 1 / Math.hypot(nx, 1, nz);
+    nor.set([nx * il, il, nz * il], i * 3);
+  }
+  const idx = new Uint16Array((GRID - 1) * (GRID - 1) * 6);
+  let k = 0;
+  for (let iz = 0; iz < GRID - 1; iz++) for (let ix = 0; ix < GRID - 1; ix++) {
+    const a = iz * GRID + ix, b = a + 1, c = a + GRID, d = c + 1;
+    idx.set([a, c, b, b, c, d], k); k += 6;
+  }
+  return { pos: makeBuffer(pos), nor: makeBuffer(nor), idx: makeBuffer(idx, true), count: idx.length };
+}
+function buildWater() {
+  const N = 110, pos = [], ground = [], idx = [];
+  for (let iz = 0; iz <= N; iz++) for (let ix = 0; ix <= N; ix++) {
+    const x = -WORLD * 0.72 + WORLD * 1.44 * ix / N, z = -WORLD * 0.72 + WORLD * 1.44 * iz / N;
+    pos.push(x, WATER_Y, z); ground.push(sampleHeight(x, z));
+  }
+  for (let iz = 0; iz < N; iz++) for (let ix = 0; ix < N; ix++) {
+    const a = iz * (N + 1) + ix, b = a + 1, c = a + N + 1, d = c + 1;
+    idx.push(a, c, b, b, c, d);
+  }
+  return { pos: makeBuffer(new Float32Array(pos)), ground: makeBuffer(new Float32Array(ground)),
+           idx: makeBuffer(new Uint16Array(idx), true), count: idx.length };
+}
+function buildSky() {
+  const pos = [], idx = [], R = 620, LA = 14, LO = 28;
+  for (let i = 0; i <= LA; i++) {
+    const phi = Math.PI * i / LA;
+    for (let j = 0; j <= LO; j++) {
+      const th = 2 * Math.PI * j / LO;
+      pos.push(R * Math.sin(phi) * Math.cos(th), R * Math.cos(phi), R * Math.sin(phi) * Math.sin(th));
+    }
+  }
+  for (let i = 0; i < LA; i++) for (let j = 0; j < LO; j++) {
+    const a = i * (LO + 1) + j, b = a + 1, c = a + LO + 1, d = c + 1;
+    idx.push(a, b, c, b, d, c);
+  }
+  return { pos: makeBuffer(new Float32Array(pos)), idx: makeBuffer(new Uint16Array(idx), true), count: idx.length };
+}
+
+/* ---------- instâncias mescladas: árvores, rochas, casas, torres ---------- */
+const verts = [];
+let instanceCount = 0;
+function pushTri(a, b, c, col) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const il = 1 / (Math.hypot(nx, ny, nz) || 1); nx *= il; ny *= il; nz *= il;
+  for (const p of [a, b, c]) verts.push(p[0], p[1], p[2], nx, ny, nz, col[0], col[1], col[2]);
+}
+function rotY(p, cx, cz, cos, sin) {
+  const dx = p[0] - cx, dz = p[2] - cz;
+  return [cx + dx * cos - dz * sin, p[1], cz + dx * sin + dz * cos];
+}
+function addBox(cx, cy, cz, sx, sy, sz, col, rot) {
+  const x0 = cx - sx / 2, x1 = cx + sx / 2, y0 = cy, y1 = cy + sy, z0 = cz - sz / 2, z1 = cz + sz / 2;
+  const cos = Math.cos(rot || 0), sin = Math.sin(rot || 0);
+  const P = (x, y, z) => rotY([x, y, z], cx, cz, cos, sin);
+  const c = [P(x0,y0,z0),P(x1,y0,z0),P(x1,y0,z1),P(x0,y0,z1),P(x0,y1,z0),P(x1,y1,z0),P(x1,y1,z1),P(x0,y1,z1)];
+  const faces = [[0,1,2,3],[4,7,6,5],[0,4,5,1],[1,5,6,2],[2,6,7,3],[3,7,4,0]];
+  for (const f of faces) { pushTri(c[f[0]], c[f[1]], c[f[2]], col); pushTri(c[f[0]], c[f[2]], c[f[3]], col); }
+}
+function addCone(cx, cy, cz, r, h, col, seg) {
+  seg = seg || 7;
+  for (let i = 0; i < seg; i++) {
+    const a0 = 2 * Math.PI * i / seg, a1 = 2 * Math.PI * (i + 1) / seg;
+    pushTri([cx + r * Math.cos(a1), cy, cz + r * Math.sin(a1)],
+            [cx + r * Math.cos(a0), cy, cz + r * Math.sin(a0)], [cx, cy + h, cz], col);
+  }
+}
+function addCyl(cx, cy, cz, r, h, col, seg) {
+  seg = seg || 9;
+  for (let i = 0; i < seg; i++) {
+    const a0 = 2 * Math.PI * i / seg, a1 = 2 * Math.PI * (i + 1) / seg;
+    const p0 = [cx + r * Math.cos(a0), cy, cz + r * Math.sin(a0)];
+    const p1 = [cx + r * Math.cos(a1), cy, cz + r * Math.sin(a1)];
+    const p2 = [p1[0], cy + h, p1[2]], p3 = [p0[0], cy + h, p0[2]];
+    pushTri(p1, p0, p2, col); pushTri(p2, p0, p3, col);
+    pushTri([cx, cy + h, cz], p2, p3, col);
+  }
+}
+function addRoof(cx, cy, cz, sx, sy, sz, col, rot) {
+  const cos = Math.cos(rot || 0), sin = Math.sin(rot || 0);
+  const P = (x, y, z) => rotY([x, y, z], cx, cz, cos, sin);
+  const a = P(cx - sx/2, cy, cz - sz/2), b = P(cx + sx/2, cy, cz - sz/2);
+  const c = P(cx + sx/2, cy, cz + sz/2), d = P(cx - sx/2, cy, cz + sz/2);
+  const e = P(cx - sx/2, cy + sy, cz), f = P(cx + sx/2, cy + sy, cz);
+  pushTri(a, f, b, col); pushTri(a, e, f, col);
+  pushTri(c, e, d, col); pushTri(c, f, e, col);
+  pushTri(b, f, c, col); pushTri(d, e, a, col);
+}
+function shade(col, f) { return [col[0] * f, col[1] * f, col[2] * f]; }
+
+function plantWorld() {
+  let trees = 0, tries = 0;
+  while (trees < MAX_TREES && tries < 26000) {
+    tries++;
+    const x = (rand() * 2 - 1) * 112, z = (rand() * 2 - 1) * 112;
+    const h = sampleHeight(x, z);
+    if (h < 1.1 || h > 11.5 || slopeAt(x, z) > 0.55) continue;
+    if (Math.hypot(x - CAPITAL.x, z - CAPITAL.z) < 19) continue;
+    if (fbm(x * 0.02 + 40, z * 0.02 - 15) < 0.42 && rand() < 0.75) continue; /* clareiras */
+    const s = 0.8 + rand() * 0.9, pine = h > 6 || rand() < 0.55;
+    addBox(x, h - 0.15, z, 0.32 * s, 1.1 * s, 0.32 * s, [0.36, 0.24, 0.14], rand() * 3);
+    if (pine) {
+      const g = shade([0.13, 0.34, 0.18], 0.85 + rand() * 0.4);
+      addCone(x, h + 0.8 * s, z, 1.25 * s, 2.4 * s, g, 7);
+      addCone(x, h + 2.0 * s, z, 0.85 * s, 1.9 * s, shade(g, 1.12), 7);
+    } else {
+      const g = shade([0.24, 0.48, 0.20], 0.85 + rand() * 0.45);
+      addCone(x, h + 0.9 * s, z, 1.45 * s, 1.7 * s, g, 8);
+      addCone(x, h + 1.9 * s, z, 1.0 * s, 1.4 * s, shade(g, 1.15), 8);
+    }
+    trees++; instanceCount++;
+  }
+  let rocks = 0; tries = 0;
+  while (rocks < MAX_ROCKS && tries < 6000) {
+    tries++;
+    const x = (rand() * 2 - 1) * 114, z = (rand() * 2 - 1) * 114, h = sampleHeight(x, z);
+    if (h < 0.25 || h > 16) continue;
+    const s = 0.5 + rand() * 1.5, grey = shade([0.48, 0.46, 0.44], 0.8 + rand() * 0.45);
+    const top = [x, h + s * 1.1, z], bot = [x, h - s * 0.4, z];
+    const ring = [];
+    for (let i = 0; i < 6; i++) {
+      const a = 2 * Math.PI * i / 6 + rand() * 0.4;
+      ring.push([x + Math.cos(a) * s, h + s * 0.25, z + Math.sin(a) * s]);
+    }
+    for (let i = 0; i < 6; i++) {
+      pushTri(ring[(i + 1) % 6], ring[i], top, grey);
+      pushTri(ring[i], ring[(i + 1) % 6], bot, shade(grey, 0.8));
+    }
+    rocks++; instanceCount++;
+  }
+  /* capital: casas em anéis + castelo */
+  const wallCols = [[0.92,0.85,0.70],[0.88,0.76,0.60],[0.95,0.88,0.78],[0.84,0.70,0.55]];
+  const roofCols = [[0.62,0.26,0.16],[0.50,0.22,0.14],[0.36,0.30,0.42],[0.58,0.34,0.18]];
+  let houses = 0;
+  for (let ringI = 0; ringI < 4; ringI++) {
+    const radius = 6.5 + ringI * 3.6, n = 7 + ringI * 5;
+    for (let i = 0; i < n; i++) {
+      if (rand() < 0.16) continue;
+      const a = 2 * Math.PI * i / n + ringI * 0.35 + rand() * 0.12;
+      const x = CAPITAL.x + Math.cos(a) * radius, z = CAPITAL.z + Math.sin(a) * radius;
+      const h = sampleHeight(x, z), w = 2.0 + rand() * 1.1, hh = 1.7 + rand() * 1.6;
+      const rot = -a + (rand() - 0.5) * 0.3;
+      addBox(x, h - 0.1, z, w, hh, w * 0.85, wallCols[(rand() * 4) | 0], rot);
+      addRoof(x, h + hh - 0.1, z, w * 1.18, 1.0 + rand() * 0.5, w * 1.02, roofCols[(rand() * 4) | 0], rot);
+      houses++; instanceCount++;
+    }
+  }
+  const ch = sampleHeight(CAPITAL.x, CAPITAL.z);
+  addBox(CAPITAL.x, ch - 0.1, CAPITAL.z, 5.2, 4.6, 5.2, [0.72, 0.68, 0.62], 0.4);
+  addRoof(CAPITAL.x, ch + 4.5, CAPITAL.z, 6.0, 2.2, 6.0, [0.30, 0.34, 0.55], 0.4);
+  for (const [dx, dz] of [[-3.4,-3.4],[3.4,-3.4],[-3.4,3.4],[3.4,3.4]]) {
+    addCyl(CAPITAL.x + dx, ch - 0.1, CAPITAL.z + dz, 1.15, 6.4, [0.76, 0.72, 0.66], 9);
+    addCone(CAPITAL.x + dx, ch + 6.3, CAPITAL.z + dz, 1.5, 2.4, [0.30, 0.34, 0.55], 9);
+    instanceCount++;
+  }
+  instanceCount++;
+  /* postos de vigia em pontos altos */
+  for (const [x, z] of [[38, -34], [-58, -42], [52, 44]]) {
+    const h = sampleHeight(x, z);
+    if (h < 1) continue;
+    addCyl(x, h - 0.15, z, 1.5, 5.2, [0.74, 0.70, 0.64], 9);
+    addCone(x, h + 5.0, z, 2.0, 2.2, [0.55, 0.24, 0.15], 9);
+    addBox(x, h + 6.6, z, 0.14, 1.7, 0.14, [0.35, 0.24, 0.14], 0);
+    addBox(x + 0.65, h + 7.45, z, 1.3, 0.75, 0.06, [0.78, 0.20, 0.16], 0);
+    instanceCount++;
+  }
+  return { trees, rocks, houses };
+}
+const planted = plantWorld();
+/* bando de pássaros sobre o reino (silhuetas em V, vida ambiente) */
+for (let i = 0; i < 26; i++) {
+  const bx = -30 + rand() * 90, by = 40 + rand() * 16, bz = -26 + rand() * 70;
+  const s = 0.9 + rand() * 0.9, flap = 0.35 + rand() * 0.5, dark = [0.10, 0.10, 0.14];
+  pushTri([bx, by, bz], [bx - 1.7 * s, by + flap * s, bz - 0.5 * s], [bx - 0.25 * s, by, bz + 0.55 * s], dark);
+  pushTri([bx, by, bz], [bx - 0.25 * s, by, bz + 0.55 * s], [bx + 1.7 * s, by + flap * s, bz - 0.5 * s], dark);
+}
+const solidBuf = makeBuffer(new Float32Array(verts));
+const solidCount = verts.length / 9;
+
+/* unidade batedora: cavaleiro estilizado + bandeira (geometria própria, desenhada 3x) */
+function buildUnit() {
+  const keep = verts.length;
+  const y = 0;
+  addBox(0, y + 0.75, 0, 1.7, 0.75, 0.62, [0.42, 0.28, 0.17], 0);        /* cavalo */
+  addBox(0.95, y + 1.15, 0, 0.55, 0.55, 0.42, [0.48, 0.32, 0.20], 0);   /* cabeça */
+  for (const [lx, lz] of [[-0.65,-0.2],[-0.65,0.2],[0.65,-0.2],[0.65,0.2]])
+    addBox(lx, y, lz, 0.18, 0.8, 0.18, [0.36, 0.24, 0.15], 0);
+  addBox(-0.05, y + 1.5, 0, 0.5, 0.85, 0.45, [0.20, 0.30, 0.62], 0);    /* cavaleiro */
+  addCone(-0.05, y + 2.35, 0, 0.34, 0.55, [0.75, 0.76, 0.80], 8);        /* elmo */
+  addBox(-0.45, y + 1.6, 0.3, 0.1, 2.6, 0.1, [0.35, 0.24, 0.14], 0);     /* mastro */
+  addBox(-1.05, y + 3.55, 0.3, 1.25, 0.8, 0.06, [0.80, 0.20, 0.16], 0);  /* bandeira */
+  const data = new Float32Array(verts.slice(keep));
+  verts.length = keep;
+  return { buf: makeBuffer(data), count: data.length / 9 };
+}
+const unitGeo = buildUnit();
+const scouts = [
+  { cx: 26, cz: -6, r: 34, speed: 0.055, phase: 0.4, x: 0, z: 0, y: 0 },
+  { cx: -44, cz: -18, r: 30, speed: -0.045, phase: 2.6, x: 0, z: 0, y: 0 },
+  { cx: 6, cz: 52, r: 38, speed: 0.04, phase: 4.4, x: 0, z: 0, y: 0 }
+];
+
+const terrain = buildTerrain(), water = buildWater(), sky = buildSky();
+
+/* ---------- sol / hora do dia ---------- */
+const sun = { dir: [0, 1, 0], color: [1, 0.96, 0.88], top: [0.25, 0.5, 0.85],
+              horizon: [0.78, 0.87, 0.94], fog: [0.72, 0.82, 0.90] };
+function lerp3(a, b, t) { return [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t]; }
+function setSun(hour) {
+  const t = (hour - 6) / 13;                       /* 6h..19h */
+  const elev = Math.sin(t * Math.PI) * 1.05 + 0.08;
+  const azim = (t - 0.5) * Math.PI * 1.15;
+  const d = [Math.sin(azim) * Math.cos(elev), Math.sin(elev), -Math.cos(azim) * Math.cos(elev) * 0.55 - 0.25];
+  const il = 1 / Math.hypot(d[0], d[1], d[2]);
+  sun.dir = [d[0] * il, d[1] * il, d[2] * il];
+  const warm = 1 - Math.min(1, Math.sin(t * Math.PI) * 1.6);
+  sun.color = lerp3([1, 0.97, 0.90], [1, 0.62, 0.36], warm);
+  sun.top = lerp3([0.22, 0.48, 0.86], [0.30, 0.34, 0.62], warm);
+  sun.horizon = lerp3([0.78, 0.88, 0.95], [0.98, 0.72, 0.48], warm);
+  sun.fog = lerp3([0.72, 0.83, 0.91], [0.92, 0.72, 0.55], warm);
+  const hh = Math.floor(hour), mm = Math.round((hour - hh) * 60);
+  document.getElementById("sunLabel").textContent = hh + "h" + (mm ? String(mm).padStart(2, "0") : "");
+}
+const sunRange = document.getElementById("sunRange");
+sunRange.addEventListener("input", () => setSun(parseFloat(sunRange.value)));
+setSun(10.5);
+
+/* ---------- estado, HUD, minimapa ---------- */
+let selHex = null, tour = !reduced, tourT = 0.65, elapsed = 0;
+const btnTour = document.getElementById("btnTour");
+function syncTourBtn() {
+  btnTour.textContent = tour ? "⏸ Tour" : "▶ Tour";
+  btnTour.classList.toggle("on", tour);
+}
+btnTour.addEventListener("click", () => { tour = !tour; syncTourBtn(); });
+syncTourBtn();
+document.getElementById("stats").textContent =
+  "seed " + SEED + " · terreno " + GRID + "×" + GRID + " · " +
+  instanceCount.toLocaleString("pt-BR") + " instâncias (" +
+  planted.trees.toLocaleString("pt-BR") + " árvores, " + planted.houses + " casas)";
+
+const mini = document.getElementById("mini"), mctx = mini.getContext("2d");
+const miniBase = document.createElement("canvas"); miniBase.width = miniBase.height = 96;
+(function paintMini() {
+  const c = miniBase.getContext("2d"), img = c.createImageData(96, 96);
+  for (let iz = 0; iz < 96; iz++) for (let ix = 0; ix < 96; ix++) {
+    const h = sampleHeight(-WORLD/2 + WORLD * ix / 95, -WORLD/2 + WORLD * iz / 95);
+    let r, g, b;
+    if (h < 0) { r = 38; g = 92; b = 122; }
+    else if (h < 1.2) { r = 216; g = 190; b = 128; }
+    else if (h < 6) { r = 92; g = 148; b = 66; }
+    else if (h < 11) { r = 52; g = 105; b = 58; }
+    else if (h < 14.5) { r = 118; g = 108; b = 102; }
+    else { r = 240; g = 244; b = 250; }
+    const o = (iz * 96 + ix) * 4;
+    img.data[o] = r; img.data[o+1] = g; img.data[o+2] = b; img.data[o+3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+})();
+let miniTimer = 0;
+function drawMini() {
+  const S = mini.width;
+  mctx.drawImage(miniBase, 0, 0, S, S);
+  const px = x => (x + WORLD / 2) / WORLD * S, pz = z => (z + WORLD / 2) / WORLD * S;
+  mctx.fillStyle = "rgba(20,26,40,0.45)";
+  mctx.beginPath(); mctx.rect(0, 0, S, S);
+  for (const c of revealCenters())
+    mctx.arc(px(c[0]), pz(c[1]), c[2] / WORLD * S, 0, 7);
+  mctx.fill("evenodd");
+  mctx.fillStyle = "#ffd75e";
+  mctx.beginPath(); mctx.arc(px(CAPITAL.x), pz(CAPITAL.z), 3.2, 0, 7); mctx.fill();
+  mctx.fillStyle = "#e33";
+  for (const s of scouts) { mctx.beginPath(); mctx.arc(px(s.x), pz(s.z), 2.4, 0, 7); mctx.fill(); }
+  mctx.fillStyle = "#fff"; mctx.strokeStyle = "#333";
+  mctx.beginPath(); mctx.arc(px(cam.x), pz(cam.z), 3, 0, 7); mctx.fill(); mctx.stroke();
+}
+function revealCenters() {
+  return [[CAPITAL.x, CAPITAL.z, 66],
+          [scouts[0].x, scouts[0].z, 40], [scouts[1].x, scouts[1].z, 40], [scouts[2].x, scouts[2].z, 40]];
+}
+
+/* ---------- entrada: voo livre + clique no hex ---------- */
+const keys = {};
+let dragging = false, dragMoved = 0, lastX = 0, lastY = 0, holdUp = 0, holdDown = 0;
+function stopTour() { if (tour) { tour = false; syncTourBtn(); } }
+window.addEventListener("keydown", e => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (["w","a","s","d","q","e","arrowup","arrowdown","arrowleft","arrowright"].includes(k)) stopTour();
+});
+window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+function clearKeys() { for (const k in keys) keys[k] = false; dragging = false; holdUp = holdDown = 0; }
+window.addEventListener("blur", clearKeys);
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearKeys(); });
+canvas.addEventListener("pointerdown", e => {
+  dragging = true; dragMoved = 0; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY; dragMoved += Math.abs(dx) + Math.abs(dy);
+  if (dragMoved > 4) stopTour();
+  cam.yaw += dx * 0.0045;
+  cam.pitch = Math.max(-1.35, Math.min(1.2, cam.pitch - dy * 0.0045));
+});
+canvas.addEventListener("pointerup", e => {
+  dragging = false;
+  if (dragMoved <= 4) pickHex(e.clientX, e.clientY);
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault(); stopTour();
+  const b = camBasis(), step = -Math.sign(e.deltaY) * 7;
+  cam.x += b.fwd[0] * step; cam.y += b.fwd[1] * step; cam.z += b.fwd[2] * step;
+}, { passive: false });
+function bindHold(id, set) {
+  const el = document.getElementById(id);
+  el.addEventListener("pointerdown", e => { e.preventDefault(); stopTour(); set(1); });
+  for (const ev of ["pointerup", "pointerleave", "pointercancel"])
+    el.addEventListener(ev, () => set(0));
+}
+bindHold("btnUp", v => holdUp = v);
+bindHold("btnDown", v => holdDown = v);
+
+function hexOf(x, z) {
+  let q = (Math.sqrt(3) / 3 * x - z / 3) / HEX_R, r = (2 / 3 * z) / HEX_R;
+  let cx = q, cz = r, cy = -cx - cz;
+  let rx = Math.round(cx), ry = Math.round(cy), rz = Math.round(cz);
+  const dx = Math.abs(rx - cx), dy = Math.abs(ry - cy), dz = Math.abs(rz - cz);
+  if (dx > dy && dx > dz) rx = -ry - rz; else if (dy > dz) ry = -rx - rz; else rz = -rx - ry;
+  return [rx, rz];
+}
+function biomeName(h, slope) {
+  if (h < 0) return "mar — bom pra porto, ruim pra cavalo";
+  if (h < 1.2) return "praia — areia e espuma na margem";
+  if (slope > 0.75) return "encosta íngreme — defesa natural";
+  if (h > 14.5) return "pico nevado — vista de tudo, frio de rachar";
+  if (h > 10.5) return "montanha rochosa — minério por aqui?";
+  if (h > 6) return "floresta alta — madeira e caça";
+  if (h > 2.4) return "campo fértil — fazenda rende bem";
+  return "planície baixa — estrada fácil";
+}
+function pickHex(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+  const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+  const tan = Math.tan(0.96 / 2), asp = rect.width / rect.height, b = camBasis();
+  let dir = [b.fwd[0] + b.right[0] * nx * tan * asp + b.up[0] * ny * tan,
+             b.fwd[1] + b.right[1] * nx * tan * asp + b.up[1] * ny * tan,
+             b.fwd[2] + b.right[2] * nx * tan * asp + b.up[2] * ny * tan];
+  const il = 1 / Math.hypot(dir[0], dir[1], dir[2]); dir = dir.map(v => v * il);
+  let t = 0, hit = null;
+  while (t < 520) {
+    t += 1.4;
+    const x = cam.x + dir[0] * t, y = cam.y + dir[1] * t, z = cam.z + dir[2] * t;
+    if (y < Math.max(sampleHeight(x, z), WATER_Y)) { hit = [x, z]; break; }
+  }
+  if (!hit) return;
+  selHex = hexOf(hit[0], hit[1]);
+  const h = sampleHeight(hit[0], hit[1]);
+  const vis = revealCenters().some(c => Math.hypot(hit[0] - c[0], hit[1] - c[1]) < c[2]);
+  document.getElementById("infoHex").textContent =
+    "Hex (" + selHex[0] + ", " + selHex[1] + ") · altura " + h.toFixed(1) + " · " +
+    (vis ? biomeName(h, slopeAt(hit[0], hit[1])) : "sob fog of war — manda um batedor pra lá.");
+}
+
+/* ---------- desenho ---------- */
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const w = Math.floor(window.innerWidth * dpr), h = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", resize); resize();
+
+function resetAttribs() { for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i); }
+function bindAttrib(prog, name, buf, size) {
+  const loc = prog.loc[name];
+  if (loc === undefined || loc < 0) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+}
+function bindInterleaved(prog, buf) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  const stride = 9 * 4;
+  const names = [["aPos", 0], ["aNormal", 3], ["aColor", 6]];
+  for (const [name, off] of names) {
+    const loc = prog.loc[name];
+    if (loc === undefined || loc < 0) continue;
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, stride, off * 4);
+  }
+}
+function setCommon(prog, mvp) {
+  gl.uniformMatrix4fv(prog.loc.uMVP, false, mvp);
+  gl.uniform3fv(prog.loc.uCamPos, [cam.x, cam.y, cam.z]);
+  gl.uniform3fv(prog.loc.uSunDir, sun.dir);
+  gl.uniform3fv(prog.loc.uSunColor, sun.color);
+  if (prog.loc.uFogColor) gl.uniform3fv(prog.loc.uFogColor, sun.fog);
+  const flat = [];
+  for (const c of revealCenters()) flat.push(c[0], c[1], c[2], 0);
+  if (prog.loc.uReveal) gl.uniform4fv(prog.loc.uReveal, flat);
+  else if (prog.loc["uReveal[0]"]) gl.uniform4fv(prog.loc["uReveal[0]"], flat);
+}
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (document.hidden) { last = now; return; }
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  elapsed += dt;
+  /* batedores em patrulha revelando o fog */
+  for (const s of scouts) {
+    const a = s.phase + elapsed * s.speed * (reduced ? 0.35 : 1);
+    s.x = s.cx + Math.cos(a) * s.r;
+    s.z = s.cz + Math.sin(a) * s.r * 0.78;
+    s.y = Math.max(sampleHeight(s.x, s.z), WATER_Y) + 0.1;
+  }
+  if (tour) {
+    tourT += dt * 0.045;
+    cam.x = Math.cos(tourT) * 104;
+    cam.z = Math.sin(tourT) * 104;
+    cam.y = 54 + Math.sin(tourT * 2.3) * 9;
+    lookAtPoint(Math.cos(tourT + 2.4) * 18, 4, Math.sin(tourT + 2.4) * 18);
+  } else {
+    const b = camBasis(), sp = (keys.shift ? 62 : 30) * dt;
+    const move = (dir, amt) => { cam.x += dir[0] * amt; cam.y += dir[1] * amt; cam.z += dir[2] * amt; };
+    if (keys.w || keys.arrowup) move(b.fwd, sp);
+    if (keys.s || keys.arrowdown) move(b.fwd, -sp);
+    if (keys.a || keys.arrowleft) move(b.right, -sp);
+    if (keys.d || keys.arrowright) move(b.right, sp);
+    if (keys.q || holdDown) cam.y -= sp;
+    if (keys.e || holdUp) cam.y += sp;
+    cam.x = Math.max(-170, Math.min(170, cam.x));
+    cam.z = Math.max(-170, Math.min(170, cam.z));
+    cam.y = Math.max(sampleHeight(cam.x, cam.z) + 2.2, Math.min(150, cam.y));
+  }
+  resize();
+  const mvp = multiply(perspective(0.96, canvas.width / canvas.height, 0.5, 1400), viewMatrix());
+  gl.clearColor(sun.fog[0], sun.fog[1], sun.fog[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+
+  gl.useProgram(skyProg.p); gl.depthMask(false);
+  gl.uniformMatrix4fv(skyProg.loc.uMVP, false, mvp);
+  gl.uniform3fv(skyProg.loc.uCamPos, [cam.x, cam.y, cam.z]);
+  gl.uniform3fv(skyProg.loc.uSkyTop, sun.top);
+  gl.uniform3fv(skyProg.loc.uSkyHorizon, sun.horizon);
+  gl.uniform3fv(skyProg.loc.uSunDir, sun.dir);
+  gl.uniform3fv(skyProg.loc.uSunColor, sun.color);
+  resetAttribs();
+  bindAttrib(skyProg, "aPos", sky.pos, 3);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sky.idx);
+  gl.drawElements(gl.TRIANGLES, sky.count, gl.UNSIGNED_SHORT, 0);
+  gl.depthMask(true);
+
+  gl.useProgram(terrainProg.p); setCommon(terrainProg, mvp);
+  gl.uniform2fv(terrainProg.loc.uSelHex, selHex || [0, 0]);
+  gl.uniform1f(terrainProg.loc.uHasSel, selHex ? 1 : 0);
+  resetAttribs();
+  bindAttrib(terrainProg, "aPos", terrain.pos, 3);
+  bindAttrib(terrainProg, "aNormal", terrain.nor, 3);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, terrain.idx);
+  gl.drawElements(gl.TRIANGLES, terrain.count, gl.UNSIGNED_SHORT, 0);
+
+  gl.useProgram(solidProg.p); setCommon(solidProg, mvp);
+  gl.uniform3fv(solidProg.loc.uOffset, [0, 0, 0]);
+  resetAttribs();
+  bindInterleaved(solidProg, solidBuf);
+  gl.drawArrays(gl.TRIANGLES, 0, solidCount);
+  bindInterleaved(solidProg, unitGeo.buf);
+  for (const s of scouts) {
+    const bob = reduced ? 0 : Math.abs(Math.sin(elapsed * 5 + s.phase)) * 0.16;
+    gl.uniform3fv(solidProg.loc.uOffset, [s.x, s.y + bob, s.z]);
+    gl.drawArrays(gl.TRIANGLES, 0, unitGeo.count);
+  }
+
+  gl.useProgram(waterProg.p); setCommon(waterProg, mvp);
+  gl.uniform1f(waterProg.loc.uTime, reduced ? 0 : elapsed);
+  gl.uniform3fv(waterProg.loc.uSkyColor, sun.horizon);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  resetAttribs();
+  bindAttrib(waterProg, "aPos", water.pos, 3);
+  bindAttrib(waterProg, "aGround", water.ground, 1);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, water.idx);
+  gl.drawElements(gl.TRIANGLES, water.count, gl.UNSIGNED_SHORT, 0);
+  gl.disable(gl.BLEND);
+
+  miniTimer += dt;
+  if (miniTimer > 0.25) { miniTimer = 0; drawMini(); }
+}
+lookAtPoint(CAPITAL.x, 5, CAPITAL.z);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

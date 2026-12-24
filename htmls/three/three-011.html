@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quarteirão ao entardecer — WebGL puro</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  :root {
+    --ceu: #16213d; --painel: #1e2b4a; --painel2: #141f38;
+    --texto: #f4ecd9; --suave: #b9c2d9; --acento: #ffb340; --linha: #33436b;
+  }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--ceu); color: var(--texto);
+    height: 100dvh; display: grid; grid-template-rows: auto 1fr auto;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px;
+    padding: 14px 20px; background: var(--painel2); border-bottom: 1px solid var(--linha);
+  }
+  .titulo { min-width: 0; }
+  h1 { font-size: clamp(20px, 3.4vw, 32px); font-weight: 850; letter-spacing: -0.02em; line-height: 1.05; }
+  h1 em { color: var(--acento); font-style: normal; }
+  .sub { color: var(--suave); font-size: 13px; margin-top: 3px; }
+  .acoes { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
+  button {
+    font: inherit; font-size: 13px; font-weight: 650; cursor: pointer;
+    color: var(--texto); background: var(--painel); border: 1px solid var(--linha);
+    border-radius: 999px; padding: 8px 16px; transition: background .18s ease, transform .18s ease;
+  }
+  button:hover { background: #2a3a61; }
+  button:active { transform: translateY(1px); }
+  button[aria-pressed="true"] { background: var(--acento); color: #2a1c05; border-color: var(--acento); }
+  button:focus-visible { outline: 3px solid var(--acento); outline-offset: 2px; }
+  main { position: relative; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer {
+    display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: center;
+    padding: 10px 20px; background: var(--painel2); border-top: 1px solid var(--linha);
+    font-size: 13px; color: var(--suave);
+  }
+  footer b { color: var(--texto); font-variant-numeric: tabular-nums; }
+  .ponto { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--acento); margin-right: 6px; }
+  @media (max-width: 560px) {
+    header { padding: 12px 14px; }
+    .acoes { margin-left: 0; }
+    footer { padding: 10px 14px; gap: 4px 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="titulo">
+    <h1>Quarteirão <em>ao entardecer</em></h1>
+    <p class="sub">Prédios low-poly, janelas acesas e rua viva — WebGL desenhado à mão, sem biblioteca.</p>
+  </div>
+  <div class="acoes">
+    <button id="btnNoite" type="button" aria-pressed="true">Noite</button>
+    <button id="btnGiro" type="button" aria-pressed="true">Girando</button>
+    <button id="btnVista" type="button">Recentrar vista</button>
+  </div>
+</header>
+<main>
+  <canvas id="cena" role="img" aria-label="Cena 3D de um quarteirão com prédios low-poly de janelas acesas, ruas com carros, árvores e postes. Arraste para orbitar e use a roda do mouse para aproximar."></canvas>
+</main>
+<footer>
+  <span><span class="ponto" aria-hidden="true"></span><b id="statPredios">–</b> prédios</span>
+  <span><b id="statJanelas">–</b> janelas acesas</span>
+  <span><b id="statCarros">6</b> carros na rua</span>
+  <span>Arraste para orbitar · roda do mouse aproxima</span>
+</footer>
+<script>
+"use strict";
+// Cena 3D em WebGL puro: nenhum THREE. nem biblioteca externa, só shaders e matrizes à mão.
+var canvas = document.getElementById("cena");
+var gl = canvas.getContext("webgl", { antialias: true });
+if (!gl) { document.querySelector(".sub").textContent = "WebGL não está disponível neste navegador."; }
+
+var VS = [
+  "attribute vec3 aPos; attribute vec4 aCor; attribute float aTipo;",
+  "uniform mat4 uMVP; uniform mat4 uModelo;",
+  "varying vec4 vCor; varying float vTipo; varying float vProf;",
+  "void main(){ vec4 p = uMVP * uModelo * vec4(aPos,1.0);",
+  " gl_Position = p; vCor = aCor; vTipo = aTipo; vProf = p.w; }"
+].join("\n");
+var FS = [
+  "precision mediump float;",
+  "varying vec4 vCor; varying float vTipo; varying float vProf;",
+  "uniform float uNoite; uniform vec3 uNevoa;",
+  "void main(){ vec3 c = vCor.rgb;",
+  " float ambiente = mix(1.0, 0.42, uNoite);",
+  " if (vTipo > 1.5) { c *= mix(0.55, 1.9, uNoite); }",
+  " else if (vTipo > 0.5) { c = mix(c * 0.5, c * 1.75, uNoite); }",
+  " else { c *= ambiente; }",
+  " float f = clamp((vProf - 46.0) / 70.0, 0.0, 0.75);",
+  " c = mix(c, uNevoa, f);",
+  " gl_FragColor = vec4(c, vCor.a); }"
+].join("\n");
+
+function compila(tipo, fonte) {
+  var s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { throw new Error(gl.getShaderInfoLog(s)); }
+  return s;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compila(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compila(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+var aPos = gl.getAttribLocation(prog, "aPos");
+var aCor = gl.getAttribLocation(prog, "aCor");
+var aTipo = gl.getAttribLocation(prog, "aTipo");
+var uMVP = gl.getUniformLocation(prog, "uMVP");
+var uModelo = gl.getUniformLocation(prog, "uModelo");
+var uNoite = gl.getUniformLocation(prog, "uNoite");
+var uNevoa = gl.getUniformLocation(prog, "uNevoa");
+
+// Matrizes 4x4 em ordem column-major, como o WebGL espera.
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplica(a, b) {
+  var r = new Array(16);
+  for (var c = 0; c < 4; c++) for (var l = 0; l < 4; l++) {
+    var s = 0;
+    for (var k = 0; k < 4; k++) s += a[k * 4 + l] * b[c * 4 + k];
+    r[c * 4 + l] = s;
+  }
+  return r;
+}
+function perspectiva(fov, asp, perto, longe) {
+  var f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / asp,0,0,0, 0,f,0,0, 0,0,(longe + perto) * nf,-1, 0,0,2 * longe * perto * nf,0];
+}
+function translada(x, y, z) { var m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function rotX(a) { var c = Math.cos(a), s = Math.sin(a); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
+function rotY(a) { var c = Math.cos(a), s = Math.sin(a); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
+
+// Gerador determinístico: o quarteirão é o mesmo a cada visita.
+var semente = 1123;
+function sorteio() { semente = (semente * 16807) % 2147483647; return (semente - 1) / 2147483646; }
+function entre(min, max) { return min + sorteio() * (max - min); }
+function hex(h) {
+  var n = parseInt(h.slice(1), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+function tom(cor, f) { return [Math.min(1, cor[0] * f), Math.min(1, cor[1] * f), Math.min(1, cor[2] * f)]; }
+
+// Construtor de geometria: posição(3) + cor(4) + tipo(1) por vértice.
+var dados = [];
+function vert(x, y, z, cor, tipo) { dados.push(x, y, z, cor[0], cor[1], cor[2], 1, tipo); }
+function quad(p1, p2, p3, p4, cor, tipo) {
+  vert(p1[0], p1[1], p1[2], cor, tipo); vert(p2[0], p2[1], p2[2], cor, tipo);
+  vert(p3[0], p3[1], p3[2], cor, tipo); vert(p1[0], p1[1], p1[2], cor, tipo);
+  vert(p3[0], p3[1], p3[2], cor, tipo); vert(p4[0], p4[1], p4[2], cor, tipo);
+}
+// Caixa com sombreamento por face: topo claro, laterais em tons, frente média.
+function caixa(cx, cy, cz, w, h, d, cor, tipo) {
+  var x0 = cx - w / 2, x1 = cx + w / 2, y0 = cy - h / 2, y1 = cy + h / 2, z0 = cz - d / 2, z1 = cz + d / 2;
+  quad([x0,y1,z0],[x0,y1,z1],[x1,y1,z1],[x1,y1,z0], tom(cor, 1.18), tipo);           // topo
+  quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1], cor, tipo);                       // frente +z
+  quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0], tom(cor, 0.72), tipo);            // trás
+  quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1], tom(cor, 0.86), tipo);            // direita
+  quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0], tom(cor, 0.6), tipo);             // esquerda
+}
+function chao(cx, cz, w, d, y, cor) {
+  quad([cx - w/2, y, cz - d/2],[cx - w/2, y, cz + d/2],[cx + w/2, y, cz + d/2],[cx + w/2, y, cz - d/2], cor, 0);
+}
+
+var PALETA = ["#c96f4a", "#e0a458", "#7fa6a3", "#e8dcc0", "#9a7b9f", "#5f7fa6", "#b5543f", "#d9c27a"].map(hex);
+var JANELA_ACESA = hex("#ffd27a"), JANELA_APAGADA = hex("#2c3e5e");
+var totalPredios = 0, totalAcesas = 0;
+
+function janelas(cx, cz, w, h, d) {
+  var andares = Math.max(1, Math.floor((h - 1.2) / 1.5));
+  var colunas = Math.max(1, Math.floor((w - 0.8) / 1.15));
+  var colunasLado = Math.max(1, Math.floor((d - 0.8) / 1.15));
+  var i, j, acesa, cor, tipo, x, y, z;
+  for (i = 0; i < andares; i++) {
+    y = 1.15 + i * 1.5;
+    for (j = 0; j < colunas; j++) {
+      x = cx - w / 2 + (j + 0.5) * (w / colunas);
+      acesa = sorteio() < 0.58; cor = acesa ? JANELA_ACESA : JANELA_APAGADA; tipo = acesa ? 1 : 0;
+      if (acesa) totalAcesas++;
+      quad([x-.26,y-.34,cz+d/2+.03],[x+.26,y-.34,cz+d/2+.03],[x+.26,y+.34,cz+d/2+.03],[x-.26,y+.34,cz+d/2+.03], cor, tipo);
+      acesa = sorteio() < 0.45; cor = acesa ? JANELA_ACESA : JANELA_APAGADA; tipo = acesa ? 1 : 0;
+      if (acesa) totalAcesas++;
+      quad([x+.26,y-.34,cz-d/2-.03],[x-.26,y-.34,cz-d/2-.03],[x-.26,y+.34,cz-d/2-.03],[x+.26,y+.34,cz-d/2-.03], cor, tipo);
+    }
+    for (j = 0; j < colunasLado; j++) {
+      z = cz - d / 2 + (j + 0.5) * (d / colunasLado);
+      acesa = sorteio() < 0.5; cor = acesa ? JANELA_ACESA : JANELA_APAGADA; tipo = acesa ? 1 : 0;
+      if (acesa) totalAcesas++;
+      quad([cx+w/2+.03,y-.34,z+.26],[cx+w/2+.03,y-.34,z-.26],[cx+w/2+.03,y+.34,z-.26],[cx+w/2+.03,y+.34,z+.26], cor, tipo);
+    }
+  }
+}
+
+function predio(cx, cz) {
+  var w = entre(3.4, 5.2), d = entre(3.4, 5.0), h = entre(4.5, 15);
+  var cor = PALETA[Math.floor(sorteio() * PALETA.length)];
+  chao(cx + 0.7, cz + 0.7, w + 1.6, d + 1.6, 0.04, hex("#232d47")); // sombra de contato
+  caixa(cx, h / 2, cz, w, h, d, cor, 0);
+  caixa(cx, h + 0.22, cz, w + 0.35, 0.44, d + 0.35, tom(cor, 0.62), 0); // platibanda
+  if (sorteio() < 0.55) caixa(cx + entre(-1, 1), h + 0.95, cz + entre(-1, 1), 1.3, 1.05, 1.3, tom(cor, 0.8), 0);
+  janelas(cx, cz, w, h, d);
+  totalPredios++;
+}
+function arvore(x, z) {
+  caixa(x, 0.55, z, 0.28, 1.1, 0.28, hex("#6b4a33"), 0);
+  var verde = tom(hex("#4d8f5a"), entre(0.8, 1.15));
+  caixa(x, 1.85, z, 1.5, 1.5, 1.5, verde, 0);
+  caixa(x, 2.75, z, 1.0, 1.0, 1.0, tom(verde, 1.12), 0);
+}
+function poste(x, z) {
+  caixa(x, 1.7, z, 0.16, 3.4, 0.16, hex("#3a4356"), 0);
+  caixa(x, 3.5, z, 0.55, 0.28, 0.55, hex("#ffca7a"), 2);
+  chao(x, z, 3.4, 3.4, 0.05, hex("#3d3a33"));
+}
+
+// Terreno, quadras e ruas em cruz.
+chao(0, 0, 76, 76, -0.02, hex("#2e4a3e"));
+var quadras = [[-13.5,-13.5],[13.5,-13.5],[-13.5,13.5],[13.5,13.5],[-13.5,0],[13.5,0],[0,-13.5],[0,13.5]];
+// ruas: faixa central nos dois eixos + anel externo
+chao(0, 0, 76, 7, 0.0, hex("#2b3040"));
+chao(0, 0, 7, 76, 0.0, hex("#2b3040"));
+var i, j;
+for (i = -34; i <= 34; i += 4) { // faixas tracejadas
+  if (Math.abs(i) > 5) { chao(i, 0, 2.0, 0.32, 0.03, hex("#e8dcc0")); chao(0, i, 0.32, 2.0, 0.03, hex("#e8dcc0")); }
+}
+quadras.forEach(function (q) {
+  chao(q[0], q[1], 18.5, 18.5, 0.02, hex("#8d94a6")); // calçada da quadra
+  chao(q[0], q[1], 17.3, 17.3, 0.035, hex("#3f6b4f")); // gramado interno
+  var vagas = [[-4.6,-4.6],[4.6,-4.6],[-4.6,4.6],[4.6,4.6]];
+  vagas.forEach(function (v) {
+    if (sorteio() < 0.82) predio(q[0] + v[0] + entre(-0.5, 0.5), q[1] + v[1] + entre(-0.5, 0.5));
+    else { arvore(q[0] + v[0], q[1] + v[1]); arvore(q[0] + v[0] + 2.2, q[1] + v[1] + 1.4); }
+  });
+  arvore(q[0] - 8.2, q[1] - 8.2); arvore(q[0] + 8.2, q[1] + 8.2);
+  poste(q[0] + (q[0] > 0 ? -9.6 : 9.6), q[1] + (q[1] > 0 ? -9.6 : 9.6));
+});
+// Silhueta distante: prédios baixos e escuros na borda, para profundidade.
+for (i = 0; i < 26; i++) {
+  var ang = (i / 26) * Math.PI * 2, raio = entre(42, 52), hh = entre(6, 20);
+  caixa(Math.cos(ang) * raio, hh / 2, Math.sin(ang) * raio, entre(5, 8), hh, entre(5, 8), hex("#2a3a5f"), 0);
+}
+
+function criaBuffer(lista) {
+  var buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lista), gl.STATIC_DRAW);
+  return { buf: buf, n: lista.length / 8 };
+}
+var cidade = criaBuffer(dados);
+
+// Carro reutilizável: carroceria + cabine + faróis, uma geometria por cor.
+function geometriaCarro(corHex) {
+  dados = [];
+  var cor = hex(corHex);
+  caixa(0, 0.55, 0, 2.3, 0.62, 1.15, cor, 0);
+  caixa(-0.12, 1.12, 0, 1.25, 0.55, 1.02, hex("#22304d"), 0);
+  caixa(1.18, 0.58, 0.34, 0.1, 0.22, 0.3, hex("#ffe9a8"), 2);
+  caixa(1.18, 0.58, -0.34, 0.1, 0.22, 0.3, hex("#ffe9a8"), 2);
+  caixa(-1.18, 0.58, 0.34, 0.1, 0.2, 0.3, hex("#d94f3d"), 2);
+  caixa(-1.18, 0.58, -0.34, 0.1, 0.2, 0.3, hex("#d94f3d"), 2);
+  [[0.78,0.58],[0.78,-0.58],[-0.78,0.58],[-0.78,-0.58]].forEach(function (r) {
+    caixa(r[0], 0.28, r[1], 0.55, 0.55, 0.18, hex("#191d28"), 0);
+  });
+  return criaBuffer(dados);
+}
+var carros = [
+  { geo: geometriaCarro("#d94f3d"), eixo: "x", faixa: -1.8, pos: -30, vel: 7.5 },
+  { geo: geometriaCarro("#e8dcc0"), eixo: "x", faixa: 1.8, pos: 24, vel: -6.2 },
+  { geo: geometriaCarro("#5f7fa6"), eixo: "x", faixa: -1.8, pos: 6, vel: 8.6 },
+  { geo: geometriaCarro("#ffb340"), eixo: "z", faixa: 1.8, pos: -18, vel: 6.8 },
+  { geo: geometriaCarro("#7fa6a3"), eixo: "z", faixa: -1.8, pos: 14, vel: -7.9 },
+  { geo: geometriaCarro("#9a7b9f"), eixo: "z", faixa: 1.8, pos: 30, vel: 5.6 }
+];
+
+document.getElementById("statPredios").textContent = String(totalPredios);
+document.getElementById("statJanelas").textContent = String(totalAcesas);
+
+// Estado da câmera e da cena.
+var reduz = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+var azimute = 0.7, elevacao = 0.62, distancia = 46;
+var noiteAlvo = 1, noite = 1, girando = !reduz;
+var btnNoite = document.getElementById("btnNoite");
+var btnGiro = document.getElementById("btnGiro");
+function sincronizaBotoes() {
+  btnNoite.setAttribute("aria-pressed", String(noiteAlvo === 1));
+  btnNoite.textContent = noiteAlvo === 1 ? "Noite" : "Dia";
+  btnGiro.setAttribute("aria-pressed", String(girando));
+  btnGiro.textContent = girando ? "Girando" : "Parado";
+}
+btnNoite.addEventListener("click", function () { noiteAlvo = noiteAlvo === 1 ? 0 : 1; sincronizaBotoes(); });
+btnGiro.addEventListener("click", function () { girando = !girando; sincronizaBotoes(); });
+document.getElementById("btnVista").addEventListener("click", function () {
+  azimute = 0.7; elevacao = 0.62; distancia = 46;
+});
+sincronizaBotoes();
+
+var arrastando = false, ultimoX = 0, ultimoY = 0;
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  azimute -= (e.clientX - ultimoX) * 0.006;
+  elevacao = Math.max(0.18, Math.min(1.25, elevacao + (e.clientY - ultimoY) * 0.005));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", function () { arrastando = false; });
+canvas.addEventListener("pointercancel", function () { arrastando = false; });
+canvas.addEventListener("wheel", function (e) {
+  e.preventDefault();
+  distancia = Math.max(24, Math.min(72, distancia + e.deltaY * 0.03));
+}, { passive: false });
+
+function redimensiona() {
+  var dpr = Math.min(2, window.devicePixelRatio || 1);
+  var w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  var h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensiona);
+
+function desenha(geo, modelo) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, geo.buf);
+  gl.enableVertexAttribArray(aPos); gl.enableVertexAttribArray(aCor); gl.enableVertexAttribArray(aTipo);
+  gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 32, 0);
+  gl.vertexAttribPointer(aCor, 4, gl.FLOAT, false, 32, 12);
+  gl.vertexAttribPointer(aTipo, 1, gl.FLOAT, false, 32, 28);
+  gl.uniformMatrix4fv(uModelo, false, modelo);
+  gl.drawArrays(gl.TRIANGLES, 0, geo.n);
+}
+function mistura(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+var CEU_DIA = hex("#9fd3e8"), CEU_NOITE = hex("#16213d");
+
+var anterior = performance.now(), raf = 0;
+function quadro(agora) {
+  raf = requestAnimationFrame(quadro);
+  var dt = Math.min(0.05, (agora - anterior) / 1000); anterior = agora;
+  if (document.hidden) return;
+  redimensiona();
+  noite += (noiteAlvo - noite) * Math.min(1, dt * 2.4);
+  if (girando && !arrastando) azimute += dt * 0.07;
+  var ceu = mistura(CEU_DIA, CEU_NOITE, noite);
+  gl.clearColor(ceu[0], ceu[1], ceu[2], 1);
+  gl.enable(gl.DEPTH_TEST);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  var proj = perspectiva(0.9, canvas.width / canvas.height, 0.1, 220);
+  var vista = multiplica(translada(0, -3.2, -distancia), multiplica(rotX(elevacao), rotY(azimute)));
+  gl.uniformMatrix4fv(uMVP, false, multiplica(proj, vista));
+  gl.uniform1f(uNoite, noite);
+  gl.uniform3f(uNevoa, ceu[0], ceu[1], ceu[2]);
+  desenha(cidade, identidade());
+  carros.forEach(function (carro) {
+    carro.pos += carro.vel * dt;
+    if (carro.pos > 38) carro.pos = -38;
+    if (carro.pos < -38) carro.pos = 38;
+    var modelo;
+    if (carro.eixo === "x") {
+      modelo = multiplica(translada(carro.pos, 0, carro.faixa), rotY(carro.vel > 0 ? 0 : Math.PI));
+    } else {
+      modelo = multiplica(translada(carro.faixa, 0, carro.pos), rotY(carro.vel > 0 ? -Math.PI / 2 : Math.PI / 2));
+    }
+    desenha(carro.geo, modelo);
+  });
+}
+raf = requestAnimationFrame(quadro);
+document.addEventListener("visibilitychange", function () { anterior = performance.now(); });
+</script>
+</body>
+</html>

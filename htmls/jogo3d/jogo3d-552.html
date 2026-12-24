@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Balão sobre a Cidade Velha</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#f2c184;font-family:Georgia,'Times New Roman',serif;color:#fff8ec}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{position:fixed;background:#2b1d16;border:2px solid #c98f4e;padding:10px 14px;z-index:5}
+#hud{top:12px;left:12px;min-width:210px}
+#hud h1{font-size:19px;letter-spacing:.04em;color:#ffd9a0;font-weight:normal}
+#hud .row{display:flex;justify-content:space-between;gap:18px;font-size:15px;margin-top:5px;font-family:system-ui,sans-serif}
+#hud b{color:#ffe9c4}
+#objective{top:12px;right:12px;max-width:300px;font-size:16px;line-height:1.35;text-align:right}
+#objective b{color:#ffd166}
+#help{left:12px;bottom:12px;font-family:system-ui,sans-serif;font-size:13px;line-height:1.5}
+#help b{background:#57402c;padding:1px 7px;border:1px solid #c98f4e;color:#ffe9c4}
+#msg{top:50%;left:50%;transform:translate(-50%,-50%);width:min(430px,calc(100vw - 32px));text-align:center;display:none;z-index:9;padding:26px 28px}
+#msgTitle{font-size:30px;color:#ffd9a0;margin-bottom:10px}
+#msgText{font-family:system-ui,sans-serif;font-size:16px;line-height:1.5;margin-bottom:18px}
+#restartBtn{background:#b5502a;color:#fff8ec;border:2px solid #ffd9a0;font-family:Georgia,serif;font-size:18px;padding:10px 26px;cursor:pointer}
+#restartBtn:hover{background:#cf6236}
+#touch{position:fixed;right:12px;bottom:12px;z-index:6;display:grid;grid-template-columns:64px 64px;gap:8px}
+#touch button{height:58px;background:#2b1d16;color:#ffe9c4;border:2px solid #c98f4e;font-family:system-ui,sans-serif;font-size:14px;cursor:pointer;touch-action:none}
+#touch button:active{background:#b5502a}
+@media(max-width:640px){#help{display:none}#objective{max-width:42vw;font-size:12px;padding:8px}#hud{min-width:140px;padding:8px 10px}#hud h1{font-size:14px}#hud .row{font-size:12px}}
+@media(pointer:fine){#touch{display:none}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="panel" id="hud">
+<h1>Balão sobre a Cidade Velha</h1>
+<div class="row"><span>Aros</span><b id="hudRing">0 / 5</b></div>
+<div class="row"><span>Altitude</span><b id="hudAlt">—</b></div>
+<div class="row"><span>Subida</span><b id="hudSpeed">—</b></div>
+<div class="row"><span>Tempo</span><b id="hudTime">4:00</b></div>
+</div>
+<div class="panel" id="objective">Atravesse os <b>5 aros dourados</b> sobre o rio e pouse macio na praça do mercado, ao norte.</div>
+<div class="panel" id="help"><b>A</b> esquerda &nbsp;<b>D</b> direita &nbsp;<b>W</b> queimador sobe<br><b>S</b> válvula desce &nbsp;<b>Espaço</b> chama forte &nbsp;<b>R</b> reinicia</div>
+<div class="panel" id="msg"><div id="msgTitle"></div><div id="msgText"></div><button id="restartBtn">Voar de novo</button></div>
+<div id="touch">
+<button data-k="left">◀ Esq.</button><button data-k="right">Dir. ▶</button>
+<button data-k="down">▼ Desce</button><button data-k="up">▲ Sobe</button>
+</div>
+<script>
+'use strict';
+const canvas=document.getElementById('glcanvas');
+const gl=canvas.getContext('webgl',{antialias:true});
+if(!gl){document.getElementById('objective').textContent='Seu navegador não abriu o WebGL.';throw new Error('sem webgl');}
+const $=id=>document.getElementById(id);
+const hudRing=$('hudRing'),hudAlt=$('hudAlt'),hudSpeed=$('hudSpeed'),hudTime=$('hudTime');
+const objective=$('objective'),msg=$('msg'),msgTitle=$('msgTitle'),msgText=$('msgText');
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,v)=>{const t=clamp((v-a)/(b-a),0,1);return t*t*(3-2*t);};
+let seed=5522026;
+function rnd(){seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}
+const rr=(a,b)=>a+rnd()*(b-a), pick=a=>a[Math.floor(rnd()*a.length)];
+function hex(h){return[parseInt(h.slice(1,3),16)/255,parseInt(h.slice(3,5),16)/255,parseInt(h.slice(5,7),16)/255];}
+function tint(c,f){return[clamp(c[0]*f,0,1),clamp(c[1]*f,0,1),clamp(c[2]*f,0,1)];}
+function mixc(a,b,t){return[lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];}
+/* ---------- terreno: rio sinuoso, vale da cidade, colinas fBm ---------- */
+function riverX(z){return 18*Math.sin(z*0.008)+8*Math.sin(z*0.003+1.2);}
+function hash2(x,z){let n=(Math.imul(x|0,374761393)+Math.imul(z|0,668265263))|0;n=Math.imul(n^n>>>13,1274126177);return((n^n>>>16)>>>0)/4294967295;}
+function vnoise(x,z){const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+const u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+return lerp(lerp(hash2(xi,zi),hash2(xi+1,zi),u),lerp(hash2(xi,zi+1),hash2(xi+1,zi+1),u),v);}
+function fbm(x,z){let a=0.5,f=1,s=0;for(let i=0;i<5;i++){s+=a*vnoise(x*f,z*f);a*=0.5;f*=2.03;}return s;}
+const CITY_Y=1.25;
+function terrainH(x,z){
+const d=Math.abs(x-riverX(z));
+const city=smooth(88,52,d)*smooth(185,140,Math.abs(z));
+const chan=smooth(27,15,d);
+if(chan>=1)return -2.4;
+if(city>=1)return lerp(CITY_Y,-2.4,chan); /* platô da cidade: sem fBm à toa */
+const hill=smooth(58,165,d)*(16+30*fbm(x*0.012+7,z*0.012-3))+smooth(120,230,Math.abs(z))*14*fbm(x*0.01,z*0.01+9);
+let h=1.1+hill+2.2*fbm(x*0.03,z*0.03);
+h=lerp(h,CITY_Y,city);
+h=lerp(h,-2.4,chan);
+return h;
+}
+function groundAt(x,z){const d=Math.abs(x-riverX(z));return d<22?0.15:terrainH(x,z);}
+/* ---------- construtor de malha ---------- */
+class Mesh{
+constructor(){this.p=[];this.n=[];this.c=[];this.m=[];this.i=[];}
+v(x,y,z,nx,ny,nz,col,mat){this.p.push(x,y,z);this.n.push(nx,ny,nz);this.c.push(col[0],col[1],col[2]);this.m.push(mat||0);return this.p.length/3-1;}
+tri(a,b,c){this.i.push(a,b,c);}
+quad(a,b,c,d){this.tri(a,b,c);this.tri(a,c,d);}
+face(p1,p2,p3,p4,col,mat){
+const ux=p2[0]-p1[0],uy=p2[1]-p1[1],uz=p2[2]-p1[2];
+const vx=p4[0]-p1[0],vy=p4[1]-p1[1],vz=p4[2]-p1[2];
+let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+const a=this.v(p1[0],p1[1],p1[2],nx,ny,nz,col,mat),b=this.v(p2[0],p2[1],p2[2],nx,ny,nz,col,mat);
+const c=this.v(p3[0],p3[1],p3[2],nx,ny,nz,col,mat),d=this.v(p4[0],p4[1],p4[2],nx,ny,nz,col,mat);
+this.quad(a,b,c,d);
+}
+box(cx,cy,cz,sx,sy,sz,col,mat){ /* caixa chanfrada: anéis insetados nas bordas */
+const ch=Math.min(0.35,sx*0.16,sy*0.3,sz*0.16),x0=cx-sx/2,x1=cx+sx/2,z0=cz-sz/2,z1=cz+sz/2;
+const rings=[[cy-sy/2,ch],[cy-sy/2+ch,0],[cy+sy/2-ch,0],[cy+sy/2,ch]];
+const corner=(y,ins,k)=>{const px=k===0||k===3?x0+ins:x1-ins,pz=k<2?z0+ins:z1-ins;return[px,y,pz];};
+for(let r=0;r<3;r++)for(let k=0;k<4;k++){const k2=(k+1)%4;
+this.face(corner(rings[r][0],rings[r][1],k2),corner(rings[r][0],rings[r][1],k),
+corner(rings[r+1][0],rings[r+1][1],k),corner(rings[r+1][0],rings[r+1][1],k2),col,mat);}
+this.face(corner(rings[3][0],ch,3),corner(rings[3][0],ch,2),corner(rings[3][0],ch,1),corner(rings[3][0],ch,0),tint(col,1.06),mat);
+this.face(corner(rings[0][0],ch,0),corner(rings[0][0],ch,1),corner(rings[0][0],ch,2),corner(rings[0][0],ch,3),tint(col,0.8),mat);
+}
+cyl(cx,cy,cz,r0,r1,h,seg,col,mat){
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const c0=Math.cos(a0),s0=Math.sin(a0),c1=Math.cos(a1),s1=Math.sin(a1);
+const A=this.v(cx+c0*r0,cy-h/2,cz+s0*r0,c0,0.25,s0,col,mat);
+const B=this.v(cx+c1*r0,cy-h/2,cz+s1*r0,c1,0.25,s1,col,mat);
+const Cc=this.v(cx+c1*r1,cy+h/2,cz+s1*r1,c1,0.25,s1,col,mat);
+const D=this.v(cx+c0*r1,cy+h/2,cz+s0*r1,c0,0.25,s0,col,mat);
+this.quad(A,D,Cc,B);}
+const bot=this.v(cx,cy-h/2,cz,0,-1,0,tint(col,0.82),mat);
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const A=this.v(cx+Math.cos(a0)*r0,cy-h/2,cz+Math.sin(a0)*r0,0,-1,0,col,mat);
+const B=this.v(cx+Math.cos(a1)*r0,cy-h/2,cz+Math.sin(a1)*r0,0,-1,0,col,mat);
+this.tri(bot,A,B);}
+const top=this.v(cx,cy+h/2,cz,0,1,0,tint(col,1.05),mat);
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const A=this.v(cx+Math.cos(a0)*r1,cy+h/2,cz+Math.sin(a0)*r1,0,1,0,col,mat);
+const B=this.v(cx+Math.cos(a1)*r1,cy+h/2,cz+Math.sin(a1)*r1,0,1,0,col,mat);
+this.tri(top,B,A);}
+}
+beam(p1,p2,r,col,mat){ /* cilindro entre dois pontos: cordas, troncos, postes */
+let ax=p2[0]-p1[0],ay=p2[1]-p1[1],az=p2[2]-p1[2];
+const len=Math.hypot(ax,ay,az)||1;ax/=len;ay/=len;az/=len;
+let ux=0,uy=1,uz=0;if(Math.abs(ay)>0.9){ux=1;uy=0;}
+let bx=ay*uz-az*uy,by=az*ux-ax*uz,bz=ax*uy-ay*ux;
+const bl=Math.hypot(bx,by,bz)||1;bx/=bl;by/=bl;bz/=bl;
+const cx2=ay*bz-az*by,cy2=az*bx-ax*bz,cz2=ax*by-ay*bx;
+const seg=6,ringA=[],ringB=[];
+for(let s=0;s<seg;s++){const a=s/seg*Math.PI*2,ca=Math.cos(a),sa=Math.sin(a);
+const nx=bx*ca+cx2*sa,ny=by*ca+cy2*sa,nz=bz*ca+cz2*sa;
+ringA.push(this.v(p1[0]+nx*r,p1[1]+ny*r,p1[2]+nz*r,nx,ny,nz,col,mat));
+ringB.push(this.v(p2[0]+nx*r,p2[1]+ny*r,p2[2]+nz*r,nx,ny,nz,col,mat));}
+for(let s=0;s<seg;s++){const s2=(s+1)%seg;this.quad(ringA[s],ringA[s2],ringB[s2],ringB[s]);}
+}
+sphere(cx,cy,cz,rx,ry,rz,seg,rings,colFn,mat){
+const idx=[];
+for(let rI=0;rI<=rings;rI++){const phi=rI/rings*Math.PI,sp=Math.sin(phi),cp=Math.cos(phi);idx.push([]);
+for(let s=0;s<=seg;s++){const th=s/seg*Math.PI*2,st=Math.sin(th),ct=Math.cos(th);
+let nx=sp*ct/rx,ny=cp/ry,nz=sp*st/rz;const l=Math.hypot(nx,ny,nz)||1;
+const col=typeof colFn==='function'?colFn(s/seg,rI/rings):colFn;
+idx[rI].push(this.v(cx+sp*ct*rx,cy+cp*ry,cz+sp*st*rz,nx/l,ny/l,nz/l,col,mat));}}
+for(let rI=0;rI<rings;rI++)for(let s=0;s<seg;s++){
+const a=idx[rI][s],b=idx[rI][s+1],c=idx[rI+1][s+1],d=idx[rI+1][s];
+if(rI>0)this.tri(a,b,c);          /* polo: sem triângulo degenerado */
+if(rI<rings-1)this.tri(a,c,d);}
+}
+cone(cx,cy,cz,r,h,seg,col,mat){
+const tip=this.v(cx,cy+h/2,cz,0,0.6,0,tint(col,1.05),mat);
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const A=this.v(cx+Math.cos(a0)*r,cy-h/2,cz+Math.sin(a0)*r,Math.cos(a0),0.45,Math.sin(a0),col,mat);
+const B=this.v(cx+Math.cos(a1)*r,cy-h/2,cz+Math.sin(a1)*r,Math.cos(a1),0.45,Math.sin(a1),col,mat);
+this.tri(B,A,tip);}
+const bc=this.v(cx,cy-h/2,cz,0,-1,0,tint(col,0.8),mat);
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const A=this.v(cx+Math.cos(a0)*r,cy-h/2,cz+Math.sin(a0)*r,0,-1,0,col,mat);
+const B=this.v(cx+Math.cos(a1)*r,cy-h/2,cz+Math.sin(a1)*r,0,-1,0,col,mat);
+this.tri(bc,A,B);}
+}
+roof(cx,cy,cz,sx,sy,sz,alongZ,col){ /* telhado de duas águas com beiral */
+const x0=cx-sx/2,x1=cx+sx/2,z0=cz-sz/2,z1=cz+sz/2,yt=cy+sy/2,yb=cy-sy/2;
+if(alongZ){
+this.face([x0,yb,z1],[cx,yt,z1],[cx,yt,z0],[x0,yb,z0],col);
+this.face([cx,yt,z1],[x1,yb,z1],[x1,yb,z0],[cx,yt,z0],tint(col,0.88));
+this.face([x1,yb,z0],[x0,yb,z0],[cx,yt,z0],[cx,yt,z0],tint(col,0.94));
+this.face([x0,yb,z1],[x1,yb,z1],[cx,yt,z1],[cx,yt,z1],tint(col,0.94));
+}else{
+this.face([x0,yb,z0],[x0,yt,cz],[x1,yt,cz],[x1,yb,z0],col);
+this.face([x1,yb,z1],[x1,yt,cz],[x0,yt,cz],[x0,yb,z1],tint(col,0.88));
+this.face([x0,yb,z0],[x0,yb,z1],[x0,yt,cz],[x0,yt,cz],tint(col,0.94));
+this.face([x1,yb,z1],[x1,yb,z0],[x1,yt,cz],[x1,yt,cz],tint(col,0.94));
+}
+}
+disc(cx,cy,cz,r,seg,col,mat){
+const c=this.v(cx,cy,cz,0,1,0,col,mat);
+for(let s=0;s<seg;s++){const a0=s/seg*Math.PI*2,a1=(s+1)/seg*Math.PI*2;
+const A=this.v(cx+Math.cos(a0)*r,cy,cz+Math.sin(a0)*r,0,1,0,col,mat);
+const B=this.v(cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r,0,1,0,col,mat);
+this.tri(c,B,A);}
+}
+torus(R,r,seg,rings,col,mat,flat){
+const idx=[];
+for(let i=0;i<=seg;i++){const a=i/seg*Math.PI*2,ca=Math.cos(a),sa=Math.sin(a);idx.push([]);
+for(let j=0;j<=rings;j++){const b=j/rings*Math.PI*2,cb=Math.cos(b),sb=Math.sin(b);
+const nx=ca*cb,ny=sa*cb,nz=sb;
+if(flat)idx[i].push(this.v((R+r*cb)*ca,r*sb,(R+r*cb)*sa,nx,nz,ny,col,mat));
+else idx[i].push(this.v((R+r*cb)*ca,(R+r*cb)*sa,r*sb,nx,ny,nz,col,mat));}}
+for(let i=0;i<seg;i++)for(let j=0;j<rings;j++){
+if(flat)this.quad(idx[i][j],idx[i][j+1],idx[i+1][j+1],idx[i+1][j]);
+else this.quad(idx[i][j],idx[i+1][j],idx[i+1][j+1],idx[i][j+1]);}
+}
+}
+/* ---------- paleta histórica ---------- */
+const WALLS=['#e8d3a8','#dfb98a','#e3c39b','#d9a878','#efe0bd','#cf9a6b','#e6cfae','#d8b48f'].map(hex);
+const ROOFS=['#a5502e','#b55a33','#96502f','#c06a3d','#8f4a2c'].map(hex);
+const STONE=hex('#b8a88e'),STONE_D=hex('#8d7c64'),WOOD=hex('#6b4a2f'),DARK=hex('#3a2c22');
+const LEAF=['#4a7a3a','#5d8a42','#3e6e35','#6f9a4a','#87a84e'].map(hex);
+const colliders=[];
+/* ---------- mundo estático ---------- */
+const world=new Mesh();
+(function buildTerrain(){
+const N=132,S=460,idx=[];
+for(let j=0;j<=N;j++){idx.push([]);
+for(let i=0;i<=N;i++){const x=-S/2+S*i/N,z=-S/2+S*j/N,h=terrainH(x,z);
+const e=2.4,gx=terrainH(x+e,z)-terrainH(x-e,z),gz=terrainH(x,z+e)-terrainH(x,z-e);
+let nx=-gx/(2*e),ny=1,nz=-gz/(2*e);const l=Math.hypot(nx,ny,nz);nx/=l;ny/=l;nz/=l;
+const d=Math.abs(x-riverX(z)),slope=1-ny;
+let col=mixc(hex('#7fae56'),hex('#a8b96a'),fbm(x*0.05,z*0.05));
+col=mixc(col,hex('#c9b083'),smooth(30,23,d));            /* margem arenosa */
+col=mixc(col,hex('#8a7a68'),smooth(0.18,0.42,slope));    /* rocha íngreme */
+col=mixc(col,hex('#e8e2d2'),smooth(30,44,h)*smooth(0.3,0.12,slope)); /* neve suave no alto */
+const city=smooth(86,54,d)*smooth(182,142,Math.abs(z));
+col=mixc(col,hex('#b7a583'),city*0.75);                  /* chão da cidade velha */
+idx[j].push(world.v(x,h,z,nx,ny,nz,tint(col,0.94+0.12*hash2(i*3,j*7)),0));}}
+for(let j=0;j<N;j++)for(let i=0;i<N;i++)world.quad(idx[j][i],idx[j+1][i],idx[j+1][i+1],idx[j][i+1]);
+})();
+(function buildRiver(){ /* fita de água densa seguindo o rio, material 1 = fresnel/espuma */
+const rows=[];
+for(let z=-235;z<=235;z+=3.5){const cx=riverX(z);rows.push([]);
+for(let k=0;k<=8;k++){const x=cx-23+46*k/8;
+rows[rows.length-1].push(world.v(x,0.15,z,0,1,0,hex('#2e7d96'),1));}}
+for(let j=0;j<rows.length-1;j++)for(let k=0;k<8;k++)
+world.quad(rows[j][k],rows[j+1][k],rows[j+1][k+1],rows[j][k+1]);
+})();
+function ribbon(off,width,col,y){ /* avenida acompanhando o rio */
+let prev=null;
+for(let z=-175;z<=175;z+=7){const cx=riverX(z)+off;
+const cur=[[cx-width/2,y,z],[cx+width/2,y,z]];
+if(prev)world.face(prev[1],prev[0],cur[0],cur[1],col);
+prev=cur;}
+}
+ribbon(-33,7,hex('#7d6f5e'),CITY_Y+0.14);ribbon(33,7,hex('#7d6f5e'),CITY_Y+0.14);
+ribbon(-59,6,hex('#87765f'),CITY_Y+0.13);ribbon(59,6,hex('#87765f'),CITY_Y+0.13);
+ribbon(-26.5,3.2,hex('#c9b28a'),CITY_Y+0.12);ribbon(26.5,3.2,hex('#c9b28a'),CITY_Y+0.12);
+function windows(cx,cy,cz,sx,sy,sz){
+const cols=Math.max(2,Math.floor(sx/2.6)),rows=Math.max(1,Math.floor(sy/3.4));
+for(let f=0;f<2;f++){const z=cz+(f?sz/2+0.06:-sz/2-0.06);
+for(let rI=0;rI<rows;rI++)for(let cI=0;cI<cols;cI++){
+if(rnd()<0.18)continue;
+const wx=cx-sx/2+ (cI+0.5)*sx/cols, wy=cy-sy/2+1.6+rI*(sy-2.6)/Math.max(1,rows);
+const warm=rnd()<0.34,col=warm?hex('#ffca7a'):hex('#2e3d4a'),mat=warm?2:0;
+const w=0.55,h=0.85;
+if(f)world.face([wx-w,wy-h,z],[wx+w,wy-h,z],[wx+w,wy+h,z],[wx-w,wy+h,z],col,mat);
+else world.face([wx+w,wy-h,z],[wx-w,wy-h,z],[wx-w,wy+h,z],[wx+w,wy+h,z],col,mat);
+const pz=z+(f?0.16:-0.16);
+if(f)world.face([wx-0.68,wy-h-0.14,pz],[wx+0.68,wy-h-0.14,pz],[wx+0.68,wy-h+0.02,pz],[wx-0.68,wy-h+0.02,pz],STONE);
+else world.face([wx+0.68,wy-h-0.14,pz],[wx-0.68,wy-h-0.14,pz],[wx-0.68,wy-h+0.02,pz],[wx+0.68,wy-h+0.02,pz],STONE);
+}}
+const colsS=Math.max(2,Math.floor(sz/2.6));
+for(let f=0;f<2;f++){const x=cx+(f?sx/2+0.06:-sx/2-0.06);
+for(let rI=0;rI<rows;rI++)for(let cI=0;cI<colsS;cI++){
+if(rnd()<0.22)continue;
+const wz=cz-sz/2+(cI+0.5)*sz/colsS,wy=cy-sy/2+1.6+rI*(sy-2.6)/Math.max(1,rows);
+const warm=rnd()<0.3;
+const col=warm?hex('#ffca7a'):hex('#2e3d4a'),mat=warm?2:0,w=0.55,h=0.85;
+if(f)world.face([x,wy-h,wz+w],[x,wy-h,wz-w],[x,wy+h,wz-w],[x,wy+h,wz+w],col,mat);
+else world.face([x,wy-h,wz-w],[x,wy-h,wz+w],[x,wy+h,wz+w],[x,wy+h,wz-w],col,mat);
+}}
+}
+function building(cx,cz){
+const sx=rr(7.5,10.6),sz=rr(7.5,10.6);
+const centerBoost=smooth(120,20,Math.abs(cz))*smooth(95,35,Math.abs(cx-riverX(cz)));
+const sy=rr(7,12.5)+centerBoost*rr(3,7.5);
+const base=CITY_Y,wall=tint(pick(WALLS),rr(0.9,1.05));
+world.box(cx,base+sy/2,cz,sx,sy,sz,wall);
+world.box(cx,base+0.5,cz,sx+0.5,1.0,sz+0.5,STONE_D);          /* embasamento */
+world.box(cx,base+sy-0.25,cz,sx+0.45,0.5,sz+0.45,tint(wall,1.1)); /* cornija */
+const alongZ=sz>=sx,rh=rr(2.2,3.6);
+world.roof(cx,base+sy+rh/2,cz,sx+1.1,rh,sz+1.1,alongZ,tint(pick(ROOFS),rr(0.88,1.08)));
+if(rnd()<0.55)world.box(cx+rr(-sx/4,sx/4),base+sy+rh*0.75,cz+rr(-sz/4,sz/4),0.8,1.8,0.8,hex('#9a6a52'));
+windows(cx,base+sy/2,cz,sx,sy,sz);
+world.box(cx,base+1.5,cz+sz/2+0.12,1.5,3,0.25,WOOD);          /* porta */
+colliders.push({x:cx,z:cz,hx:sx/2+1.2,hz:sz/2+1.2,top:base+sy+rh});
+}
+const TARGET={x:42,z:-118,r:11};
+for(let gx=-9;gx<=9;gx++)for(let gz=-11;gz<=11;gz++){
+const x=gx*14+rr(-1.1,1.1),z=gz*14+rr(-1.1,1.1);
+if(Math.abs(x-riverX(z))<31)continue;
+if(Math.hypot(x-TARGET.x,z-TARGET.z)<30)continue; /* descampado da praça: espaço p/ orbitar e pousar */
+if(Math.hypot(x+52,z+28)<19)continue;                          /* praça da igreja */
+if(rnd()<0.16)continue;                                        /* quarteirão vira jardim */
+building(x,z);
+}
+(function church(){
+const x=-52,z=-28;
+world.box(x,CITY_Y+6,z,15,12,26,hex('#e9dcc0'));
+world.roof(x,CITY_Y+14.2,z,16.4,4.4,27.4,true,hex('#7d5a43'));
+for(let s=-1;s<=1;s+=2)for(let k=0;k<4;k++)
+world.box(x+s*8.1,CITY_Y+4.5,z-10+k*6.6,1.4,9,1.6,STONE);      /* contrafortes */
+world.cyl(x,CITY_Y+13,z-16,4.6,4.2,26,10,hex('#e2d0ac'));      /* torre sineira */
+world.cone(x,CITY_Y+31.5,z-16,5.2,11,10,hex('#4f6e6a'));      /* flecha */
+world.sphere(x,CITY_Y+37.6,z-16,0.55,0.55,0.55,8,6,hex('#e8b64c'),2);
+for(let s=0;s<4;s++){const a=s*Math.PI/2,side=s%2===1;
+world.box(x+Math.sin(a)*4.35,CITY_Y+21.5,z-16+Math.cos(a)*4.35,side?0.3:1.7,3.4,side?1.7:0.3,hex('#ffca7a'),2);}
+world.sphere(x,CITY_Y+17.5,z+7,5.4,5.0,5.4,14,9,hex('#5d857c')); /* cúpula */
+world.cyl(x,CITY_Y+23.4,z+7,0.7,0.5,2.2,8,hex('#e8b64c'),2);
+const rose=world.v(x,CITY_Y+8.5,z+13.15,0,0,1,hex('#e86a8a'),2);
+for(let s=0;s<14;s++){const a0=s/14*Math.PI*2,a1=(s+1)/14*Math.PI*2;
+const A=world.v(x+Math.cos(a0)*2.5,CITY_Y+8.5+Math.sin(a0)*2.5,z+13.15,0,0,1,hex('#7a9ec9'),2);
+const B=world.v(x+Math.cos(a1)*2.5,CITY_Y+8.5+Math.sin(a1)*2.5,z+13.15,0,0,1,hex('#e8b64c'),2);
+world.tri(rose,A,B);}
+world.box(x,CITY_Y+2.6,z+13.2,3.4,5.2,0.4,WOOD);
+colliders.push({x:x,z:z,hx:9,hz:15,top:CITY_Y+20});
+colliders.push({x:x,z:z-16,hx:5.5,hz:5.5,top:CITY_Y+37});
+})();
+(function castle(){
+const x=-108,z=-98,y=terrainH(x,z);
+world.box(x,y+1,z,34,6,26,STONE_D);
+world.box(x,y+4,z,30,8,22,STONE);
+for(const[dx,dz]of[[-14,-10],[14,-10],[-14,10],[14,10]]){
+world.cyl(x+dx,y+9,z+dz,4.2,3.8,18,10,STONE_D);
+world.cone(x+dx,y+21,z+dz,5,6.5,10,hex('#6e4a3a'));}
+world.box(x,y+10,z,16,13,13,hex('#c4b294'));
+world.roof(x,y+18.5,z,17.5,4,14.5,false,hex('#8f4a2c'));
+world.beam([x,y+20,z],[x,y+26,z],0.14,DARK);
+world.face([x,y+26,z],[x+4.4,y+24.9,z],[x,y+23.8,z],[x,y+23.8,z],hex('#b5502a'),2);
+world.face([x,y+26,z],[x,y+23.8,z],[x+4.4,y+24.9,z],[x+4.4,y+24.9,z],hex('#b5502a'),2);
+colliders.push({x:x,z:z,hx:17,hz:13,top:y+21});
+})();
+const BRIDGES=[82,8,-66];
+function bridge(bz){
+const cx=riverX(bz);
+for(let k=0;k<20;k++){const t0=k/20,t1=(k+1)/20;
+const x0=cx-36+72*t0,x1=cx-36+72*t1;
+const y0=5.4+3.4*(1-Math.pow(2*t0-1,2)),y1=5.4+3.4*(1-Math.pow(2*t1-1,2));
+world.box((x0+x1)/2,(y0+y1)/2-0.7,bz,Math.abs(x1-x0)+0.15,1.4,8.6,STONE);
+for(let s=-1;s<=1;s+=2){
+world.box((x0+x1)/2,(y0+y1)/2+0.55,bz+s*3.9,Math.abs(x1-x0)+0.15,1.1,0.55,STONE_D);
+world.box((x0+x1)/2,(y0+y1)/2+1.26,bz+s*3.9,Math.abs(x1-x0)+0.15,0.32,0.8,tint(STONE,1.12));}}
+for(const off of[-25,-11,11,25]){ /* pilares com talhamar, fora das rotas dos barcos */
+const deckY=5.4+3.4*(1-Math.pow(off/36,2));
+world.cyl(cx+off,(deckY-1.4)/2-0.6,bz,2.5,2.1,deckY+0.2,9,STONE_D);
+world.cone(cx+off,deckY-1.15,bz,2.35,0.9,9,STONE);}
+for(const s of[-1,1])world.box(cx+s*38.5,(CITY_Y+5.4)/2,bz,5,5.4-CITY_Y,10,STONE_D); /* encontros nas margens */
+for(let k=0;k<=6;k++){const x=cx-33+11*k,y=5.4+3.4*(1-Math.pow((x-cx)/36,2));
+for(let s=-1;s<=1;s+=2){
+world.beam([x,y+1.2,bz+s*3.9],[x,y+4.6,bz+s*3.9],0.13,DARK);
+world.sphere(x,y+4.95,bz+s*3.9,0.42,0.42,0.42,6,4,hex('#ffd9a0'),2);}}
+}
+BRIDGES.forEach(bridge);
+(function plaza(){
+world.disc(TARGET.x,CITY_Y+0.16,TARGET.z,26,40,hex('#a8946f'));
+world.disc(TARGET.x,CITY_Y+0.22,TARGET.z,15,36,hex('#c9b28a'));
+world.disc(TARGET.x,CITY_Y+0.3,TARGET.z,TARGET.r,36,hex('#b5502a'));
+world.disc(TARGET.x,CITY_Y+0.38,TARGET.z,TARGET.r*0.68,36,hex('#efe0bd'));
+world.disc(TARGET.x,CITY_Y+0.46,TARGET.z,TARGET.r*0.36,36,hex('#b5502a'));
+for(let k=0;k<10;k++){const a=k/10*Math.PI*2+0.3,x=TARGET.x+Math.cos(a)*21,z=TARGET.z+Math.sin(a)*21;
+world.box(x,CITY_Y+1.5,z,4.4,3,3.6,WOOD);                       /* barracas do mercado */
+world.cone(x,CITY_Y+4.4,z,3.6,2.2,4,k%2?hex('#b5502a'):hex('#efe0bd'));
+colliders.push({x:x,z:z,hx:2.8,hz:2.4,top:CITY_Y+4.6});}
+world.cyl(TARGET.x+17,CITY_Y+0.8,TARGET.z+13,3.4,3.0,1.6,14,STONE); /* fonte ao lado */
+world.cyl(TARGET.x+17,CITY_Y+2.4,TARGET.z+13,0.5,0.35,3.4,8,STONE_D);
+world.disc(TARGET.x+17,CITY_Y+1.55,TARGET.z+13,3.0,20,hex('#3d93ad'),1);
+})();
+function tree(x,z,s){
+const y=terrainH(x,z),lean=rr(-0.7,0.7);
+world.beam([x,y-0.3,z],[x+lean,y+2.6*s,z+rr(-0.4,0.4)],0.32*s,hex('#5d4230'));
+world.beam([x+lean*0.6,y+1.8*s,z],[x+lean+rr(-1.4,1.4),y+3.6*s,z+rr(-1.2,1.2)],0.16*s,hex('#5d4230'));
+const base=tint(pick(LEAF),rr(0.85,1.15));
+world.sphere(x+lean,y+4.3*s,z,2.1*s,1.9*s,2.1*s,6,4,(u,v)=>tint(base,0.82+0.35*v+0.1*Math.sin(u*19)));
+world.sphere(x+lean+1.2*s,y+3.5*s,z+0.7*s,1.4*s,1.25*s,1.4*s,5,3,tint(base,1.08));
+world.sphere(x+lean-1.1*s,y+3.7*s,z-0.6*s,1.3*s,1.2*s,1.3*s,5,3,tint(base,0.92));
+}
+const builtColliders=colliders.length;
+function insideBuilt(x,z,pad){for(let i=0;i<builtColliders;i++){const c=colliders[i];
+if(Math.abs(x-c.x)<c.hx+pad&&Math.abs(z-c.z)<c.hz+pad)return true;}return false;}
+let trees=0,guard=0;
+while(trees<820&&guard++<12000){
+const x=rr(-200,200),z=rr(-210,210),d=Math.abs(x-riverX(z));
+if(d<27)continue;
+const inCity=d<86&&Math.abs(z)<175;
+if(inCity&&rnd()<0.82)continue;                                /* cidade densa, verde nas bordas */
+if(Math.hypot(x-TARGET.x,z-TARGET.z)<27)continue;
+if(Math.abs(d-33)<5.5||Math.abs(d-59)<5)continue;              /* fora das avenidas */
+if(insideBuilt(x,z,2.2))continue;                              /* nunca dentro de prédio */
+if(terrainH(x,z)>34)continue;
+const ts=rr(0.8,1.5);tree(x,z,ts);
+colliders.push({x:x,z:z,hx:1.9*ts,hz:1.9*ts,top:terrainH(x,z)+6.1*ts});
+trees++;
+}
+for(let k=0;k<2000;k++){ /* tufos de grama instanciados na malha única */
+const x=rr(-210,210),z=rr(-220,220),d=Math.abs(x-riverX(z));
+if(d<24.5||(d<84&&Math.abs(z)<172&&rnd()<0.9))continue;
+if(Math.abs(d-33)<4.5||Math.abs(d-59)<4||insideBuilt(x,z,0.4))continue;
+if(Math.hypot(x-TARGET.x,z-TARGET.z)<26)continue;
+const y=terrainH(x,z);if(y>36)continue;
+world.cone(x,y+0.35,z,rr(0.35,0.7),rr(0.7,1.3),5,tint(pick(LEAF),rr(0.9,1.25)));
+}
+for(let k=0;k<200;k++){ /* pedras da margem */
+const z=rr(-220,220),side=rnd()<0.5?-1:1,x=riverX(z)+side*rr(22.5,26);
+world.sphere(x,Math.max(0.1,terrainH(x,z)),z,rr(0.5,1.5),rr(0.35,0.8),rr(0.5,1.3),6,4,tint(hex('#9a8d7a'),rr(0.8,1.1)));
+}
+for(let z=-168;z<=168;z+=16)for(const off of[-29.5,29.5]){ /* lampiões das avenidas */
+const x=riverX(z)+off;
+world.beam([x,CITY_Y,z],[x,CITY_Y+4.4,z],0.11,DARK);
+world.sphere(x,CITY_Y+4.75,z,0.36,0.36,0.36,6,4,hex('#ffd9a0'),2);
+}
+/* ---------- balão do jogador, por partes ---------- */
+const balloon=new Mesh();
+(function buildBalloon(){
+const stripes=[hex('#b5502a'),hex('#efe0bd'),hex('#2e7d7b'),hex('#efe0bd')];
+balloon.sphere(0,0,0,6.8,7.6,6.8,28,18,(u,v)=>{
+let c=stripes[Math.floor(u*16)%4];
+if(v>0.86)c=hex('#7a3b22');                                    /* boca do envelope */
+if(v<0.07)c=hex('#e8b64c');                                    /* coroa dourada */
+return tint(c,0.92+0.14*Math.sin(v*Math.PI));});
+balloon.cyl(0,-7.5,0,2.5,3.1,1.5,16,hex('#7a3b22'));           /* garganta */
+balloon.torus(6.75,0.16,28,6,hex('#8f4a2c'),0,true);                  /* faixa equatorial */
+const basketY=-11.6;
+for(let k=0;k<8;k++){const a=k/8*Math.PI*2;
+balloon.beam([Math.cos(a)*2.7,-7.9,Math.sin(a)*2.7],
+[Math.cos(a)*1.55,basketY+1.15,Math.sin(a)*1.55],0.055,DARK);} /* cordas */
+balloon.box(0,basketY,0,3.3,2.3,3.3,hex('#a8763e'));           /* cesto de vime */
+for(let k=0;k<3;k++)balloon.box(0,basketY-0.75+k*0.75,0,3.45,0.22,3.45,hex('#7d5527'));
+balloon.box(0,basketY+1.28,0,3.55,0.3,3.55,hex('#6b4a2f'));    /* borda do cesto */
+balloon.cyl(0,basketY+2.1,0,0.55,0.42,1.1,10,hex('#4a4a52'));  /* queimador */
+balloon.cyl(0,basketY+1.55,0,0.16,0.16,0.6,6,DARK);
+for(const[dx,dz]of[[-1.95,0],[1.95,0],[0,-1.95],[0,1.95]])
+balloon.sphere(dx,basketY-0.5,dz,0.62,0.85,0.62,8,6,hex('#8a6f4d')); /* sacos de areia */
+balloon.beam([1.5,basketY+1.2,1.5],[1.5,basketY+4.4,1.5],0.05,DARK);
+balloon.face([1.5,basketY+4.4,1.5],[4.1,basketY+3.85,1.5],[1.5,basketY+3.3,1.5],[1.5,basketY+3.3,1.5],hex('#b5502a'),2);
+balloon.face([1.5,basketY+4.4,1.5],[1.5,basketY+3.3,1.5],[4.1,basketY+3.85,1.5],[4.1,basketY+3.85,1.5],hex('#b5502a'),2);
+})();
+const flame=new Mesh();
+flame.cone(0,0.9,0,0.5,1.9,10,hex('#ffb347'),2);
+flame.cone(0,0.65,0,0.28,1.2,8,hex('#ffe9a8'),2);
+const ringMesh=new Mesh();
+ringMesh.torus(8.2,0.6,40,10,hex('#e8b64c'),2);
+for(let k=0;k<8;k++){const a=k/8*Math.PI*2;
+ringMesh.sphere(Math.cos(a)*8.2,Math.sin(a)*8.2,0,0.75,0.75,0.75,8,6,hex('#fff0c0'),2);}
+const shadowMesh=new Mesh();
+shadowMesh.disc(0,0,0,1,24,hex('#1c1410'));
+const cloudMesh=new Mesh();
+cloudMesh.sphere(0,0,0,13,3.6,7,12,8,hex('#fff6e8'));
+cloudMesh.sphere(9,1.2,1,9,3.2,6,11,7,hex('#ffedd6'));
+cloudMesh.sphere(-9,0.8,-1,8,2.8,5.5,11,7,hex('#fffaf0'));
+const boatMesh=new Mesh();
+(function buildBoat(){
+boatMesh.box(0,0.7,0,3.4,1.4,10.5,hex('#7d4a2e'));
+boatMesh.box(0,1.55,0,3.0,0.5,9.6,hex('#a8763e'));
+boatMesh.face([-1.7,1.4,-5.25],[1.7,1.4,-5.25],[0,1.4,-8.3],[0,1.4,-8.3],hex('#a8763e'));
+boatMesh.face([-1.7,1.4,-5.25],[0,1.4,-8.3],[0,0.25,-7.5],[-1.25,0,-5.25],hex('#7d4a2e'));
+boatMesh.face([0,1.4,-8.3],[1.7,1.4,-5.25],[1.25,0,-5.25],[0,0.25,-7.5],hex('#7d4a2e'));
+boatMesh.beam([0,1.6,0.4],[0,5.0,0.4],0.14,WOOD); /* mastro baixo: passa sob as pontes */
+boatMesh.face([0.15,4.75,0.4],[0.15,2.2,0.4],[0.15,2.2,-3.4],[0.15,2.2,-3.4],hex('#efe0bd'));
+boatMesh.face([0.15,4.75,0.4],[0.15,2.2,-3.4],[0.15,2.2,0.4],[0.15,2.2,0.4],hex('#efe0bd'));
+boatMesh.face([-0.15,4.45,0.4],[-0.15,2.2,3.0],[-0.15,2.2,0.4],[-0.15,2.2,0.4],hex('#b5502a'));
+boatMesh.face([-0.15,4.45,0.4],[-0.15,2.2,0.4],[-0.15,2.2,3.0],[-0.15,2.2,3.0],hex('#b5502a'));
+boatMesh.box(0,2.1,3.2,2.2,1.3,2.4,hex('#5d857c'));
+})();
+/* ---------- matrizes ---------- */
+function mul(a,b){const o=new Float32Array(16);
+for(let c=0;c<4;c++)for(let rI=0;rI<4;rI++){let s=0;
+for(let k=0;k<4;k++)s+=a[k*4+rI]*b[c*4+k];o[c*4+rI]=s;}return o;}
+function persp(fov,asp,near,far){const f=1/Math.tan(fov/2),o=new Float32Array(16);
+o[0]=f/asp;o[5]=f;o[10]=(far+near)/(near-far);o[11]=-1;o[14]=2*far*near/(near-far);return o;}
+function lookAt(e,c){let zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2];
+let l=Math.hypot(zx,zy,zz)||1;zx/=l;zy/=l;zz/=l;
+let xx=zz,xy=0,xz=-zx; /* up(0,1,0) x z */l=Math.hypot(xx,xy,xz)||1;xx/=l;xz/=l;
+const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+const o=new Float32Array(16);
+o[0]=xx;o[1]=yx;o[2]=zx;o[4]=xy;o[5]=yy;o[6]=zy;o[8]=xz;o[9]=yz;o[10]=zz;
+o[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);o[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);o[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);o[15]=1;
+return o;}
+function modelMat(x,y,z,ry,rz,sx,sy,sz){
+const cy=Math.cos(ry||0),sy2=Math.sin(ry||0),cz=Math.cos(rz||0),sz2=Math.sin(rz||0);
+const T=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1]);
+const RY=new Float32Array([cy,0,-sy2,0,0,1,0,0,sy2,0,cy,0,0,0,0,1]);
+const RZ=new Float32Array([cz,sz2,0,0,-sz2,cz,0,0,0,0,1,0,0,0,0,1]);
+const S=new Float32Array([sx||1,0,0,0,0,sy||1,0,0,0,0,sz||1,0,0,0,0,1]);
+return mul(T,mul(RY,mul(RZ,S)));
+}
+const IDENT=modelMat(0,0,0,0,0,1,1,1);
+/* ---------- shaders ---------- */
+function program(vs,fs){
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+for(let i=0;i<n;i++){const info=gl.getActiveUniform(p,i);u[info.name]=gl.getUniformLocation(p,info.name);}
+return{p:p,u:u};
+}
+const mainProg=program(
+`attribute vec3 aPos;attribute vec3 aNorm;attribute vec3 aCol;attribute float aMat;
+uniform mat4 uMVP;uniform mat4 uModel;uniform float uTime;
+varying vec3 vCol;varying vec3 vNorm;varying vec3 vWorld;varying float vMat;
+void main(){vec3 pos=aPos;
+if(aMat>0.5&&aMat<1.5){pos.y+=sin(pos.x*0.55+uTime*1.7)*0.07+sin(pos.z*0.34-uTime*1.25)*0.07;}
+vec4 wp=uModel*vec4(pos,1.0);vWorld=wp.xyz;
+vNorm=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*aNorm);
+vCol=aCol;vMat=aMat;gl_Position=uMVP*vec4(pos,1.0);}`,
+`precision highp float;
+varying vec3 vCol;varying vec3 vNorm;varying vec3 vWorld;varying float vMat;
+uniform vec3 uCam;uniform float uTime;uniform float uAlpha;uniform vec3 uTint;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+vec3 sunDir=normalize(vec3(-0.55,0.42,-0.35));
+vec3 n=normalize(vNorm);
+vec3 viewDir=normalize(uCam-vWorld);
+vec3 base=pow(vCol*uTint,vec3(2.2));
+float diff=max(dot(n,sunDir)*0.5+0.5,0.0);
+vec3 hemi=mix(vec3(0.32,0.26,0.20),vec3(0.55,0.62,0.72),n.y*0.5+0.5);
+vec3 col=base*(hemi+vec3(1.25,0.92,0.62)*pow(diff,1.6)*1.15);
+vec3 hv=normalize(sunDir+viewDir);
+if(vMat>0.5&&vMat<1.5){ /* água: fresnel, brilho do sol, espuma nas margens */
+float fres=pow(1.0-max(dot(viewDir,vec3(0.0,1.0,0.0)),0.0),3.0);
+vec3 deep=pow(vec3(0.07,0.32,0.42),vec3(2.2));
+vec3 skyRef=pow(vec3(0.62,0.78,0.88),vec3(2.2));
+col=mix(deep,skyRef,0.25+0.65*fres);
+float glint=pow(max(dot(vec3(0.0,1.0,0.0),hv),0.0),90.0);
+col+=vec3(1.3,0.95,0.6)*glint*1.6;
+float center=18.0*sin(vWorld.z*0.008)+8.0*sin(vWorld.z*0.003+1.2);
+float edge=smoothstep(17.5,22.5,abs(vWorld.x-center));
+float foam=edge*smoothstep(0.35,0.9,sin(vWorld.z*1.4-uTime*2.2+sin(vWorld.x*2.0)*2.0)*0.5+0.5);
+col=mix(col,vec3(0.85),foam*0.75);
+}else{
+col+=vec3(1.1,0.85,0.6)*pow(max(dot(n,hv),0.0),42.0)*0.10;
+}
+if(vMat>1.5)col=base*1.9+vec3(0.12,0.07,0.02); /* emissivo: janelas, lampiões, aros */
+float dist=length(uCam-vWorld);
+float fog=1.0-exp(-dist*dist*0.000011);
+col=mix(col,pow(vec3(0.98,0.80,0.60),vec3(2.2)),clamp(fog,0.0,0.92));
+col=aces(col*1.18);
+gl_FragColor=vec4(pow(col,vec3(1.0/2.2)),uAlpha);
+}`);
+const skyProg=program(
+`attribute vec2 aXY;varying vec2 vXY;void main(){vXY=aXY;gl_Position=vec4(aXY,0.999,1.0);}`,
+`precision highp float;varying vec2 vXY;
+uniform vec3 uRight;uniform vec3 uUp;uniform vec3 uFwd;uniform float uTan;uniform float uAsp;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+vec3 dir=normalize(uFwd+uRight*vXY.x*uTan*uAsp+uUp*vXY.y*uTan);
+float h=clamp(dir.y,-0.12,1.0);
+vec3 col=mix(pow(vec3(0.99,0.78,0.55),vec3(2.2)),pow(vec3(0.36,0.58,0.82),vec3(2.2)),pow(clamp(h,0.0,1.0),0.55));
+vec3 sunDir=normalize(vec3(-0.55,0.42,-0.35));
+float s=max(dot(dir,sunDir),0.0);
+col+=vec3(1.35,0.85,0.45)*pow(s,18.0)*0.55;
+col+=vec3(1.6,1.15,0.7)*smoothstep(0.9993,0.9997,s)*2.4;
+col=aces(col*1.12);
+gl_FragColor=vec4(pow(col,vec3(1.0/2.2)),1.0);
+}`);
+const partProg=program(
+`attribute vec3 aPos;attribute float aKind;
+uniform mat4 uVP;uniform float uPx;
+varying float vKind;
+void main(){vec4 mv=uVP*vec4(aPos,1.0);vKind=aKind;
+gl_PointSize=clamp(uPx/max(1.0,mv.w),1.0,4.0);
+gl_Position=mv;}`,
+`precision highp float;varying float vKind;
+void main(){vec2 d=gl_PointCoord-0.5;float a=1.0-smoothstep(0.12,0.5,length(d));
+vec3 col=vKind>0.5?vec3(1.0,0.72,0.35):vec3(1.0,0.93,0.78);
+gl_FragColor=vec4(col,a*0.32);}`);
+function upload(mesh){
+function buf(data){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);return b;}
+const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(mesh.i),gl.STATIC_DRAW);
+return{p:buf(mesh.p),n:buf(mesh.n),c:buf(mesh.c),m:buf(mesh.m),i:ib,count:mesh.i.length};
+}
+if(!gl.getExtension('OES_element_index_uint')){document.getElementById('objective').textContent='Seu navegador não suporta índices de 32 bits no WebGL.';throw new Error('sem OES_element_index_uint');}
+const worldBuf=upload(world),balloonBuf=upload(balloon),flameBuf=upload(flame),
+ringBuf=upload(ringMesh),shadowBuf=upload(shadowMesh),cloudBuf=upload(cloudMesh),boatBuf=upload(boatMesh);
+const skyBuf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,skyBuf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const P_COUNT=260,partPos=new Float32Array(P_COUNT*3),partKind=new Float32Array(P_COUNT),partVel=[];
+for(let i=0;i<P_COUNT;i++){partKind[i]=i<70?1:0;partVel.push([0,0,0]);}
+const partPosBuf=gl.createBuffer(),partKindBuf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,partKindBuf);
+gl.bufferData(gl.ARRAY_BUFFER,partKind,gl.STATIC_DRAW);
+/* ---------- estado do jogo ---------- */
+const RINGS=[
+{x:riverX(82),y:36,z:82},{x:riverX(38)-6,y:40,z:38},{x:riverX(8),y:35,z:8},
+{x:riverX(-34)+7,y:42,z:-34},{x:riverX(-66),y:37,z:-66}];
+let posX,posY,posZ,yaw,velY,bank,ringIdx,timeLeft,gameState,elapsed,prevX,prevY,prevZ;
+const keys={left:false,right:false,up:false,down:false,flame:false};
+function reset(){
+posX=riverX(150);posZ=150;posY=46;yaw=0;velY=0;bank=0;ringIdx=0;
+prevX=posX;prevY=posY;prevZ=posZ;
+for(const k in keys)keys[k]=false;
+timeLeft=240;gameState='voando';elapsed=0;
+msg.style.display='none';
+objective.innerHTML='Atravesse os <b>5 aros dourados</b> sobre o rio e pouse macio na praça do mercado, ao norte.';
+for(let i=0;i<P_COUNT;i++)respawnParticle(i,true);
+updateHud(true);
+}
+function respawnParticle(i,anywhere){
+if(partKind[i]>0.5){ /* faíscas do queimador */
+partPos[i*3]=posX+rr(-0.4,0.4);partPos[i*3+1]=posY-9.2;partPos[i*3+2]=posZ+rr(-0.4,0.4);
+partVel[i]=[rr(-0.7,0.7),rr(1.5,3.2),rr(-0.7,0.7)];
+}else{ /* pólen/poeira dourada no ar */
+partPos[i*3]=posX+rr(-55,55);partPos[i*3+1]=posY+rr(-24,16);partPos[i*3+2]=posZ+rr(-55,55);
+partVel[i]=[rr(0.4,1.3),rr(-0.15,0.3),rr(-0.3,0.3)];
+if(anywhere)partPos[i*3+1]=Math.max(3,partPos[i*3+1]);
+}
+}
+function endGame(win,title,text){
+gameState=win?'vitoria':'derrota';
+msgTitle.textContent=title;msgText.textContent=text;msg.style.display='block';
+objective.innerHTML=win?'Pouso feito. A cidade velha aplaude da praça.':'O voo terminou. Aperte <b>R</b> para tentar de novo.';
+}
+function step(dt){
+if(gameState!=='voando')return;
+elapsed+=dt;timeLeft-=dt;
+if(timeLeft<=0){endGame(false,'A luz acabou','O sol se pôs e o balão teve de descer longe da praça. Os aros ficam para amanhã.');return;}
+const turn=(keys.right?1:0)-(keys.left?1:0); /* D soma yaw: gira para a direita da tela */
+yaw+=turn*0.7*dt;
+bank=lerp(bank,-turn*0.30,1-Math.exp(-dt*3.2));
+const fx=Math.sin(yaw),fz=-Math.cos(yaw);
+const windX=1.35+Math.sin(elapsed*0.45)*0.85; /* vento do oeste empurrando p/ leste */
+prevX=posX;prevY=posY;prevZ=posZ;
+const basketH=posY-12.75-groundAt(posX,posZ);
+const speed=lerp(4.2,8.6,smooth(6,26,basketH)); /* aproxima devagar para pousar */
+posX+=(fx*speed+windX)*dt;
+posZ+=fz*speed*dt;
+let accel=-1.15; /* balão esfria e desce devagar sozinho */
+if(keys.up)accel+=4.6;
+if(keys.flame)accel+=6.4;
+if(keys.down)accel-=4.2;
+velY+=accel*dt;velY*=Math.exp(-dt*0.85);velY=clamp(velY,-7.5,6.5);
+posY+=velY*dt;
+if(posY>86){posY=86;velY=Math.min(velY,0);}
+const distC=Math.hypot(posX,posZ);
+if(distC>215){posX*=215/distC;posZ*=215/distC;
+const home=Math.atan2(-posX,posZ);let dh=home-yaw;dh=Math.atan2(Math.sin(dh),Math.cos(dh));
+yaw+=clamp(dh,-0.9*dt,0.9*dt);}
+if(ringIdx<RINGS.length){const r=RINGS[ringIdx];
+const crossed=(prevZ-r.z)*(posZ-r.z)<=0&&prevZ!==posZ;
+const tt=crossed?(r.z-prevZ)/(posZ-prevZ):0;
+const cxp=lerp(prevX,posX,tt),cyp=lerp(prevY,posY,tt);
+if(crossed&&Math.hypot(cxp-r.x,cyp-r.y)<7.4){ringIdx++;
+objective.innerHTML=ringIdx<RINGS.length
+?'Aro <b>'+ringIdx+' de 5</b>! O próximo brilha sobre o rio.'
+:'Todos os aros! Desça com <b>S</b> e pouse macio no alvo vermelho da praça, ao norte.';
+updateHud(true);}}
+const basketY=posY-12.75;
+for(const c of colliders){
+if(Math.abs(posX-c.x)>c.hx+7||Math.abs(posZ-c.z)>c.hz+7)continue;
+const dx=Math.max(Math.abs(posX-c.x)-(c.hx-1.2),0),dz=Math.max(Math.abs(posZ-c.z)-(c.hz-1.2),0);
+const distA=Math.hypot(dx,dz);
+const envR=c.top>posY-7.6?6.8*Math.sqrt(Math.max(0,1-Math.pow((clamp(c.top,posY-7.6,posY+7.6)-posY)/7.6,2))):0;
+if(basketY<c.top&&(distA<1.7||distA<envR*0.8)){ /* envelope com folga arcade */
+endGame(false,'Encostou no telhado','O balão raspou na construção e o envelope perdeu ar. Suba com W antes dos prédios altos.');return;}}
+for(const bz of BRIDGES){const cx=riverX(bz);
+if(Math.abs(posZ-bz)<5.8&&Math.abs(posX-cx)<38){
+const deckY=5.4+3.4*(1-Math.pow(clamp((posX-cx)/36,-1,1),2))+1.6;
+if(basketY<deckY&&basketY>deckY-9){
+endGame(false,'Bateu na ponte','A ponte de pedra venceu desta vez. Passe pelo aro, bem acima do arco.');return;}}}
+const ground=groundAt(posX,posZ);
+if(basketY<=ground+0.15){
+const onTarget=Math.hypot(posX-TARGET.x,posZ-TARGET.z)<TARGET.r;
+if(onTarget&&ringIdx>=RINGS.length&&velY>=-3.4){
+const mins=Math.floor(elapsed/60),secs=Math.floor(elapsed%60);
+endGame(true,'Pouso de festa!','Cesto no alvo da praça em '+mins+'min'+(secs<10?'0':'')+secs+'s, com os 5 aros atravessados. O mercado inteiro viu.');
+}else if(velY<-4.6){
+endGame(false,'Descida dura demais','O cesto bateu e tombou. Alivie com toques de W perto do chão.');
+}else if(Math.abs(posX-riverX(posZ))<22){
+endGame(false,'Banho no rio','O cesto tocou a água entre as pontes. Mantenha altitude sobre o rio.');
+}else if(onTarget&&ringIdx<RINGS.length){
+endGame(false,'Cedo demais','Você pousou na praça antes de atravessar os 5 aros. A festa espera o circuito completo.');
+}else if(onTarget){
+endGame(false,'Pouso pesado na praça','Você chegou ao alvo descendo rápido demais. Alivie com toques de W nos últimos metros.');
+}else{
+endGame(false,'Pousou fora da praça','Descida macia, mas longe do alvo. Complete os aros e pouse na praça do mercado.');
+}
+return;
+}
+for(let i=0;i<P_COUNT;i++){
+if(partKind[i]>0.5&&!keys.up&&!keys.flame){partPos[i*3+1]=-60;continue;} /* faísca só com queimador */
+partPos[i*3]+=partVel[i][0]*dt;partPos[i*3+1]+=partVel[i][1]*dt;partPos[i*3+2]+=partVel[i][2]*dt;
+const far=Math.hypot(partPos[i*3]-posX,partPos[i*3+1]-posY,partPos[i*3+2]-posZ);
+if(far>(partKind[i]>0.5?7:75)||partPos[i*3+1]<1)respawnParticle(i,false);
+}
+}
+let hudClock=0;
+function updateHud(force){
+const now=performance.now();
+if(!force&&now-hudClock<160)return;hudClock=now;
+hudRing.textContent=ringIdx+' / 5';
+hudAlt.textContent=Math.max(0,Math.round(posY-12.75-groundAt(posX,posZ)))+' m';
+hudSpeed.textContent=(velY>=0?'+':'')+velY.toFixed(1)+' m/s';
+const t=Math.max(0,Math.ceil(timeLeft));
+hudTime.textContent=Math.floor(t/60)+':'+(t%60<10?'0':'')+(t%60);
+}
+/* ---------- desenho ---------- */
+function bindMesh(buf){
+const aPos=gl.getAttribLocation(mainProg.p,'aPos'),aNorm=gl.getAttribLocation(mainProg.p,'aNorm');
+const aCol=gl.getAttribLocation(mainProg.p,'aCol'),aMat=gl.getAttribLocation(mainProg.p,'aMat');
+gl.bindBuffer(gl.ARRAY_BUFFER,buf.p);gl.enableVertexAttribArray(aPos);gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,buf.n);gl.enableVertexAttribArray(aNorm);gl.vertexAttribPointer(aNorm,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,buf.c);gl.enableVertexAttribArray(aCol);gl.vertexAttribPointer(aCol,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,buf.m);gl.enableVertexAttribArray(aMat);gl.vertexAttribPointer(aMat,1,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buf.i);
+}
+let VP=null,camPos=[0,50,190];
+function drawMesh(buf,model,alpha,tintRgb){
+gl.uniformMatrix4fv(mainProg.u.uMVP,false,mul(VP,model));
+gl.uniformMatrix4fv(mainProg.u.uModel,false,model);
+gl.uniform1f(mainProg.u.uAlpha,alpha);
+gl.uniform3fv(mainProg.u.uTint,tintRgb||[1,1,1]);
+bindMesh(buf);gl.drawElements(gl.TRIANGLES,buf.count,gl.UNSIGNED_INT,0);
+}
+const CLOUDS=[[-90,88,-160,1.3],[70,96,-90,1.0],[-40,102,30,1.5],[110,90,90,0.9],[-130,94,120,1.1],[30,108,190,1.4],[150,100,-190,1.2],[-170,90,-40,0.95]];
+function resize(){
+const dpr=Math.min(window.devicePixelRatio||1,1.75);
+canvas.width=Math.floor(innerWidth*dpr);canvas.height=Math.floor(innerHeight*dpr);
+gl.viewport(0,0,canvas.width,canvas.height);
+}
+addEventListener('resize',resize);resize();
+let lastT=performance.now();
+function frame(now){
+requestAnimationFrame(frame);
+let dt=Math.min(0.033,(now-lastT)/1000);lastT=now;
+if(document.hidden)return;
+step(dt);updateHud(false);
+const t=now/1000;
+const fx=Math.sin(yaw),fz=-Math.cos(yaw);
+const sway=Math.sin(t*0.7)*0.35;
+const drawY=posY+Math.sin(t*0.9)*0.22;
+camPos=[posX-fx*36,drawY+11.5,posZ-fz*36];
+const look=[posX+fx*20,drawY-2.5,posZ+fz*20];
+const asp=canvas.width/canvas.height;
+const fov=asp<0.8?1.18:0.92;
+VP=mul(persp(fov,asp,0.5,620),lookAt(camPos,look));
+gl.clearColor(0.98,0.80,0.60,1);
+gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+/* céu gradiente com sol, primeiro e sem escrever profundidade */
+gl.disable(gl.DEPTH_TEST);gl.depthMask(false);
+gl.useProgram(skyProg.p);
+let zx=camPos[0]-look[0],zy=camPos[1]-look[1],zz=camPos[2]-look[2];
+let l=Math.hypot(zx,zy,zz)||1;zx/=l;zy/=l;zz/=l;
+let rx=zz,rz=-zx;l=Math.hypot(rx,rz)||1;rx/=l;rz/=l;
+const fwd=[-zx,-zy,-zz],right=[rx,0,rz];
+const up=[right[1]*fwd[2]-right[2]*fwd[1],right[2]*fwd[0]-right[0]*fwd[2],right[0]*fwd[1]-right[1]*fwd[0]];
+gl.uniform3fv(skyProg.u.uFwd,fwd);gl.uniform3fv(skyProg.u.uRight,right);gl.uniform3fv(skyProg.u.uUp,up);
+gl.uniform1f(skyProg.u.uTan,Math.tan(fov/2));gl.uniform1f(skyProg.u.uAsp,asp);
+const aXY=gl.getAttribLocation(skyProg.p,'aXY');
+gl.bindBuffer(gl.ARRAY_BUFFER,skyBuf);gl.enableVertexAttribArray(aXY);
+gl.vertexAttribPointer(aXY,2,gl.FLOAT,false,0,0);
+gl.drawArrays(gl.TRIANGLES,0,3);gl.disableVertexAttribArray(aXY);
+gl.enable(gl.DEPTH_TEST);gl.depthMask(true);gl.depthFunc(gl.LEQUAL);
+gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);gl.disable(gl.BLEND);
+gl.useProgram(mainProg.p);
+gl.uniform1f(mainProg.u.uTime,t);
+gl.uniform3fv(mainProg.u.uCam,camPos);
+drawMesh(worldBuf,IDENT,1);
+for(let i=0;i<3;i++){ /* barcos subindo e descendo o rio */
+const dir=i%2?1:-1,bz=(((t*2.2*dir+i*170)%520)+520)%520-260;
+const bx=riverX(bz)+(i-1)*4.5;
+drawMesh(boatBuf,modelMat(bx,0.25+Math.sin(t*1.3+i)*0.12,bz,dir>0?Math.PI:0,Math.sin(t+i)*0.02,1,1,1),1);
+}
+for(let i=ringIdx;i<RINGS.length;i++){const r=RINGS[i];
+const next=i===ringIdx,pulse=next?1+Math.sin(t*3.2)*0.045:0.92;
+drawMesh(ringBuf,modelMat(r.x,r.y+Math.sin(t*1.1+i)*0.5,r.z,Math.sin(t*0.6+i)*0.08,0,pulse,pulse,pulse),1,
+next?[1,1,1]:[0.55,0.48,0.38]);
+}
+const balloonModel=modelMat(posX+sway*0.4,drawY,posZ,-yaw,bank+Math.sin(t*0.8)*0.02,1,1,1);
+drawMesh(balloonBuf,balloonModel,1);
+if(keys.up||keys.flame){
+const flick=0.85+Math.sin(t*31)*0.16+Math.sin(t*47)*0.1;
+const flameModel=mul(balloonModel,modelMat(0,-9.35,0,0,0,1,(keys.flame?1.5:1)*flick,1));
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+drawMesh(flameBuf,flameModel,0.92);
+gl.depthMask(true);gl.disable(gl.BLEND);
+}
+/* sombra de contato no chão/rio, some com a altitude */
+const ground=groundAt(posX,posZ),alt=posY-12.75-ground;
+const shScale=clamp(9-alt*0.05,3.5,9);
+gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+drawMesh(shadowBuf,modelMat(posX+alt*0.85,ground+0.32,posZ+alt*0.54,0,0,shScale,1,shScale*0.82),
+clamp(0.42-alt*0.006,0.10,0.42),[0.25,0.2,0.18]);
+for(const c of CLOUDS){
+const cx=((c[0]+t*1.1+260)%520)-260;
+drawMesh(cloudBuf,modelMat(cx,c[1],c[2],0,0,c[3],c[3],c[3]),0.82);
+}
+/* partículas: no máximo 4px, alpha baixo */
+gl.useProgram(partProg.p);
+gl.uniformMatrix4fv(partProg.u.uVP,false,VP);
+gl.uniform1f(partProg.u.uPx,canvas.height*0.055);
+gl.bindBuffer(gl.ARRAY_BUFFER,partPosBuf);
+gl.bufferData(gl.ARRAY_BUFFER,partPos,gl.DYNAMIC_DRAW);
+const aPos=gl.getAttribLocation(partProg.p,'aPos'),aKind=gl.getAttribLocation(partProg.p,'aKind');
+gl.enableVertexAttribArray(aPos);gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,0,0);
+gl.bindBuffer(gl.ARRAY_BUFFER,partKindBuf);
+gl.enableVertexAttribArray(aKind);gl.vertexAttribPointer(aKind,1,gl.FLOAT,false,0,0);
+gl.drawArrays(gl.POINTS,0,P_COUNT);
+gl.disableVertexAttribArray(aPos);gl.disableVertexAttribArray(aKind);
+for(let i=0;i<4;i++)gl.disableVertexAttribArray(i); /* nenhum estado vaza p/ o próximo frame */
+gl.depthMask(true);gl.disable(gl.BLEND);
+}
+/* ---------- entrada ---------- */
+const KEYMAP={KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right',
+KeyW:'up',ArrowUp:'up',KeyS:'down',ArrowDown:'down',Space:'flame'};
+addEventListener('keydown',e=>{
+if(e.code==='KeyR'||e.code==='Enter'){reset();return;}
+const k=KEYMAP[e.code];if(k){keys[k]=true;e.preventDefault();}
+});
+addEventListener('keyup',e=>{const k=KEYMAP[e.code];if(k){keys[k]=false;e.preventDefault();}});
+addEventListener('blur',()=>{for(const k in keys)keys[k]=false;});
+document.querySelectorAll('#touch button').forEach(btn=>{
+const k=btn.getAttribute('data-k');
+const on=e=>{keys[k]=true;e.preventDefault();};
+const off=e=>{keys[k]=false;e.preventDefault();};
+btn.addEventListener('pointerdown',on);
+btn.addEventListener('pointerup',off);
+btn.addEventListener('pointerleave',off);
+btn.addEventListener('pointercancel',off);
+});
+$('restartBtn').addEventListener('click',reset);
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

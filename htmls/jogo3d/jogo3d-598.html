@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Lontra do Rio — Descida das Cachoeiras</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#79b8c9;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.panel{background:#123c33;border:3px solid #f2b544;border-radius:16px;padding:10px 14px;box-shadow:0 4px 0 rgba(0,0,0,.35)}
+#hud{position:fixed;top:14px;left:14px;z-index:5;min-width:196px}
+#hud h1{font-size:17px;color:#ffd97a;letter-spacing:.2px;margin-bottom:6px}
+#hud p{font-size:14px;line-height:1.55;font-weight:600}
+#hud b{color:#8fe3c0}
+#goal{position:fixed;top:14px;right:14px;z-index:5;max-width:230px;font-size:13px;line-height:1.5;font-weight:600}
+#goal b{color:#ffd97a}
+#msg{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:6;text-align:center;max-width:min(440px,92vw)}
+#msgText{font-size:16px;font-weight:700;line-height:1.45}
+#restartBtn{margin-top:9px;background:#f2b544;color:#123c33;border:0;border-radius:12px;padding:9px 18px;font-size:15px;font-weight:800;cursor:pointer}
+#restartBtn:active{transform:translateY(2px)}
+.hidden{display:none!important}
+#touch{position:fixed;left:0;right:0;bottom:14px;z-index:5;display:none;justify-content:space-between;padding:0 14px;pointer-events:none}
+@media (pointer:coarse){#touch{display:flex}}
+.tgroup{display:flex;gap:10px;pointer-events:auto}
+.tbtn{width:62px;height:62px;border-radius:16px;border:3px solid #f2b544;background:#123c33;color:#fff;font-size:13px;font-weight:800;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none}
+.tbtn:active{background:#1d5c4e}
+@media (max-width:1150px){
+ #goal{display:none}
+ #msg{top:152px}
+}
+@media (max-width:760px){
+ #hud{min-width:158px;padding:8px 11px}
+ #hud h1{font-size:15px}
+ #hud p{font-size:12.5px}
+ #msg{top:148px}
+ .tbtn{width:56px;height:56px}
+}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="hud" class="panel">
+ <h1>🦦 Lontra do Rio</h1>
+ <p>Peixes: <b id="hudFish">0/14</b> &nbsp; Vidas: <b id="hudHearts">♥♥♥</b></p>
+ <p>Velocidade: <b id="hudSpeed">0 km/h</b></p>
+ <p>Faltam: <b id="hudDist">566 m</b> &nbsp; Tempo: <b id="hudTime">65s</b></p>
+</div>
+<div id="goal" class="panel"><b>Objetivo:</b> desce o rio, escorrega nos barrancos, salta as 3 cachoeiras e pega peixes até o lago. A/D ou ←/→ vira, W rema, S freia, espaço salta, R reinicia. Não bate nos barrancos!</div>
+<div id="msg" class="panel"><div id="msgText">Escorrega, lontra! Pega os peixes dourados e chega ao lago.</div><button id="restartBtn" class="hidden">Descer de novo (R)</button></div>
+<div id="touch">
+ <div class="tgroup"><button class="tbtn" id="btnLeft">◀<br>ESQ</button><button class="tbtn" id="btnRight">▶<br>DIR</button></div>
+ <div class="tgroup"><button class="tbtn" id="btnBrake">FREIA</button><button class="tbtn" id="btnJump">SALTA</button><button class="tbtn" id="btnBoost">REMA</button></div>
+</div>
+<script>
+"use strict";
+/* ============ FÍSICA PURA (testável sem DOM) ============ */
+//PHYSICS_START
+var START_Z=6,FINISH_Z=-560,TIME_LIMIT=65;
+var DROPS=[-130,-275,-420];
+function clamp(v,a,b){return v<a?a:(v>b?b:v)}
+function smoothstep(a,b,x){var t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t)}
+function riverCenter(z){return Math.sin(z*0.016)*10+Math.sin(z*0.005+1.3)*6}
+function waterY(z){
+ var y=z*0.04;
+ for(var i=0;i<DROPS.length;i++)y-=2.6/(1+Math.exp((z-DROPS[i])/3));
+ return y;
+}
+function newPlayer(){
+ return{x:riverCenter(START_Z),y:waterY(START_Z)+0.38,z:START_Z,vx:0,vy:0,speed:10,air:false,hearts:3,hitCd:0,landed:0,scrape:0};
+}
+function stepPlayer(s,inp,dt){
+ var steer=(inp.right?1:0)-(inp.left?1:0); /* D soma em vx: +X é a direita com a câmera atrás olhando -Z */
+ s.vx+=steer*24*dt;
+ s.vx*=Math.exp(-3.0*dt); /* vx terminal ~8: vira forte sem atravessar o rio num toque */
+ var target=inp.boost?21.5:(inp.brake?4.5:9.8); /* neutro é só a correnteza: sem remar não vence */
+ if(s.air)target=Math.max(target,s.speed);
+ s.speed+=(target-s.speed)*Math.min(1,1.7*dt);
+ s.x+=s.vx*dt;
+ s.z-=s.speed*dt;
+ var c=riverCenter(s.z),off=s.x-c,limit=6.4+lakeW(s.z)*3.5;
+ s.hitCd=Math.max(0,s.hitCd-dt);
+ if(Math.abs(off)>limit){
+   var into=s.vx*Math.sign(off); /* velocidade contra o barranco */
+   if(into>6.5&&s.hitCd<=0){s.hearts--;s.hitCd=1.2;s.landed=2;}
+   s.x=c+Math.sign(off)*limit;
+   if(into>0.5)s.vx=-Math.sign(off)*Math.min(into*0.35,2.5); /* rebote uma vez, sem esmagar por frame */
+   s.speed+=(4.5-s.speed)*Math.min(1,3.0*dt); /* lama do barranco segura a lontra: raspar não guia até a meta */
+   s.scrape+=dt; /* raspar sem parar machuca: segurar W sem virar perde as 3 vidas no barranco */
+   if(s.scrape>1.6&&s.hitCd<=0){s.hearts--;s.hitCd=1.2;s.landed=2;s.scrape=0;}
+ }else s.scrape=Math.max(0,s.scrape-2*dt);
+ var ground=waterY(s.z)+0.38;
+ if(inp.jump&&!s.air){s.vy=7.6;s.air=true;}
+ if(s.air||s.y>ground+0.03){
+   s.air=true;s.vy-=19*dt;s.y+=s.vy*dt;
+   if(s.y<=ground){s.y=ground;if(s.vy<-5)s.landed=1;s.vy=0;s.air=false;}
+ }else{s.y=ground;s.vy=0;s.air=false;}
+ return s;
+}
+//PHYSICS_END
+
+/* ============ RUÍDO / TERRENO ============ */
+function hash2(x,z){var n=((x|0)*374761393+(z|0)*668265263)|0;n=((n^(n>>13))*1274126177)|0;return ((n^(n>>16))>>>0)/4294967295} /* hash inteiro: construir o terreno sem travar o 1o frame */
+function vnoise(x,z){
+ var xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+ var u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+ return hash2(xi,zi)*(1-u)*(1-v)+hash2(xi+1,zi)*u*(1-v)+hash2(xi,zi+1)*(1-u)*v+hash2(xi+1,zi+1)*u*v;
+}
+function fbm(x,z){
+ var a=0.5,f=1,sum=0,norm=0;
+ for(var i=0;i<5;i++){sum+=a*vnoise(x*f,z*f);norm+=a;a*=0.5;f*=2.03;}
+ return sum/norm;
+}
+function lakeW(z){return smoothstep(555,625,-z)} /* lago alarga depois da linha de chegada */
+function halfWidth(z){return 6.5+lakeW(z)*17}
+function terrainH(x,z){
+ var c=riverCenter(z),d=Math.abs(x-c),wy=waterY(z),hw=halfWidth(z);
+ var bank=smoothstep(hw-2.5,hw+13,d); /* margem cruza o nível da água a ~7,2 do eixo, colada no limite 6,4+corpo */
+ var hills=fbm(x*0.02+7,z*0.02-3);
+ var ridge=Math.pow(Math.max(0,d-30)/75,2)*58;
+ var erode=fbm(x*0.055,z*0.055);
+ var h=wy-1.5+bank*(7.5+hills*6+erode*2)+bank*(erode-0.5)*3.2+ridge*(0.7+hills*0.6);
+ h+=smoothstep(655,715,-z)*5; /* margem do lago fecha ao fundo, sem void depois da meta */
+ return h;
+}
+function terrainColor(x,z,h,slopeIn){
+ var c=riverCenter(z),d=Math.abs(x-c),wy=waterY(z),hw=halfWidth(z);
+ var slope=slopeIn!==undefined?slopeIn:Math.abs(terrainH(x+1.6,z)-h)+Math.abs(terrainH(x,z+1.6)-h);
+ var n=fbm(x*0.08+20,z*0.08),n2=fbm(x*0.015-9,z*0.015+4);
+ var r,g,b;
+ if(h<wy+0.55){r=0.76;g=0.66;b=0.45;}                       /* areia molhada */
+ else if(d<hw+3.4&&n>0.42){r=0.55;g=0.36;b=0.22;}            /* barranco de lama escorregadio */
+ else if(slope>1.15||h>wy+34){var t=clamp((h-wy-30)/26,0,1);r=0.42+t*0.5;g=0.40+t*0.52;b=0.42+t*0.56;} /* rocha -> neve */
+ else if(n2>0.58){r=0.10;g=0.30;b=0.16;}                     /* mata fechada */
+ else{r=0.22+n*0.16;g=0.48+n*0.18;b=0.20;}                   /* grama */
+ var v=0.92+n*0.16;
+ return[r*v,g*v,b*v];
+}
+
+/* ============ MATRIZES ============ */
+function perspective(fov,asp,near,far){
+ var f=1/Math.tan(fov/2),o=new Float32Array(16);
+ o[0]=f/asp;o[5]=f;o[10]=(far+near)/(near-far);o[11]=-1;o[14]=2*far*near/(near-far);
+ return o;
+}
+function lookAt(e,c,up){
+ var zx=e[0]-c[0],zy=e[1]-c[1],zz=e[2]-c[2],zl=Math.hypot(zx,zy,zz);zx/=zl;zy/=zl;zz/=zl;
+ var xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx,xl=Math.hypot(xx,xy,xz)||1;xx/=xl;xy/=xl;xz/=xl;
+ var yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+ var o=new Float32Array(16);
+ o[0]=xx;o[1]=yx;o[2]=zx;o[4]=xy;o[5]=yy;o[6]=zy;o[8]=xz;o[9]=yz;o[10]=zz;
+ o[12]=-(xx*e[0]+xy*e[1]+xz*e[2]);o[13]=-(yx*e[0]+yy*e[1]+yz*e[2]);o[14]=-(zx*e[0]+zy*e[1]+zz*e[2]);o[15]=1;
+ return o;
+}
+function mul(a,b){
+ var o=new Float32Array(16);
+ for(var c=0;c<4;c++)for(var r=0;r<4;r++){
+   var s=0;for(var k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];
+   o[c*4+r]=s;
+ }
+ return o;
+}
+function modelMat(px,py,pz,rx,ry,rz,sx,sy,sz){
+ var cx=Math.cos(rx),sx2=Math.sin(rx),cy=Math.cos(ry),sy2=Math.sin(ry),cz=Math.cos(rz),sz2=Math.sin(rz);
+ var Rx=new Float32Array([1,0,0,0, 0,cx,sx2,0, 0,-sx2,cx,0, 0,0,0,1]);
+ var Ry=new Float32Array([cy,0,-sy2,0, 0,1,0,0, sy2,0,cy,0, 0,0,0,1]);
+ var Rz=new Float32Array([cz,sz2,0,0, -sz2,cz,0,0, 0,0,1,0, 0,0,0,1]);
+ var S=new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,sz,0, 0,0,0,1]);
+ var T=new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, px,py,pz,1]);
+ return mul(T,mul(Ry,mul(Rx,mul(Rz,S))));
+}
+
+/* ============ CONSTRUTOR DE MALHA ============ */
+function Mesh(){this.pos=[];this.nor=[];this.col=[];this.idx=[];}
+Mesh.prototype.vert=function(p,n,c){this.pos.push(p[0],p[1],p[2]);this.nor.push(n[0],n[1],n[2]);this.col.push(c[0],c[1],c[2]);return this.pos.length/3-1;};
+Mesh.prototype.tri=function(a,b,c){this.idx.push(a,b,c);};
+function rotPt(p,rx,ry,rz){
+ var x=p[0],y=p[1],z=p[2],t;
+ t=y*Math.cos(rx)-z*Math.sin(rx);z=y*Math.sin(rx)+z*Math.cos(rx);y=t;
+ t=x*Math.cos(ry)+z*Math.sin(ry);z=-x*Math.sin(ry)+z*Math.cos(ry);x=t;
+ t=x*Math.cos(rz)-y*Math.sin(rz);y=x*Math.sin(rz)+y*Math.cos(rz);x=t;
+ return[x,y,z];
+}
+Mesh.prototype.ellipsoid=function(cx,cy,cz,rx,ry,rz,color,seg,rot){
+ seg=seg||14;rot=rot||[0,0,0];
+ var base=this.pos.length/3,rings=Math.max(4,Math.round(seg*0.7));
+ for(var i=0;i<=rings;i++){
+   var phi=i/rings*Math.PI,sp=Math.sin(phi),cp=Math.cos(phi);
+   for(var j=0;j<=seg;j++){
+     var th=j/seg*Math.PI*2,st=Math.sin(th),ct=Math.cos(th);
+     var p=[rx*sp*ct,ry*cp,rz*sp*st];
+     var n=[sp*ct/Math.max(rx,0.01),cp/Math.max(ry,0.01),sp*st/Math.max(rz,0.01)];
+     var nl=Math.hypot(n[0],n[1],n[2]);n=[n[0]/nl,n[1]/nl,n[2]/nl];
+     var shade=0.92+0.08*cp;
+     this.vert(rotPt(p,rot[0],rot[1],rot[2]).map(function(v,k){return v+[cx,cy,cz][k]}),
+               rotPt(n,rot[0],rot[1],rot[2]),
+               [color[0]*shade,color[1]*shade,color[2]*shade]);
+   }
+ }
+ for(var i2=0;i2<rings;i2++)for(var j2=0;j2<seg;j2++){
+   var a=base+i2*(seg+1)+j2,b=a+seg+1;
+   this.tri(a,a+1,b);this.tri(b,a+1,b+1);
+ }
+};
+Mesh.prototype.box=function(cx,cy,cz,sx,sy,sz,color,rot){
+ rot=rot||[0,0,0];
+ var hx=sx/2,hy=sy/2,hz=sz/2;
+ var faces=[
+  [[0,0,1],[-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz]],
+  [[0,0,-1],[hx,-hy,-hz],[-hx,-hy,-hz],[-hx,hy,-hz],[hx,hy,-hz]],
+  [[1,0,0],[hx,-hy,hz],[hx,-hy,-hz],[hx,hy,-hz],[hx,hy,hz]],
+  [[-1,0,0],[-hx,-hy,-hz],[-hx,-hy,hz],[-hx,hy,hz],[-hx,hy,-hz]],
+  [[0,1,0],[-hx,hy,hz],[hx,hy,hz],[hx,hy,-hz],[-hx,hy,-hz]],
+  [[0,-1,0],[-hx,-hy,-hz],[hx,-hy,-hz],[hx,-hy,hz],[-hx,-hy,hz]]
+ ];
+ for(var f=0;f<6;f++){
+   var n=rotPt(faces[f][0],rot[0],rot[1],rot[2]),ids=[];
+   for(var k=1;k<5;k++){
+     var p=rotPt(faces[f][k],rot[0],rot[1],rot[2]);
+     ids.push(this.vert([p[0]+cx,p[1]+cy,p[2]+cz],n,color));
+   }
+   this.tri(ids[0],ids[1],ids[2]);this.tri(ids[0],ids[2],ids[3]);
+ }
+};
+Mesh.prototype.cylinder=function(cx,cy,cz,rBot,rTop,h,color,seg,lean){
+ seg=seg||10;lean=lean||0;
+ var base=this.pos.length/3;
+ for(var i=0;i<=1;i++){
+   var r=i?rTop:rBot,y=cy+(i?h/2:-h/2),xo=lean*i;
+   for(var j=0;j<=seg;j++){
+     var th=j/seg*Math.PI*2,ct=Math.cos(th),st=Math.sin(th);
+     this.vert([cx+xo+r*ct,y,cz+r*st],[ct,0.15,st],color);
+   }
+ }
+ for(var j2=0;j2<seg;j2++){
+   var a=base+j2,b=a+seg+1;
+   this.tri(a,b,a+1);this.tri(a+1,b,b+1);
+ }
+ var topC=this.vert([cx+lean,cy+h/2,cz],[0,1,0],color);
+ for(var j3=0;j3<seg;j3++)this.tri(base+seg+1+j3,topC,base+seg+2+j3);
+};
+Mesh.prototype.cone=function(cx,cy,cz,r,h,color,seg){this.cylinder(cx,cy,cz,r,0.02,h,color,seg||10,0);};
+Mesh.prototype.disc=function(cx,cy,cz,r,color,seg){
+ seg=seg||16;
+ var c=this.vert([cx,cy,cz],[0,1,0],color),ring=[];
+ for(var j=0;j<=seg;j++){
+   var th=j/seg*Math.PI*2;
+   ring.push(this.vert([cx+r*Math.cos(th),cy,cz+r*Math.sin(th)],[0,1,0],color));
+ }
+ for(var k=0;k<seg;k++)this.tri(c,ring[k+1],ring[k]);
+};
+Mesh.prototype.quad=function(p1,p2,p3,p4,color){
+ var ux=p2[0]-p1[0],uy=p2[1]-p1[1],uz=p2[2]-p1[2];
+ var vx=p4[0]-p1[0],vy=p4[1]-p1[1],vz=p4[2]-p1[2];
+ var nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,nl=Math.hypot(nx,ny,nz)||1;
+ var n=[nx/nl,ny/nl,nz/nl];
+ var a=this.vert(p1,n,color),b=this.vert(p2,n,color),c=this.vert(p3,n,color),d=this.vert(p4,n,color);
+ this.tri(a,b,c);this.tri(a,c,d);
+};
+
+/* ============ WEBGL / SHADERS ============ */
+var canvas=document.getElementById("glcanvas");
+var gl=canvas.getContext("webgl",{antialias:true});
+if(!gl){document.getElementById("msgText").textContent="WebGL não disponível neste navegador.";throw new Error("no webgl");}
+var instExt=gl.getExtension("ANGLE_instanced_arrays");
+var SUN=[-0.40,0.30,-0.87]; /* ~17 graus: disco visível à frente-esquerda, sombra longa */
+var FOG=[0.86,0.72,0.55]; /* névoa na cor do horizonte quente do céu */
+
+function makeProgram(vs,fs){
+ function sh(type,src){var s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+   if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+ var p=gl.createProgram();
+ gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+ gl.linkProgram(p);
+ if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+ var loc={prog:p};
+ var na=gl.getProgramParameter(p,gl.ACTIVE_ATTRIBUTES);
+ for(var i=0;i<na;i++){var ai=gl.getActiveAttrib(p,i);loc[ai.name]=gl.getAttribLocation(p,ai.name);}
+ var nu=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);
+ for(var j=0;j<nu;j++){var ui=gl.getActiveUniform(p,j);loc[ui.name]=gl.getUniformLocation(p,ui.name);}
+ return loc;
+}
+var PREC="precision highp float;\n";
+var mainProg=makeProgram(
+ "attribute vec3 aPos;attribute vec3 aNor;attribute vec3 aCol;"+
+ "attribute vec4 iPos;attribute vec3 iRot;"+
+ "uniform mat4 uMVP;uniform mat4 uModel;uniform float uInst;uniform float uTime;uniform float uSway;"+
+ "varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;varying float vTint;"+
+ "void main(){vec3 p=aPos;vec3 n=aNor;vTint=1.0;"+
+ "if(uInst>0.5){float c=cos(iRot.x),s=sin(iRot.x);"+
+ "p=vec3(p.x*c+p.z*s,p.y,-p.x*s+p.z*c)*iPos.w;"+
+ "n=vec3(n.x*c+n.z*s,n.y,-n.x*s+n.z*c);"+
+ "float sway=sin(uTime*1.7+iPos.x*0.35+iPos.z*0.22)*uSway*max(p.y,0.0);"+
+ "p.x+=sway;p.z+=sway*0.6;p+=iPos.xyz;vTint=iRot.y;}"+
+ "vec4 wp=uModel*vec4(p,1.0);vWorld=wp.xyz;"+
+ "vNor=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*n);"+
+ "vCol=aCol;gl_Position=uMVP*wp;}",
+ PREC+
+ "uniform vec3 uCam;uniform vec3 uSun;uniform vec3 uFog;uniform float uAlpha;uniform float uTime;"+
+ "varying vec3 vCol;varying vec3 vNor;varying vec3 vWorld;varying float vTint;"+
+ "float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}"+
+ "vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}"+
+ "void main(){vec3 N=normalize(vNor);if(!gl_FrontFacing)N=-N;"+
+ "vec3 L=normalize(uSun);vec3 V=normalize(uCam-vWorld);"+
+ "float diff=max(dot(N,L),0.0);"+
+ "float hemi=0.5+0.5*N.y;"+
+ "float spec=pow(max(dot(reflect(-L,N),V),0.0),42.0)*0.35;"+
+ "float grain=0.9+0.2*hash(floor(vWorld.xz*3.0)+floor(vWorld.yy*3.0));"+
+ "vec3 base=vCol*vTint*grain;"+
+ "vec3 col=base*(0.36+0.34*hemi)+base*diff*vec3(1.08,0.94,0.76)+spec*vec3(1.0,0.92,0.78);"+
+ "float dist=length(uCam-vWorld);"+
+ "float fogF=1.0-exp(-dist*0.0042);"+
+ "col=mix(col,uFog,clamp(fogF,0.0,1.0));"+
+ "col=aces(col*1.25);col=pow(col,vec3(0.88));"+
+ "gl_FragColor=vec4(col,uAlpha);}"
+);
+var waterProg=makeProgram(
+ "attribute vec3 aPos;attribute float aFoam;"+
+ "uniform mat4 uMVP;uniform float uTime;"+
+ "varying vec3 vWorld;varying float vFoam;"+
+ "void main(){vec3 p=aPos;"+
+ "p.y+=sin(p.x*1.4+uTime*2.2)*0.05+cos(p.z*0.9-uTime*1.7)*0.05;"+
+ "vWorld=p;vFoam=aFoam;gl_Position=uMVP*vec4(p,1.0);}",
+ PREC+
+ "uniform vec3 uCam;uniform vec3 uSun;uniform vec3 uFog;uniform float uTime;"+
+ "varying vec3 vWorld;varying float vFoam;"+
+ "float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}"+
+ "float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);"+
+ "return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}"+
+ "vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}"+
+ "void main(){vec2 flow=vec2(vWorld.x*0.7,vWorld.z*0.7+uTime*1.9);"+
+ "float n1=noise(flow*1.6),n2=noise(flow*3.7+4.7);"+
+ "vec3 N=normalize(vec3((n1-0.5)*0.55,1.0,(n2-0.5)*0.55));"+
+ "vec3 V=normalize(uCam-vWorld);vec3 L=normalize(uSun);"+
+ "float fres=pow(1.0-max(dot(N,V),0.0),3.0);"+
+ "vec3 deep=vec3(0.03,0.30,0.38),shallow=vec3(0.16,0.62,0.62),sky=vec3(0.55,0.78,0.88);"+
+ "vec3 col=mix(deep,shallow,n1*0.7);col=mix(col,sky,0.18+fres*0.62);"+
+ "col+=pow(max(dot(reflect(-L,N),V),0.0),90.0)*vec3(1.0,0.9,0.7)*1.2;"+
+ "float foam=smoothstep(0.62,0.92,vFoam+(n2-0.5)*0.55);"+
+ "foam+=smoothstep(0.86,0.98,noise(vec2(vWorld.x*2.4,vWorld.z*1.1+uTime*3.2)))*0.35;"+
+ "col=mix(col,vec3(0.96,0.99,1.0),clamp(foam,0.0,1.0));"+
+ "float dist=length(uCam-vWorld);"+
+ "col=mix(col,uFog,clamp(1.0-exp(-dist*0.0042),0.0,1.0));"+
+ "col=aces(col*1.25);col=pow(col,vec3(0.88));"+
+ "gl_FragColor=vec4(col,0.94);}"
+);
+var skyProg=makeProgram(
+ "attribute vec3 aPos;uniform mat4 uMVP;uniform vec3 uCam;varying vec3 vDir;"+
+ "void main(){vDir=aPos;vec4 p=uMVP*vec4(aPos+uCam,1.0);gl_Position=p.xyww;}",
+ PREC+
+ "uniform vec3 uSun;varying vec3 vDir;"+
+ "vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}"+
+ "void main(){vec3 d=normalize(vDir);float h=clamp(d.y,-0.08,1.0);"+
+ "vec3 horizon=vec3(0.98,0.82,0.60),mid=vec3(0.55,0.76,0.86),zen=vec3(0.20,0.46,0.72);"+
+ "vec3 col=mix(horizon,mid,smoothstep(0.0,0.18,h));col=mix(col,zen,smoothstep(0.15,0.75,h));"+
+ "float s=max(dot(d,normalize(uSun)),0.0);"+
+ "col+=vec3(1.0,0.85,0.55)*pow(s,220.0)*2.4+vec3(1.0,0.72,0.42)*pow(s,8.0)*0.28;"+
+ "col=aces(col*1.15);col=pow(col,vec3(0.9));gl_FragColor=vec4(col,1.0);}"
+);
+var partProg=makeProgram(
+ "attribute vec3 aPos;attribute float aLife;uniform mat4 uMVP;varying float vLife;"+
+ "void main(){vLife=aLife;vec4 mv=uMVP*vec4(aPos,1.0);"+
+ "gl_PointSize=clamp(90.0/max(mv.w,1.0),1.0,4.0);gl_Position=mv;}",
+ PREC+"varying float vLife;"+
+ "void main(){vec2 d=gl_PointCoord-0.5;if(dot(d,d)>0.25)discard;"+
+ "gl_FragColor=vec4(0.95,0.99,1.0,clamp(vLife,0.0,1.0)*0.9);}"
+);
+
+function upload(mesh){
+ function buf(data){var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+   gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);return b;}
+ var ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);
+ gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(mesh.idx),gl.STATIC_DRAW);
+ return{pos:buf(mesh.pos),nor:buf(mesh.nor),col:buf(mesh.col),idx:ib,count:mesh.idx.length};
+}
+var IDENT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+function bindMain(prog){
+ gl.useProgram(prog.prog);
+ gl.uniform3fv(prog.uSun,SUN);gl.uniform3fv(prog.uFog,FOG);
+}
+function drawMesh(up,vp,model,alpha,cam,time,sway){
+ var p=mainProg;bindMain(p);
+ gl.uniformMatrix4fv(p.uMVP,false,mul(vp,model));
+ gl.uniformMatrix4fv(p.uModel,false,model);
+ gl.uniform3fv(p.uCam,cam);gl.uniform1f(p.uAlpha,alpha);
+ gl.uniform1f(p.uTime,time);gl.uniform1f(p.uSway,sway||0);gl.uniform1f(p.uInst,0);
+ function attr(loc,buf,size){gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);}
+ attr(p.aPos,up.pos,3);attr(p.aNor,up.nor,3);attr(p.aCol,up.col,3);
+ gl.disableVertexAttribArray(p.iPos);gl.disableVertexAttribArray(p.iRot);
+ gl.vertexAttrib4f(p.iPos,0,0,0,1);gl.vertexAttrib3f(p.iRot,0,1,0);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,up.idx);
+ gl.drawElements(gl.TRIANGLES,up.count,gl.UNSIGNED_SHORT,0);
+}
+function drawInstanced(up,instances,vp,cam,time,sway){
+ var p=mainProg;bindMain(p);
+ gl.uniformMatrix4fv(p.uMVP,false,vp);
+ gl.uniformMatrix4fv(p.uModel,false,IDENT);
+ gl.uniform3fv(p.uCam,cam);gl.uniform1f(p.uAlpha,1);
+ gl.uniform1f(p.uTime,time);gl.uniform1f(p.uSway,sway||0);gl.uniform1f(p.uInst,1);
+ function attr(loc,buf,size){gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);}
+ attr(p.aPos,up.pos,3);attr(p.aNor,up.nor,3);attr(p.aCol,up.col,3);
+ attr(p.iPos,instances.posBuf,4);attr(p.iRot,instances.rotBuf,3);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,up.idx);
+ if(instExt){
+   instExt.vertexAttribDivisorANGLE(p.iPos,1);
+   instExt.vertexAttribDivisorANGLE(p.iRot,1);
+   instExt.drawElementsInstancedANGLE(gl.TRIANGLES,up.count,gl.UNSIGNED_SHORT,0,instances.count);
+   instExt.vertexAttribDivisorANGLE(p.iPos,0);
+   instExt.vertexAttribDivisorANGLE(p.iRot,0);
+ }else{
+   /* reserva sem extensão: desenha as primeiras 220 uma a uma via atributo genérico */
+   gl.disableVertexAttribArray(p.iPos);gl.disableVertexAttribArray(p.iRot);
+   var n=Math.min(220,instances.count);
+   for(var i=0;i<n;i++){
+     gl.vertexAttrib4f(p.iPos,instances.posArr[i*4],instances.posArr[i*4+1],instances.posArr[i*4+2],instances.posArr[i*4+3]);
+     gl.vertexAttrib3f(p.iRot,instances.rotArr[i*3],instances.rotArr[i*3+1],0);
+     gl.drawElements(gl.TRIANGLES,up.count,gl.UNSIGNED_SHORT,0);
+   }
+ }
+}
+function makeInstances(list){
+ var posArr=new Float32Array(list.length*4),rotArr=new Float32Array(list.length*3);
+ list.forEach(function(it,i){
+   posArr.set([it[0],it[1],it[2],it[3]],i*4);
+   rotArr.set([it[4],it[5],0],i*3);
+ });
+ function buf(a){var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,a,gl.STATIC_DRAW);return b;}
+ return{posBuf:buf(posArr),rotBuf:buf(rotArr),posArr:posArr,rotArr:rotArr,count:list.length};
+}
+
+/* ============ CENÁRIO ============ */
+var rngState=987654321;
+function rnd(){rngState=(rngState*1103515245+12345)%2147483648;return rngState/2147483648;}
+
+var terrainChunks=[];
+(function buildTerrain(){
+ var NX=160,NZ=372,X0=-140,X1=140,Z0=42,Z1=-726,CH=4;
+ var dxg=(X1-X0)/NX,dzg=(Z0-Z1)/NZ,H=[];
+ for(var gz0=0;gz0<=NZ;gz0++){H.push([]);for(var gx0=0;gx0<=NX;gx0++)
+   H[gz0].push(terrainH(X0+dxg*gx0,Z0-dzg*gz0));}
+ for(var ch=0;ch<CH;ch++){
+   var m=new Mesh(),rows=Math.floor(NZ/CH);
+   for(var iz=0;iz<=rows;iz++){
+     var gz=ch*rows+iz,z=Z0+(Z1-Z0)*gz/NZ;
+     for(var ix=0;ix<=NX;ix++){
+       var x=X0+(X1-X0)*ix/NX,h=H[gz][ix];
+       var dx=(H[gz][Math.min(ix+1,NX)]-H[gz][Math.max(ix-1,0)])/(2*dxg);
+       var dz=(H[Math.max(gz-1,0)][ix]-H[Math.min(gz+1,NZ)][ix])/(2*dzg);
+       var n=[-dx,1,-dz],nl=Math.hypot(n[0],n[1],n[2]);
+       m.vert([x,h,z],[n[0]/nl,n[1]/nl,n[2]/nl],terrainColor(x,z,h,Math.abs(dx)+Math.abs(dz)));
+     }
+   }
+   for(var iz2=0;iz2<rows;iz2++)for(var ix2=0;ix2<NX;ix2++){
+     var a=iz2*(NX+1)+ix2,b=a+NX+1;
+     m.tri(a,a+1,b);m.tri(a+1,b+1,b);
+   }
+   terrainChunks.push(upload(m));
+ }
+})();
+
+var waterMesh=(function buildWater(){
+ var pos=[],foam=[],idx=[],SEG=380,ACROSS=8;
+ for(var i=0;i<=SEG;i++){
+   var z=40-(40+720)*i/SEG,c=riverCenter(z),hw=halfWidth(z)+1.3,y=waterY(z)+0.02;
+   var nearDrop=0;
+   DROPS.forEach(function(d){nearDrop=Math.max(nearDrop,Math.exp(-Math.abs(z-d+7)/7));});
+   for(var j=0;j<=ACROSS;j++){
+     var t=j/ACROSS*2-1;
+     pos.push(c+t*hw,y-Math.abs(t)*0.12,z);
+     foam.push(clamp(Math.pow(Math.abs(t),3)*0.85+nearDrop*0.9,0,1));
+   }
+ }
+ for(var i2=0;i2<SEG;i2++)for(var j2=0;j2<ACROSS;j2++){
+   var a=i2*(ACROSS+1)+j2,b=a+ACROSS+1;
+   idx.push(a,a+1,b,b,a+1,b+1);
+ }
+ /* lençóis das cachoeiras: faixa curva caindo no poço de espuma */
+ DROPS.forEach(function(d){
+   var base=pos.length/3,STEPS=7,AC=10;
+   for(var s=0;s<=STEPS;s++){
+     var t=s/STEPS,z=d+3.2-t*7.5,y=waterY(d+4)+0.05-t*t*2.45;
+     var c=riverCenter(z);
+     for(var j=0;j<=AC;j++){
+       var u=j/AC*2-1;
+       pos.push(c+u*6.9,y,z+Math.abs(u)*0.8);
+       foam.push(1);
+     }
+   }
+   for(var s2=0;s2<STEPS;s2++)for(var j2=0;j2<AC;j2++){
+     var a=base+s2*(AC+1)+j2,b=a+AC+1;
+     idx.push(a,b,a+1,b,b+1,a+1);
+   }
+ });
+ function buf(data,type){var b=gl.createBuffer();gl.bindBuffer(type,b);
+   gl.bufferData(type,type===gl.ELEMENT_ARRAY_BUFFER?new Uint16Array(data):new Float32Array(data),gl.STATIC_DRAW);return b;}
+ return{pos:buf(pos,gl.ARRAY_BUFFER),foam:buf(foam,gl.ARRAY_BUFFER),idx:buf(idx,gl.ELEMENT_ARRAY_BUFFER),count:idx.length};
+})();
+
+var skyMesh=(function(){
+ var m=new Mesh();m.ellipsoid(0,0,0,10,10,10,[1,1,1],24);
+ return upload(m);
+})();
+
+/* árvores, grama, rochas, flores, juncos, nuvens — tudo fora da rota */
+function scatter(count,minD,maxD,zMin,zMax,sMin,sMax,yOff,minRelY){
+ var list=[],guard=0;
+ while(list.length<count&&guard<count*40){
+   guard++;
+   var z=zMin+rnd()*(zMax-zMin),side=rnd()<0.5?-1:1;
+   var d=minD+rnd()*(maxD-minD),x=riverCenter(z)+side*d;
+   if(Math.abs(x)>134)continue;
+   var y=terrainH(x,z);
+   if(y<waterY(z)+(minRelY===undefined?0.25:minRelY))continue;
+   list.push([x,y+(yOff||0),z,sMin+rnd()*(sMax-sMin),rnd()*Math.PI*2,0.82+rnd()*0.38]);
+ }
+ return makeInstances(list);
+}
+function pineGeo(){
+ var m=new Mesh();
+ m.disc(0,0.06,0,1.7,[0.05,0.14,0.08],14);
+ m.cylinder(0,1.5,0,0.34,0.16,3.0,[0.36,0.23,0.14],8,0.35);
+ m.cylinder(0.18,2.2,0,0.20,0.10,1.6,[0.30,0.19,0.12],7,0.3);
+ var greens=[[0.07,0.30,0.15],[0.10,0.38,0.18],[0.13,0.45,0.20],[0.16,0.52,0.23]];
+ for(var i=0;i<4;i++){
+   var y=3.1+i*1.25,r=2.15-i*0.42;
+   m.cone(0.35+i*0.14,y,0,r,2.1,greens[i],11);
+   m.ellipsoid(0.35+i*0.14,y-0.75,0,r*0.92,0.55,r*0.92,greens[i],10);
+ }
+ m.ellipsoid(0.95,8.15,0,0.42,0.75,0.42,[0.20,0.58,0.26],9);
+ return upload(m);
+}
+function broadGeo(){
+ var m=new Mesh();
+ m.disc(0,0.06,0,1.9,[0.05,0.14,0.08],14);
+ m.cylinder(0,1.7,0,0.42,0.20,3.4,[0.40,0.26,0.16],9,0.5);
+ m.cylinder(0.75,3.3,0.2,0.16,0.07,1.9,[0.36,0.23,0.14],7,0.9);
+ m.cylinder(-0.55,3.2,-0.25,0.15,0.06,1.7,[0.36,0.23,0.14],7,-0.8);
+ var blobs=[[0.5,5.0,0,2.3,1.7,2.3,[0.14,0.46,0.18]],[2.0,4.3,0.5,1.5,1.15,1.5,[0.20,0.56,0.22]],
+   [-1.2,4.5,-0.5,1.6,1.2,1.6,[0.11,0.40,0.16]],[0.4,6.2,-0.4,1.6,1.25,1.6,[0.24,0.62,0.25]],
+   [1.3,5.6,1.1,1.2,0.95,1.2,[0.17,0.52,0.20]],[-0.7,5.7,0.9,1.15,0.9,1.15,[0.27,0.66,0.27]]];
+ blobs.forEach(function(b){m.ellipsoid(b[0],b[1],b[2],b[3],b[4],b[5],b[6],11);});
+ return upload(m);
+}
+function grassGeo(){
+ var m=new Mesh();
+ for(var i=0;i<7;i++){
+   var a=i/7*Math.PI*2,ox=Math.cos(a)*0.16,oz=Math.sin(a)*0.16,lean=0.28+hash2(i,3)*0.3;
+   var g=[0.20+hash2(i,7)*0.14,0.52+hash2(i,11)*0.2,0.18];
+   m.cone(ox+Math.cos(a)*lean*0.4,0.42,oz+Math.sin(a)*lean*0.4,0.085,0.9,g,5);
+ }
+ return upload(m);
+}
+function rockGeo(){
+ var m=new Mesh(),seg=9,rings=6,base=0;
+ for(var i=0;i<=rings;i++){
+   var phi=i/rings*Math.PI;
+   for(var j=0;j<=seg;j++){
+     var th=j/seg*Math.PI*2;
+     var rr=1+ (hash2(i*3.1,j*7.7)-0.5)*0.55;
+     var p=[Math.sin(phi)*Math.cos(th)*rr,Math.cos(phi)*0.72*rr,Math.sin(phi)*Math.sin(th)*rr];
+     var nl=Math.hypot(p[0],p[1],p[2])||1;
+     var shade=0.85+hash2(j,i)*0.3;
+     m.vert([p[0],p[1]+0.35,p[2]],[p[0]/nl,p[1]/nl,p[2]/nl],[0.44*shade,0.43*shade,0.45*shade]);
+   }
+ }
+ for(var i2=0;i2<rings;i2++)for(var j2=0;j2<seg;j2++){
+   var a=base+i2*(seg+1)+j2,b=a+seg+1;m.tri(a,a+1,b);m.tri(b,a+1,b+1);
+ }
+ return upload(m);
+}
+function flowerGeo(){
+ var m=new Mesh();
+ m.cylinder(0,0.3,0,0.035,0.025,0.6,[0.16,0.42,0.18],5,0);
+ m.ellipsoid(0,0.68,0,0.17,0.13,0.17,[0.98,0.85,0.30],8);
+ m.ellipsoid(0,0.78,0,0.09,0.07,0.09,[0.85,0.45,0.15],7);
+ return upload(m);
+}
+function reedGeo(){
+ var m=new Mesh();
+ for(var i=0;i<5;i++){
+   var ox=(hash2(i,21)-0.5)*0.7,oz=(hash2(i,33)-0.5)*0.7,h=1.5+hash2(i,5)*0.9;
+   m.cylinder(ox,h/2,oz,0.045,0.02,h,[0.24,0.50,0.24],5,(hash2(i,9)-0.5)*0.4);
+   if(i<3)m.cylinder(ox,h+0.18,oz,0.09,0.09,0.42,[0.42,0.26,0.14],6,0);
+ }
+ return upload(m);
+}
+function cloudGeo(){
+ var m=new Mesh();
+ var blobs=[[0,0,0,6,1.8,3.4],[4.5,0.5,0.6,4,1.5,2.8],[-4.6,0.3,-0.4,4.2,1.4,2.6],[1.6,1.1,-0.8,3.4,1.4,2.4],[-1.8,-0.7,0.9,3.8,1.2,2.6]];
+ blobs.forEach(function(b){m.ellipsoid(b[0],b[1],b[2],b[3],b[4],b[5],[0.97,0.98,1.0],12);});
+ return upload(m);
+}
+var pineUp=pineGeo(),broadUp=broadGeo(),grassUp=grassGeo(),rockUp=rockGeo(),
+    flowerUp=flowerGeo(),reedUp=reedGeo(),cloudUp=cloudGeo();
+var pineInst=scatter(620,12.5,86,-660,36,0.8,1.55,-0.15);
+var broadInst=scatter(520,10.8,64,-660,36,0.75,1.4,-0.15);
+var grassInst=scatter(4600,8.4,46,-660,36,0.8,1.7,0);
+var rockInst=scatter(680,8.6,70,-660,36,0.5,2.4,-0.25);
+var flowerInst=scatter(850,8.8,34,-660,36,0.9,1.6,0);
+var reedInst=makeInstances((function(){ /* juncos plantados na beira da água, base submersa */
+ var list=[];
+ for(var i=0;i<650;i++){
+   var z=-545+rnd()*575,side=rnd()<0.5?-1:1;
+   var d=halfWidth(z)+0.7+rnd()*1.8;
+   list.push([riverCenter(z)+side*d,waterY(z)-0.35,z,0.9+rnd()*0.6,rnd()*Math.PI*2,0.82+rnd()*0.38]);
+ }
+ return list;
+})());
+var cloudInst=makeInstances((function(){
+ var list=[];
+ for(var i=0;i<26;i++){
+   var z=30-rnd()*680,x=riverCenter(z)+(rnd()-0.5)*230;
+   list.push([x,waterY(z)+56+rnd()*34,z,1.1+rnd()*1.7,rnd()*Math.PI*2,0.94+rnd()*0.1]);
+ }
+ return list;
+})());
+
+/* bandeiras da chegada nas margens (nada no meio da rota) */
+var flagMesh=(function(){
+ var m=new Mesh(),z=FINISH_Z,c=riverCenter(z),y=waterY(z);
+ [-11,11].forEach(function(off,side){
+   var x=c+off,gy=terrainH(x,z);
+   m.cylinder(x,gy+3.4,z,0.14,0.10,6.8,[0.45,0.30,0.18],8,0);
+   for(var i=0;i<4;i++){
+     var col=i%2?[0.95,0.95,0.95]:[0.12,0.12,0.14];
+     m.box(x+(side?-1.05:1.05),gy+6.35-i*0.42,z,2.1,0.42,0.08,col);
+   }
+   m.ellipsoid(x,gy+6.95,z,0.24,0.24,0.24,[0.95,0.70,0.20],9);
+ });
+ return upload(m);
+})();
+
+/* ============ LONTRA (partes articuladas) ============ */
+var FUR=[0.42,0.27,0.16],FUR_D=[0.30,0.18,0.10],CREAM=[0.93,0.82,0.64],DARK=[0.08,0.06,0.05];
+var bodyUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,0.15,0.86,0.62,1.55,FUR,18);
+ m.ellipsoid(0,0.10,-0.75,0.78,0.58,0.95,[0.47,0.31,0.19],16);
+ m.ellipsoid(0,-0.30,-0.20,0.66,0.44,1.28,CREAM,16);           /* barriga clara */
+ m.ellipsoid(0,0.38,0.55,0.72,0.42,1.05,FUR_D,14);             /* dorso escuro */
+ for(var i=0;i<5;i++)                                          /* listras do dorso molhado */
+   m.ellipsoid(0,0.66,-0.55+i*0.42,0.55-i*0.05,0.13,0.17,[0.36,0.22,0.13],10);
+ return upload(m);
+})();
+var headUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,0,0.62,0.55,0.60,FUR,18);
+ m.ellipsoid(0,-0.16,-0.42,0.44,0.34,0.38,CREAM,14);           /* focinho claro */
+ m.ellipsoid(0,0.02,-0.72,0.17,0.13,0.14,DARK,10);             /* nariz */
+ m.box(0,-0.24,-0.68,0.30,0.05,0.06,DARK);                     /* boca */
+ m.box(0,-0.32,-0.60,0.16,0.10,0.05,[0.98,0.96,0.92]);         /* dentinhos */
+ [-1,1].forEach(function(s){
+   m.ellipsoid(s*0.29,0.20,-0.50,0.11,0.13,0.09,DARK,10);      /* olho */
+   m.ellipsoid(s*0.32,0.27,-0.57,0.035,0.035,0.03,[1,1,1],6);  /* brilho */
+   m.ellipsoid(s*0.44,0.46,0.08,0.19,0.19,0.10,FUR_D,10);      /* orelha */
+   m.ellipsoid(s*0.44,0.46,0.0,0.11,0.11,0.06,[0.85,0.62,0.52],8);
+   m.ellipsoid(s*0.38,-0.05,-0.48,0.20,0.16,0.16,CREAM,9);     /* bochecha */
+   for(var w=0;w<3;w++)                                        /* bigodes */
+     m.box(s*0.62,-0.10+w*0.09,-0.62,0.62,0.022,0.022,[0.95,0.93,0.88],[0,s*0.35,s*(0.12-w*0.12)]);
+ });
+ m.ellipsoid(0,0.48,-0.12,0.40,0.22,0.42,[0.47,0.31,0.19],12); /* topete */
+ return upload(m);
+})();
+var pawUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,0.18,0.20,0.18,0.42,FUR,11);
+ m.ellipsoid(0,-0.04,-0.30,0.24,0.13,0.30,FUR_D,11);           /* patinha */
+ for(var i=0;i<3;i++)m.ellipsoid(-0.13+i*0.13,-0.05,-0.58,0.06,0.06,0.12,DARK,6);
+ return upload(m);
+})();
+var footUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,-0.10,0.22,0.17,0.40,FUR,11);
+ m.ellipsoid(0,-0.03,0.42,0.30,0.10,0.48,FUR_D,12);            /* pé-nadadeira */
+ for(var i=0;i<4;i++)m.ellipsoid(-0.20+i*0.13,-0.03,0.88,0.055,0.05,0.14,DARK,6);
+ return upload(m);
+})();
+var tailSegUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,0.42,0.34,0.30,0.55,FUR,13);
+ m.ellipsoid(0,0.08,0.42,0.27,0.20,0.48,FUR_D,11);
+ return upload(m);
+})();
+var shadowUp=(function(){
+ var m=new Mesh();m.disc(0,0,0,1,[0.02,0.10,0.10],20);return upload(m);
+})();
+
+/* ============ PEIXES ============ */
+var fishUp=(function(){
+ var m=new Mesh();
+ m.ellipsoid(0,0,0,0.20,0.30,0.78,[0.98,0.72,0.22],14);
+ m.ellipsoid(0,-0.10,-0.10,0.16,0.20,0.60,[0.99,0.86,0.45],12);
+ m.box(0,0.05,0.92,0.06,0.62,0.42,[0.94,0.55,0.16],[0.5,0,0]);  /* cauda */
+ m.box(0,0.38,0.05,0.05,0.30,0.55,[0.94,0.55,0.16]);            /* barbatana dorsal */
+ [-1,1].forEach(function(s){
+   m.ellipsoid(s*0.16,0.10,-0.55,0.06,0.07,0.06,DARK,8);
+   m.box(s*0.26,-0.08,0.05,0.30,0.05,0.34,[0.94,0.60,0.20],[0,0,s*0.6]);
+ });
+ return upload(m);
+})();
+var fishes=[];
+(function placeFish(){
+ for(var i=0;i<14;i++){
+   var z=-42-i*37-(i%3)*6;
+   fishes.push({x:riverCenter(z)+Math.sin(i*2.3)*4.1,z:z,phase:i*1.37,taken:false});
+ }
+})();
+
+/* ============ PARTÍCULAS (≤4px) ============ */
+var PMAX=700,particles=[];
+var partPosBuf=gl.createBuffer(),partLifeBuf=gl.createBuffer();
+function spawnSplash(x,y,z,n,spread,up){
+ for(var i=0;i<n&&particles.length<PMAX;i++){
+   particles.push({x:x+(rnd()-0.5)*spread,y:y,z:z+(rnd()-0.5)*spread,
+     vx:(rnd()-0.5)*3.4,vy:up*(0.5+rnd()),vz:(rnd()-0.5)*3.4+2,life:0.55+rnd()*0.5});
+ }
+}
+function updateParticles(dt){
+ for(var i=particles.length-1;i>=0;i--){
+   var p=particles[i];p.life-=dt;p.vy-=11*dt;
+   p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;
+   if(p.life<=0)particles.splice(i,1);
+ }
+}
+
+/* ============ JOGO ============ */
+var player=newPlayer(),gameState="jogando",timeLeft=TIME_LIMIT,fishGot=0,elapsed=0,msgTimer=4.5;
+var input={left:false,right:false,boost:false,brake:false,jump:false};
+var hudFish=document.getElementById("hudFish"),hudHearts=document.getElementById("hudHearts"),
+    hudSpeed=document.getElementById("hudSpeed"),hudDist=document.getElementById("hudDist"),
+    hudTime=document.getElementById("hudTime"),msg=document.getElementById("msg"),
+    msgText=document.getElementById("msgText"),restartBtn=document.getElementById("restartBtn");
+function reset(){
+ player=newPlayer();gameState="jogando";timeLeft=TIME_LIMIT;fishGot=0;elapsed=0;msgTimer=4.5;
+ fishes.forEach(function(f){f.taken=false;});
+ particles.length=0;
+ msgText.textContent="Escorrega, lontra! Pega os peixes dourados e chega ao lago.";
+ restartBtn.classList.add("hidden");msg.classList.remove("hidden");
+}
+function endGame(win,text){
+ gameState=win?"vitoria":"derrota";
+ msgText.textContent=text;
+ restartBtn.classList.remove("hidden");msg.classList.remove("hidden");
+}
+restartBtn.addEventListener("click",reset);
+var keyMap={KeyA:"left",ArrowLeft:"left",KeyD:"right",ArrowRight:"right",
+            KeyW:"boost",ArrowUp:"boost",KeyS:"brake",ArrowDown:"brake",Space:"jump"};
+window.addEventListener("keydown",function(e){
+ if(e.code==="KeyR"){reset();return;}
+ var k=keyMap[e.code];if(k){input[k]=true;e.preventDefault();}
+});
+window.addEventListener("blur",function(){input.left=input.right=input.boost=input.brake=input.jump=false;});
+window.addEventListener("keyup",function(e){
+ var k=keyMap[e.code];if(k){input[k]=false;e.preventDefault();}
+});
+function bindTouch(id,key){
+ var el=document.getElementById(id);
+ function on(e){input[key]=true;e.preventDefault();}
+ function off(e){input[key]=false;e.preventDefault();}
+ el.addEventListener("pointerdown",on);
+ el.addEventListener("pointerup",off);
+ el.addEventListener("pointerleave",off);
+ el.addEventListener("pointercancel",off);
+}
+bindTouch("btnLeft","left");bindTouch("btnRight","right");
+bindTouch("btnBoost","boost");bindTouch("btnBrake","brake");bindTouch("btnJump","jump");
+
+function step(dt){
+ if(gameState!=="jogando")return;
+ elapsed+=dt;timeLeft-=dt;
+ var wasAir=player.air;
+ stepPlayer(player,input,dt);
+ if(player.landed===1){spawnSplash(player.x,waterY(player.z)+0.25,player.z,42,2.4,4.2);player.landed=0;}
+ if(player.landed===2){spawnSplash(player.x,player.y+0.4,player.z,26,1.6,3);player.landed=0;}
+ if(!player.air&&player.speed>12&&Math.random()<0.75)
+   spawnSplash(player.x,waterY(player.z)+0.18,player.z+1.9,2,1.1,1.5);
+ if(input.boost&&!player.air&&Math.random()<0.8)
+   spawnSplash(player.x,waterY(player.z)+0.2,player.z+2.3,3,1.4,2.4);
+ fishes.forEach(function(f){
+   if(f.taken)return;
+   var fy=waterY(f.z)+0.75+Math.abs(Math.sin(elapsed*2.1+f.phase))*1.15;
+   var dx=player.x-f.x,dy=player.y+0.3-fy,dz=player.z-f.z;
+   if(dx*dx+dy*dy+dz*dz<5.3){
+     f.taken=true;fishGot++;
+     spawnSplash(f.x,fy,f.z,30,1.6,3.6);
+   }
+ });
+ if(player.hearts<=0)endGame(false,"Ai! A lontra bateu demais nos barrancos. Descansa e tenta de novo.");
+ else if(timeLeft<=0)endGame(false,"O tempo acabou e o rio escureceu. R rema outra descida!");
+ else if(player.z<=FINISH_Z){
+   var stars=fishGot>=11?"★★★":(fishGot>=7?"★★":"★");
+   endGame(true,"Chegou ao lago! "+fishGot+"/14 peixes, "+Math.ceil(timeLeft)+"s de sobra. "+stars);
+ }
+ if(msgTimer>0){msgTimer-=dt;if(msgTimer<=0&&gameState==="jogando")msg.classList.add("hidden");}
+ hudFish.textContent=fishGot+"/14";
+ hudHearts.textContent="♥".repeat(Math.max(0,player.hearts))+"♡".repeat(Math.max(0,3-player.hearts));
+ hudSpeed.textContent=Math.round(player.speed*3.6)+" km/h";
+ hudDist.textContent=Math.max(0,Math.round(player.z-FINISH_Z))+" m";
+ hudTime.textContent=Math.max(0,Math.ceil(timeLeft))+"s";
+}
+
+function resize(){
+ var dpr=Math.min(window.devicePixelRatio||1,2);
+ canvas.width=Math.floor(window.innerWidth*dpr);
+ canvas.height=Math.floor(window.innerHeight*dpr);
+ gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener("resize",resize);resize();
+
+var camPos=[riverCenter(START_Z),waterY(START_Z)+6,START_Z+14];
+function drawOtter(vp,cam,time){
+ var p=player;
+ var yaw=-Math.atan2(p.vx,Math.max(p.speed,4));
+ var pitch=clamp(p.vy*0.035,-0.5,0.45)+(p.air?0:Math.sin(time*3.1)*0.035);
+ var roll=clamp(-p.vx*0.028,-0.45,0.45)+Math.sin(time*2.4)*0.03;
+ var bob=p.air?0:Math.sin(time*3.4)*0.09;
+ var base=modelMat(p.x,p.y+bob,p.z,pitch,yaw,roll,1,1,1);
+ drawMesh(bodyUp,vp,base,1,cam,time,0);
+ var headYaw=-clamp(p.vx*0.03,-0.4,0.4); /* Ry: yaw negativo aponta o focinho (-Z) para +X */
+ drawMesh(headUp,vp,mul(base,modelMat(0,0.48,-1.55,Math.sin(time*2.2)*0.05,headYaw,0,1,1,1)),1,cam,time,0);
+ var paddle=p.air?0.9:Math.sin(time*(input.boost?11:7));
+ [-1,1].forEach(function(s){
+   var ph=paddle*(s>0?1:-1);
+   drawMesh(pawUp,vp,mul(base,modelMat(s*0.82,-0.28,-0.85,ph*0.85,0,s*0.35,1,1,1)),1,cam,time,0);
+   drawMesh(footUp,vp,mul(base,modelMat(s*0.52,-0.30,1.45,-ph*0.6,0,s*0.18,1,1,1)),1,cam,time,0);
+ });
+ var tx=0,tz=1.55,ang=0;
+ for(var i=0;i<4;i++){
+   ang+=Math.sin(time*4.2-i*0.85)*0.20+clamp(p.vx*0.012,-0.12,0.12);
+   var sc=1-i*0.20;
+   var seg=mul(base,modelMat(tx,Math.sin(time*3.6-i)*0.07,tz,0.06,ang,0,sc,sc,sc));
+   drawMesh(tailSegUp,vp,seg,1,cam,time,0);
+   tx+=Math.sin(ang)*0.85*sc;tz+=Math.cos(ang)*0.85*sc;
+ }
+ /* sombra de contato na água, encolhe e some com a altura */
+ var gy=waterY(p.z)+0.10,hgt=clamp(p.y-gy,0,7);
+ var shScale=1.9-hgt*0.13,shA=clamp(0.34-hgt*0.04,0.06,0.34);
+ var shX=p.x+0.42*(0.55+hgt*0.35),shZ=p.z+0.91*(0.55+hgt*0.35); /* oposta ao sol à frente-esquerda */
+ gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+ [1.75,1.35,1].forEach(function(f,i){
+   drawMesh(shadowUp,vp,modelMat(shX,gy,shZ,0,yaw,0,shScale*f,1,shScale*f*1.7),shA*(0.35+i*0.32),cam,time,0);
+ });
+ gl.depthMask(true);gl.disable(gl.BLEND);
+}
+
+var lastT=performance.now(),simTime=0;
+function frame(now){
+ requestAnimationFrame(frame);
+ var dt=Math.min((now-lastT)/1000,0.05);lastT=now;
+ if(document.hidden)return;
+ simTime+=dt;
+ step(dt);
+ updateParticles(dt);
+ var p=player;
+ var asp=canvas.width/Math.max(canvas.height,1);
+ var proj=perspective(asp<0.8?1.22:1.02,asp,0.4,900);
+ var aheadZ=p.z-20;
+ var targetCam=[p.x*0.72+riverCenter(p.z)*0.28,p.y+6.2,p.z+13.5];
+ var k=1-Math.exp(-4.5*dt);
+ camPos=[camPos[0]+(targetCam[0]-camPos[0])*k,
+         camPos[1]+(targetCam[1]-camPos[1])*k,
+         camPos[2]+(targetCam[2]-camPos[2])*k];
+ var look=[p.x*0.55+riverCenter(aheadZ)*0.45,waterY(aheadZ)+1.6,aheadZ];
+ var vp=mul(proj,lookAt(camPos,look,[0,1,0]));
+
+ gl.clearColor(FOG[0],FOG[1],FOG[2],1);
+ gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.enable(gl.DEPTH_TEST);gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+
+ /* céu gradiente com sol, primeiro e sem escrever profundidade */
+ gl.depthMask(false);gl.depthFunc(gl.LEQUAL);gl.disable(gl.CULL_FACE);
+ gl.useProgram(skyProg.prog);
+ gl.uniformMatrix4fv(skyProg.uMVP,false,vp);
+ gl.uniform3fv(skyProg.uCam,camPos);gl.uniform3fv(skyProg.uSun,SUN);
+ gl.bindBuffer(gl.ARRAY_BUFFER,skyMesh.pos);
+ gl.enableVertexAttribArray(skyProg.aPos);
+ gl.vertexAttribPointer(skyProg.aPos,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,skyMesh.idx);
+ gl.drawElements(gl.TRIANGLES,skyMesh.count,gl.UNSIGNED_SHORT,0);
+ gl.depthMask(true);gl.depthFunc(gl.LESS);gl.enable(gl.CULL_FACE);
+
+ terrainChunks.forEach(function(c){drawMesh(c,vp,IDENT,1,camPos,simTime,0);});
+ drawMesh(flagMesh,vp,IDENT,1,camPos,simTime,0);
+ drawInstanced(pineUp,pineInst,vp,camPos,simTime,0.012);
+ drawInstanced(broadUp,broadInst,vp,camPos,simTime,0.016);
+ drawInstanced(rockUp,rockInst,vp,camPos,simTime,0);
+ drawInstanced(reedUp,reedInst,vp,camPos,simTime,0.05);
+ drawInstanced(grassUp,grassInst,vp,camPos,simTime,0.10);
+ drawInstanced(flowerUp,flowerInst,vp,camPos,simTime,0.05);
+ gl.disable(gl.CULL_FACE);
+ drawInstanced(cloudUp,cloudInst,vp,camPos,simTime,0.004);
+ gl.enable(gl.CULL_FACE);
+
+ /* água com fresnel e espuma */
+ gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+ gl.useProgram(waterProg.prog);
+ gl.uniformMatrix4fv(waterProg.uMVP,false,vp);
+ gl.uniform3fv(waterProg.uCam,camPos);gl.uniform3fv(waterProg.uSun,SUN);
+ gl.uniform3fv(waterProg.uFog,FOG);gl.uniform1f(waterProg.uTime,simTime);
+ gl.bindBuffer(gl.ARRAY_BUFFER,waterMesh.pos);
+ gl.enableVertexAttribArray(waterProg.aPos);
+ gl.vertexAttribPointer(waterProg.aPos,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ARRAY_BUFFER,waterMesh.foam);
+ gl.enableVertexAttribArray(waterProg.aFoam);
+ gl.vertexAttribPointer(waterProg.aFoam,1,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,waterMesh.idx);
+ gl.disable(gl.CULL_FACE);
+ gl.drawElements(gl.TRIANGLES,waterMesh.count,gl.UNSIGNED_SHORT,0);
+ gl.enable(gl.CULL_FACE);
+ gl.disable(gl.BLEND);
+
+ fishes.forEach(function(f){
+   if(f.taken)return;
+   var jump=Math.abs(Math.sin(simTime*2.1+f.phase));
+   var fy=waterY(f.z)+0.75+jump*1.15;
+   var fPitch=(Math.cos(simTime*2.1+f.phase)>0?0.7:-0.7); /* subindo = nariz para cima */
+   drawMesh(fishUp,vp,modelMat(f.x,fy,f.z,fPitch,Math.sin(simTime*3+f.phase)*0.25,Math.sin(simTime*9+f.phase)*0.3,1,1,1),1,camPos,simTime,0);
+ });
+
+ drawOtter(vp,camPos,simTime);
+
+ if(particles.length){
+   var posArr=new Float32Array(particles.length*3),lifeArr=new Float32Array(particles.length);
+   particles.forEach(function(pt,i){posArr.set([pt.x,pt.y,pt.z],i*3);lifeArr[i]=pt.life;});
+   gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
+   gl.useProgram(partProg.prog);
+   gl.uniformMatrix4fv(partProg.uMVP,false,vp);
+   gl.bindBuffer(gl.ARRAY_BUFFER,partPosBuf);
+   gl.bufferData(gl.ARRAY_BUFFER,posArr,gl.DYNAMIC_DRAW);
+   gl.enableVertexAttribArray(partProg.aPos);
+   gl.vertexAttribPointer(partProg.aPos,3,gl.FLOAT,false,0,0);
+   gl.bindBuffer(gl.ARRAY_BUFFER,partLifeBuf);
+   gl.bufferData(gl.ARRAY_BUFFER,lifeArr,gl.DYNAMIC_DRAW);
+   gl.enableVertexAttribArray(partProg.aLife);
+   gl.vertexAttribPointer(partProg.aLife,1,gl.FLOAT,false,0,0);
+   gl.drawArrays(gl.POINTS,0,particles.length);
+   gl.depthMask(true);gl.disable(gl.BLEND);
+ }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

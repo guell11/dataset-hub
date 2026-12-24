@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Resgate na Ilha — Helicóptero</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#e6a266;font-family:Verdana,Geneva,sans-serif}
+  #c{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+  .hud{position:absolute;background:#10222e;color:#f4f1e6;border:3px solid #f4f1e6;border-radius:10px;padding:10px 14px;z-index:5}
+  #hudEsq{top:14px;left:14px;min-width:210px}
+  #hudEsq h1{font-size:19px;letter-spacing:.5px;color:#ffb347}
+  #hudObj{font-size:13px;margin-top:4px;line-height:1.45}
+  #hudDir{top:14px;right:14px;text-align:right;min-width:150px}
+  #hudScore{font-size:22px;font-weight:bold;color:#7fe3c0}
+  #hudTempo{font-size:14px;margin-top:2px}
+  #setaBox{margin-top:6px;font-size:12px}
+  #seta{display:inline-block;font-size:22px;color:#ffb347;transition:transform .08s linear}
+  #dicas{left:50%;bottom:14px;transform:translateX(-50%);font-size:13px;white-space:nowrap}
+  #msg{left:50%;top:38%;transform:translate(-50%,-50%);text-align:center;display:none;z-index:9;padding:22px 30px}
+  #msg h2{font-size:28px;color:#ffb347;margin-bottom:8px}
+  #msg p{font-size:15px;margin-bottom:14px}
+  #btnRestart{background:#e8641e;color:#fff;border:3px solid #f4f1e6;border-radius:8px;font-size:16px;font-weight:bold;padding:10px 22px;cursor:pointer}
+  #btnRestart:hover{background:#ff7a33}
+  .toque{position:absolute;bottom:64px;z-index:6;display:none;gap:10px}
+  #toqueEsq{left:14px}
+  #toqueDir{right:14px}
+  .toque button{width:58px;height:58px;border-radius:12px;border:3px solid #f4f1e6;background:#10222e;color:#f4f1e6;font-size:20px;font-weight:bold;cursor:pointer;touch-action:none}
+  .toque button:active{background:#e8641e}
+  @media (pointer:coarse){.toque{display:flex}#dicas{display:none}}
+  @media (max-width:640px){#hudEsq{min-width:150px}#hudEsq h1{font-size:15px}#hudObj{font-size:11px}#hudDir{min-width:110px}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud" id="hudEsq">
+  <h1>🚁 RESGATE NA ILHA</h1>
+  <div id="hudObj">Recolha as caixas de suprimento marcadas pelo feixe de luz. Aproxime-se devagar e paire sobre cada caixa.</div>
+</div>
+<div class="hud" id="hudDir">
+  <div id="hudScore">Caixas: 0/8</div>
+  <div id="hudTempo">Tempo: 0,0 s</div>
+  <div id="setaBox">caixa <span id="seta">➤</span> <span id="hudDist">0 m</span></div>
+</div>
+<div class="hud" id="dicas">W/S avançar · A esquerda · D direita · Espaço subir · Shift descer · R reiniciar</div>
+<div class="hud" id="msg">
+  <h2>Ilha abastecida!</h2>
+  <p id="msgTexto"></p>
+  <button id="btnRestart">Voar de novo (R)</button>
+</div>
+<div class="toque" id="toqueEsq">
+  <button data-k="KeyA">◀</button><button data-k="KeyW">▲</button><button data-k="KeyD">▶</button>
+</div>
+<div class="toque" id="toqueDir">
+  <button data-k="ShiftLeft">▼</button><button data-k="Space">⬆</button>
+</div>
+<script>
+"use strict";
+/* ============ estado do jogo (variáveis secas) ============ */
+const TOTAL_CAIXAS = 8;
+let pos = [0, 16, 62];          // posição do helicóptero (x,y,z)
+let vel = [0, 0, 0];            // velocidade horizontal
+let vy = 0;                     // velocidade vertical
+let yaw = Math.PI;              // rumo: forward = [sin(yaw),0,-cos(yaw)]; yaw=PI aponta p/ -z... ver abaixo
+yaw = 0;                        // yaw=0 => forward [0,0,-1], câmera atrás em +z, ilha à frente
+let pitchVis = 0, rollVis = 0;  // inclinação visual (bank/pitch)
+let rotorA = 0;                 // ângulo do rotor principal
+let score = 0, crateIdx = 0;    // caixas recolhidas / caixa ativa
+let tempo = 0, estado = "voando"; // "voando" | "fim"
+let camPos = [0, 22, 82];
+const keys = {};
+const CRATES = [];              // {x,y,z} preenchido por posicionarCaixas()
+const SOL = norm3([-0.55, 0.38, -0.74]); // sol baixo, sombra longa
+
+/* ============ ruído / terreno: uma função de altura p/ tudo ============ */
+function hash2(x, y){ const s = Math.sin(x*127.1 + y*311.7)*43758.5453; return s - Math.floor(s); }
+function ruido(x, y){
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x-xi, yf = y-yi;
+  const u = xf*xf*(3-2*xf), v = yf*yf*(3-2*yf);
+  return lerp(lerp(hash2(xi,yi),hash2(xi+1,yi),u), lerp(hash2(xi,yi+1),hash2(xi+1,yi+1),u), v)*2-1;
+}
+function fbm(x, y){
+  let a = 0, amp = 0.55, f = 1;
+  for(let i=0;i<5;i++){ a += amp*ruido(x*f, y*f); f *= 2.03; amp *= 0.5; }
+  return a;
+}
+function lerp(a,b,t){ return a+(b-a)*t; }
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function norm3(v){ const l = Math.hypot(v[0],v[1],v[2])||1; return [v[0]/l,v[1]/l,v[2]/l]; }
+function alturaTerreno(x, z){
+  const d = Math.hypot(x, z);
+  const queda = clamp(1 - Math.pow(d/105, 2.2), 0, 1);       // ilha redonda
+  let h = Math.pow(queda, 1.35)*26;                            // cone base
+  h += fbm(x*0.016+7.3, z*0.016+2.1)*9*queda;                  // colinas fBm
+  h += Math.max(0, fbm(x*0.045+1.7, z*0.045+8.4))*3.2*queda;   // detalhe
+  const pico = Math.exp(-((x+26)*(x+26)+(z+30)*(z+30))/900);  // vulcãozinho NW
+  h += pico*13;
+  return h - 2.6;                                              // nível do mar = 0
+}
+function inclinacao(x, z){
+  const e = 1.6, hx = alturaTerreno(x+e,z)-alturaTerreno(x-e,z), hz = alturaTerreno(x,z+e)-alturaTerreno(x,z-e);
+  return Math.hypot(hx, hz)/(2*e);
+}
+let semente = 1234567;
+function rnd(){ semente = (semente*1103515245 + 12345) & 0x7fffffff; return semente/0x7fffffff; }
+
+/* ============ construtor de geometria (arrays planos) ============ */
+function novaGeo(){ return {p:[], n:[], col:[], misc:[]}; } // misc: [balancoVento, tipo]
+function tri(g, a, b, c, cor, tipo, bal){
+  const ux=b[0]-a[0], uy=b[1]-a[1], uz=b[2]-a[2], vx=c[0]-a[0], vy2=c[1]-a[1], vz=c[2]-a[2];
+  let nx=uy*vz-uz*vy2, ny=uz*vx-ux*vz, nz=ux*vy2-uy*vx;
+  const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
+  const pts=[a,b,c], bs=bal||[0,0,0];
+  for(let i=0;i<3;i++){
+    g.p.push(pts[i][0],pts[i][1],pts[i][2]); g.n.push(nx,ny,nz);
+    g.col.push(cor[0],cor[1],cor[2]); g.misc.push(bs[i], tipo||0);
+  }
+}
+function quad(g, a, b, c, d, cor, tipo, bal){ // a-b-c-d em ordem
+  const bs = bal||[0,0,0,0];
+  tri(g,a,b,c,cor,tipo,[bs[0],bs[1],bs[2]]); tri(g,a,c,d,cor,tipo,[bs[0],bs[2],bs[3]]);
+}
+function rotY(p, a){ const c=Math.cos(a), s=Math.sin(a); return [p[0]*c+p[2]*s, p[1], -p[0]*s+p[2]*c]; }
+function caixa(g, cx,cy,cz, sx,sy,sz, cor, ry, tipo){
+  const hx=sx/2, hy=sy/2, hz=sz/2, a=ry||0;
+  const v=[[-hx,-hy,-hz],[hx,-hy,-hz],[hx,hy,-hz],[-hx,hy,-hz],[-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz]]
+    .map(p=>{ const r=rotY(p,a); return [r[0]+cx, r[1]+cy, r[2]+cz]; });
+  const f=[[0,1,2,3],[5,4,7,6],[4,0,3,7],[1,5,6,2],[3,2,6,7],[4,5,1,0]];
+  const somb=[0.82,0.9,0.7,0.95,1.05,0.55];
+  f.forEach((q,i)=>{ const s=somb[i]; quad(g,v[q[0]],v[q[1]],v[q[2]],v[q[3]],[cor[0]*s,cor[1]*s,cor[2]*s],tipo); });
+}
+function cilindro(g, cx,cy,cz, r1,r2, alt, seg, cor, tipo, eixoZ){
+  for(let i=0;i<seg;i++){
+    const a0=i/seg*Math.PI*2, a1=(i+1)/seg*Math.PI*2;
+    let p0=[Math.cos(a0)*r1,-alt/2,Math.sin(a0)*r1], p1=[Math.cos(a1)*r1,-alt/2,Math.sin(a1)*r1];
+    let p2=[Math.cos(a1)*r2, alt/2,Math.sin(a1)*r2], p3=[Math.cos(a0)*r2, alt/2,Math.sin(a0)*r2];
+    if(eixoZ){ const gira=p=>[p[0],p[2],p[1]]; p0=gira(p0);p1=gira(p1);p2=gira(p2);p3=gira(p3); }
+    const s=0.85+0.3*Math.cos(a0);
+    quad(g,[p0[0]+cx,p0[1]+cy,p0[2]+cz],[p1[0]+cx,p1[1]+cy,p1[2]+cz],
+           [p2[0]+cx,p2[1]+cy,p2[2]+cz],[p3[0]+cx,p3[1]+cy,p3[2]+cz],
+           [cor[0]*s,cor[1]*s,cor[2]*s],tipo);
+  }
+}
+function esfera(g, cx,cy,cz, rx,ry,rz, cor, tipo, bal, deform){
+  const LA=10, LO=14;
+  const pt=(la,lo)=>{
+    const th=la/LA*Math.PI, ph=lo/LO*Math.PI*2;
+    let d=1; if(deform) d=1+deform*ruido(Math.cos(ph)*2+cx*0.1, th*2+cz*0.1);
+    return [cx+Math.sin(th)*Math.cos(ph)*rx*d, cy+Math.cos(th)*ry*d, cz+Math.sin(th)*Math.sin(ph)*rz*d];
+  };
+  for(let la=0;la<LA;la++) for(let lo=0;lo<LO;lo++){
+    const s=0.88+0.24*hash2(la*3.1+cx, lo*1.7+cz);
+    quad(g,pt(la,lo),pt(la,lo+1),pt(la+1,lo+1),pt(la+1,lo),
+         [cor[0]*s,cor[1]*s,cor[2]*s],tipo, bal?[bal,bal,bal,bal]:null);
+  }
+}
+function cone(g, cx,cy,cz, r, alt, seg, cor, tipo){
+  const topo=[cx,cy+alt/2,cz];
+  for(let i=0;i<seg;i++){
+    const a0=i/seg*Math.PI*2, a1=(i+1)/seg*Math.PI*2;
+    tri(g,[cx+Math.cos(a0)*r,cy-alt/2,cz+Math.sin(a0)*r],
+          [cx+Math.cos(a1)*r,cy-alt/2,cz+Math.sin(a1)*r],topo,cor,tipo);
+  }
+}
+
+/* ============ cenário em camadas ============ */
+function corBioma(h, incl, x, z){
+  const areia=[0.93,0.82,0.58], grama=[0.24,0.55,0.22], mata=[0.13,0.42,0.18],
+        rocha=[0.45,0.40,0.36], pico=[0.62,0.58,0.52], fundo=[0.76,0.70,0.50];
+  let c;
+  if(h < 0.4) c = fundo;
+  else if(h < 1.6) c = areia;
+  else if(h < 9) c = grama;
+  else if(h < 17) c = mata;
+  else c = pico;
+  if(incl > 0.55) c = rocha;                                   // íngreme = rocha
+  else if(incl > 0.38) c = [lerp(c[0],rocha[0],0.55),lerp(c[1],rocha[1],0.55),lerp(c[2],rocha[2],0.55)];
+  const v = 0.92 + 0.16*hash2(Math.floor(x*1.4), Math.floor(z*1.4));
+  const molhado = h < 0.9 ? 0.78 : 1;                          // areia molhada
+  return [c[0]*v*molhado, c[1]*v*molhado, c[2]*v*molhado];
+}
+function construirIlha(){
+  const g=novaGeo(), N=110, TAM=250, passo=TAM/N;
+  const alt=[]; for(let j=0;j<=N;j++){ alt.push([]); for(let i=0;i<=N;i++)
+    alt[j].push(alturaTerreno(-TAM/2+i*passo, -TAM/2+j*passo)); }
+  for(let j=0;j<N;j++) for(let i=0;i<N;i++){
+    const x=-TAM/2+i*passo, z=-TAM/2+j*passo;
+    const p=(di,dj)=>[x+di*passo, alt[j+dj][i+di], z+dj*passo];
+    const h=alt[j][i], incl=Math.hypot(alt[j][i+1]-h, alt[j+1][i]-h)/passo;
+    const c=corBioma(h, incl, x, z);
+    quad(g,p(0,0),p(0,1),p(1,1),p(1,0),c,0);
+  }
+  return g;
+}
+function construirMar(){
+  const g=novaGeo(), N=72, TAM=560, passo=TAM/N;
+  for(let j=0;j<N;j++) for(let i=0;i<N;i++){
+    const x=-TAM/2+i*passo, z=-TAM/2+j*passo;
+    // cor.r = espuma (perto da margem, onde o fundo está raso)
+    const espuma=(xx,zz)=>{ const h=alturaTerreno(xx,zz); return clamp(1-Math.abs(h+0.4)/1.6,0,1); };
+    const q=(di,dj)=>[x+di*passo, 0, z+dj*passo];
+    const e=Math.max(espuma(x,z),espuma(x+passo,z),espuma(x,z+passo));
+    quad(g,q(0,0),q(0,1),q(1,1),q(1,0),[e,0,0],2);
+  }
+  return g;
+}
+function construirMarExterno(){
+  // plano unico de 2400 m sob o mar detalhado (560 m): sem ele, no limite do mapa
+  // (jogador a 190 m do centro) a borda do mar aparecia a ~70 m e atras era void.
+  // tipo 2 = mesmo shader do mar, espuma 0; a nevoa funde a borda com o horizonte.
+  const g=novaGeo(), L=1200;
+  quad(g,[-L,-0.08,-L],[-L,-0.08,L],[L,-0.08,L],[L,-0.08,-L],[0,0,0],2);
+  return g;
+}
+function palmeira(g, x, y, z, esc){
+  const incl=(rnd()-0.5)*0.35, dir=rnd()*Math.PI*2;
+  let px=x, py=y, pz=z; const SEG=5, altT=6.4*esc;
+  for(let s=0;s<SEG;s++){                                     // tronco que entorta
+    const t=s/SEG, nx=x+Math.cos(dir)*incl*altT*t*t, nz=z+Math.sin(dir)*incl*altT*t*t;
+    const ny=y+altT*(s+1)/SEG, r=0.30*esc*(1-t*0.45);
+    cilindro(g,(px+nx)/2,(py+ny)/2,(pz+nz)/2,r,r*0.92,altT/SEG+0.15,6,[0.45,0.33,0.20],0);
+    px=nx; py=ny; pz=nz;
+  }
+  for(let i=0;i<3;i++) esfera(g,px+(rnd()-0.5)*0.7,py-0.25,pz+(rnd()-0.5)*0.7,0.30*esc,0.30*esc,0.30*esc,[0.35,0.26,0.12],0);
+  const FOLHAS=9;
+  for(let i=0;i<FOLHAS;i++){                                  // frondes caindo, vento na ponta
+    const a=i/FOLHAS*Math.PI*2+rnd()*0.4, comp=(3.4+rnd()*1.1)*esc;
+    const dx=Math.cos(a), dz=Math.sin(a), lx=-dz*0.34*esc, lz=dx*0.34*esc;
+    const meio=[px+dx*comp*0.55, py+0.85*esc, pz+dz*comp*0.55];
+    const ponta=[px+dx*comp, py-0.9*esc, pz+dz*comp];
+    const verde=[0.16+rnd()*0.10, 0.52+rnd()*0.16, 0.20];
+    quad(g,[px-lx,py,pz-lz],[px+lx,py,pz+lz],[meio[0]+lx*0.6,meio[1],meio[2]+lz*0.6],
+           [meio[0]-lx*0.6,meio[1],meio[2]-lz*0.6],verde,0,[0,0,0.5,0.5]);
+    quad(g,[meio[0]-lx*0.6,meio[1],meio[2]-lz*0.6],[meio[0]+lx*0.6,meio[1],meio[2]+lz*0.6],
+           ponta,ponta,[verde[0]*0.9,verde[1]*0.92,verde[2]],0,[0.5,0.5,1,1]);
+  }
+}
+function arvoreMata(g, x, y, z, esc){
+  cilindro(g,x,y+1.8*esc,z,0.42*esc,0.26*esc,3.6*esc,7,[0.36,0.25,0.16],0);
+  const copas=[[0,4.6,0,2.5],[1.5,3.8,0.6,1.7],[-1.4,4.0,-0.5,1.8],[0.3,5.6,-0.8,1.6]];
+  copas.forEach(cp=>{
+    const v=0.85+rnd()*0.35;
+    esfera(g,x+cp[0]*esc,y+cp[1]*esc,z+cp[2]*esc,cp[3]*esc,cp[3]*0.78*esc,cp[3]*esc,
+           [0.14*v,0.44*v,0.17*v],0,0.25,0.16);
+  });
+}
+function construirVegetacao(){
+  const g=novaGeo(); let palmas=0, matas=0, tent=0;
+  while((palmas<150||matas<110)&&tent<6000){
+    tent++;
+    const a=rnd()*Math.PI*2, r=Math.sqrt(rnd())*98, x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const h=alturaTerreno(x,z); if(h<0.7||inclinacao(x,z)>0.6) continue;
+    if(h<8&&palmas<150){ palmeira(g,x,h-0.15,z,0.85+rnd()*0.55); palmas++; }
+    else if(h>=4&&matas<110){ arvoreMata(g,x,h-0.15,z,0.9+rnd()*0.7); matas++; }
+  }
+  for(let i=0;i<70;i++){                                      // rochas erodidas
+    const a=rnd()*Math.PI*2, r=30+rnd()*75, x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const h=alturaTerreno(x,z); if(h<-1.6) continue;
+    const s=0.7+rnd()*2.1, v=0.85+rnd()*0.3;
+    esfera(g,x,Math.max(h,0)+s*0.25,z,s,s*0.72,s*0.85,[0.48*v,0.44*v,0.40*v],0,0,0.34);
+  }
+  for(let i=0;i<1600;i++){                                    // capim instanciado (fundido)
+    const a=rnd()*Math.PI*2, r=Math.sqrt(rnd())*92, x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const h=alturaTerreno(x,z); if(h<1.4||h>15) continue;
+    const alt=0.55+rnd()*0.6, larg=0.30, ang=rnd()*Math.PI;
+    const dx=Math.cos(ang)*larg, dz=Math.sin(ang)*larg;
+    const verde=[0.28+rnd()*0.15,0.58+rnd()*0.2,0.20];
+    tri(g,[x-dx,h,z-dz],[x+dx,h,z+dz],[x,h+alt,z],verde,0,[0,0,1]);
+  }
+  for(let i=0;i<160;i++){                                     // flores
+    const a=rnd()*Math.PI*2, r=Math.sqrt(rnd())*80, x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const h=alturaTerreno(x,z); if(h<1.5||h>12) continue;
+    const cores=[[0.95,0.45,0.55],[0.98,0.80,0.25],[0.95,0.95,0.92],[0.85,0.40,0.85]];
+    esfera(g,x,h+0.35,z,0.17,0.17,0.17,cores[i%4],3);
+  }
+  return g;
+}
+function construirCeu(){
+  const g=novaGeo();
+  esfera(g,0,0,0,650,650,650,[1,1,1],1);   // so a esfera: centrada na camera, sem escrever depth, dentro do far 750
+  return g;
+}
+function construirNuvens(){
+  const g=novaGeo();
+  // nuvens em camada: elipsoides achatadas claras (opacas, escrevem depth)
+  for(let i=0;i<26;i++){
+    const a=rnd()*Math.PI*2, r=140+rnd()*220, x=Math.cos(a)*r, z=Math.sin(a)*r, y=70+rnd()*55;
+    const s=16+rnd()*26;
+    esfera(g,x,y,z,s,s*0.20,s*0.55,[1.02,0.97,0.92],3);
+    esfera(g,x+s*0.5,y+2,z+s*0.2,s*0.6,s*0.16,s*0.4,[1.0,0.95,0.90],3);
+  }
+  return g;
+}
+/* helicóptero de resgate: peças separadas p/ rotor girar */
+function construirCorpoHeli(){
+  const g=novaGeo(), laranja=[0.92,0.40,0.10], branco=[0.96,0.95,0.92],
+        vidro=[0.10,0.20,0.28], escuro=[0.16,0.17,0.19];
+  esfera(g,0,0,0.4,1.55,1.45,2.6,laranja,0);                  // fuselagem
+  esfera(g,0,0.28,-1.55,1.28,1.18,1.25,vidro,4);              // cabine de vidro (frente -z)
+  caixa(g,0,-0.95,0.2,2.5,0.55,3.6,branco,0,0);               // barriga branca
+  caixa(g,0,0.55,0.9,2.9,0.5,0.9,branco,0,0);                 // faixa lateral
+  caixa(g,0,1.42,0.55,1.5,0.55,1.9,escuro,0,0);               // caixa do motor
+  cilindro(g,0.75,1.35,1.5,0.30,0.34,0.9,8,escuro,0,true);    // escapamentos
+  cilindro(g,-0.75,1.35,1.5,0.30,0.34,0.9,8,escuro,0,true);
+  cilindro(g,0,0.45,4.6,0.52,0.20,4.6,9,laranja,0,true);      // boom da cauda
+  caixa(g,0,1.25,6.75,0.16,1.7,0.95,laranja,0,0);             // deriva vertical
+  caixa(g,0,1.95,6.75,0.20,0.5,1.0,branco,0,0);
+  caixa(g,0,0.62,6.2,2.3,0.14,0.7,branco,0,0);                // estabilizador
+  esfera(g,0,0.45,6.9,0.34,0.34,0.34,escuro,0);               // cubo rotor cauda
+  [-1.15,1.15].forEach(x=>{                                   // esquis
+    cilindro(g,x,-1.95,0.1,0.11,0.11,4.4,7,escuro,0,true);
+    cilindro(g,x*0.8,-1.5,-1.1,0.09,0.09,1.0,6,escuro,0);
+    cilindro(g,x*0.8,-1.5,1.3,0.09,0.09,1.0,6,escuro,0);
+  });
+  cilindro(g,0,1.95,0.45,0.17,0.17,0.75,8,escuro,0);          // mastro
+  esfera(g,0,-0.2,-2.45,0.30,0.30,0.30,[1.0,0.85,0.4],3);     // farol
+  caixa(g,1.62,0.1,-0.4,0.10,0.85,0.30,branco,0,3);           // cruz de resgate (laterais)
+  caixa(g,1.62,0.1,-0.4,0.10,0.30,0.85,branco,0,3);
+  caixa(g,-1.62,0.1,-0.4,0.10,0.85,0.30,branco,0,3);
+  caixa(g,-1.62,0.1,-0.4,0.10,0.30,0.85,branco,0,3);
+  return g;
+}
+function construirRotor(){
+  const g=novaGeo(), escuro=[0.13,0.13,0.15], ponta=[0.98,0.80,0.15];
+  esfera(g,0,0,0,0.42,0.30,0.42,escuro,0);
+  for(let i=0;i<4;i++){
+    const a=i*Math.PI/2;
+    caixa(g,Math.cos(a)*3.6,0.05,Math.sin(a)*3.6,7.0,0.09,0.52,escuro,-a,0);
+    caixa(g,Math.cos(a)*6.9,0.06,Math.sin(a)*6.9,0.7,0.10,0.54,ponta,-a,0);
+  }
+  return g;
+}
+function construirRotorCauda(){
+  const g=novaGeo(), escuro=[0.13,0.13,0.15];
+  caixa(g,0,0,0,0.09,2.1,0.34,escuro,0,0);
+  caixa(g,0,0,0,0.09,0.34,2.1,escuro,0,0);
+  return g;
+}
+function construirCaixa(){
+  const g=novaGeo(), madeira=[0.62,0.44,0.24], faixa=[0.90,0.25,0.15];
+  caixa(g,0,0,0,2.0,1.6,2.0,madeira,0,0);
+  caixa(g,0,0.86,0,2.15,0.18,2.15,[0.72,0.52,0.30],0,0);
+  caixa(g,0,0,1.02,2.05,0.42,0.08,faixa,0,3);
+  caixa(g,0,0,-1.02,2.05,0.42,0.08,faixa,0,3);
+  caixa(g,1.02,0,0,0.08,0.42,2.05,faixa,0,3);
+  caixa(g,-1.02,0,0,0.08,0.42,2.05,faixa,0,3);
+  cone(g,0,1.7,0,0.55,0.9,4,[1.0,0.75,0.2],3);                // marcador girando
+  return g;
+}
+function construirFeixe(){
+  const g=novaGeo();
+  cilindro(g,0,15,0,1.5,2.6,30,14,[1.0,0.72,0.25],3);
+  return g;
+}
+function construirSombra(){
+  const g=novaGeo();
+  for(let i=0;i<18;i++){
+    const a0=i/18*Math.PI*2, a1=(i+1)/18*Math.PI*2;
+    tri(g,[0,0,0],[Math.cos(a0)*3.4,0,Math.sin(a0)*4.6],[Math.cos(a1)*3.4,0,Math.sin(a1)*4.6],
+        [0.02,0.05,0.04],3);
+  }
+  return g;
+}
+function posicionarCaixas(){
+  CRATES.length=0; let tent=0;
+  while(CRATES.length<TOTAL_CAIXAS&&tent<4000){
+    tent++;
+    const a=rnd()*Math.PI*2, r=18+rnd()*72, x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const h=alturaTerreno(x,z);
+    if(h<1.2||h>16||inclinacao(x,z)>0.45) continue;
+    if(CRATES.some(c=>Math.hypot(c.x-x,c.z-z)<26)) continue;
+    CRATES.push({x:x, y:h+0.95, z:z});
+  }
+}
+
+/* ============ WebGL puro ============ */
+const canvas=document.getElementById("c");
+const gl=canvas.getContext("webgl",{antialias:true,alpha:false,depth:true,stencil:false,preserveDrawingBuffer:false});
+const VS=[
+"attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCor; attribute vec2 aMisc;",
+"uniform mat4 uMVP; uniform mat4 uModel; uniform float uTempo;",
+"varying vec3 vNor; varying vec3 vCor; varying vec3 vMundo; varying vec2 vMisc;",
+"void main(){ vec3 p=aPos;",
+" float bal=aMisc.x;",
+" if(bal>0.001){ float f=sin(uTempo*1.7+aPos.x*0.35+aPos.z*0.28);",
+"   p.x+=f*0.22*bal; p.z+=cos(uTempo*1.3+aPos.z*0.3)*0.14*bal; p.y-=abs(f)*0.06*bal; }",
+" vec4 m=uModel*vec4(p,1.0); vMundo=m.xyz;",
+" vNor=normalize(mat3(uModel[0].xyz,uModel[1].xyz,uModel[2].xyz)*aNor);",
+" vCor=aCor; vMisc=aMisc; gl_Position=uMVP*vec4(p,1.0); }"
+].join("\n");
+const FS=[
+"precision mediump float;",
+"varying vec3 vNor; varying vec3 vCor; varying vec3 vMundo; varying vec2 vMisc;",
+"uniform vec3 uSol; uniform vec3 uCam; uniform float uTempo; uniform float uAlpha;",
+"vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }",
+"void main(){",
+" vec3 V=normalize(uCam-vMundo); float tipo=vMisc.y; vec3 cor;",
+" if(tipo>0.5&&tipo<1.5){",                                    // céu gradiente + sol
+"   vec3 d=normalize(vMundo-uCam); float h=clamp(d.y,-0.08,1.0);",
+"   cor=mix(vec3(0.99,0.72,0.45),vec3(0.30,0.55,0.85),pow(max(h,0.0),0.55));",
+"   float s=max(dot(d,uSol),0.0);",
+"   cor+=vec3(1.0,0.62,0.30)*pow(s,18.0)*0.55+vec3(1.0,0.85,0.6)*pow(s,700.0)*3.2;",
+" } else if(tipo>1.5&&tipo<2.5){",                             // mar fresnel + espuma
+"   float ond=sin(vMundo.x*0.55+uTempo*1.4)*sin(vMundo.z*0.48-uTempo*1.1);",
+"   float ond2=sin(vMundo.x*0.13-uTempo*0.6+vMundo.z*0.17);",
+"   vec3 N=normalize(vec3(ond*0.10+ond2*0.06,1.0,ond*0.08));",
+"   float fres=pow(1.0-max(dot(N,V),0.0),3.0);",
+"   cor=mix(vec3(0.015,0.28,0.38),vec3(0.55,0.78,0.90),0.18+fres*0.75);",
+"   vec3 R=reflect(-uSol,N); cor+=vec3(1.0,0.7,0.42)*pow(max(dot(R,V),0.0),90.0)*1.4;",
+"   float esp=vCor.r*(0.65+0.35*sin(uTempo*2.2+vMundo.x*0.8+vMundo.z*0.7));",
+"   cor=mix(cor,vec3(0.97,0.98,0.96),clamp(esp,0.0,1.0)*0.85);",
+" } else {",
+"   vec3 N=normalize(vNor);",
+"   float dif=max(dot(N,uSol),0.0);",
+"   vec3 amb=mix(vec3(0.30,0.34,0.30),vec3(0.45,0.58,0.78),N.y*0.5+0.5);",
+"   cor=vCor*(amb*0.75+vec3(1.15,0.88,0.62)*dif*1.25);",
+"   if(tipo>3.5){ vec3 R=reflect(-uSol,N);",                    // vidro
+"     cor+=vec3(0.7,0.85,1.0)*pow(max(dot(R,V),0.0),60.0)*1.2;",
+"     cor+=vec3(0.25,0.4,0.55)*pow(1.0-max(dot(N,V),0.0),2.0); }",
+"   if(tipo>2.5&&tipo<3.5) cor=vCor*(0.85+0.3*dif);",          // emissivo suave
+" }",
+" if(tipo<0.5||tipo>1.5){",                                    // névoa aérea
+"   float dist=length(uCam-vMundo);",
+"   float f=1.0-exp(-dist*dist*0.000011);",
+"   cor=mix(cor,vec3(0.96,0.72,0.50),clamp(f,0.0,0.82)); }",
+" cor=aces(cor*1.12); cor=pow(cor,vec3(0.82));",
+" gl_FragColor=vec4(cor,uAlpha); }"
+].join("\n");
+function compilar(tipo, fonte){
+  const s=gl.createShader(tipo); gl.shaderSource(s,fonte); gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog=gl.createProgram();
+gl.attachShader(prog,compilar(gl.VERTEX_SHADER,VS));
+gl.attachShader(prog,compilar(gl.FRAGMENT_SHADER,FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const LOC={};
+["aPos","aNor","aCor","aMisc"].forEach(n=>LOC[n]=gl.getAttribLocation(prog,n));
+["uMVP","uModel","uTempo","uSol","uCam","uAlpha"].forEach(n=>LOC[n]=gl.getUniformLocation(prog,n));
+function subirGeo(g){
+  const mk=(arr,sz)=>{ const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(arr),gl.STATIC_DRAW); return {b:b,sz:sz}; };
+  return {p:mk(g.p,3), n:mk(g.n,3), col:mk(g.col,3), misc:mk(g.misc,2), qtd:g.p.length/3};
+}
+const geoCeu=subirGeo(construirCeu());
+const geoNuvens=subirGeo(construirNuvens()); // logo apos o ceu: mesma ordem de rnd de antes
+const geoIlha=subirGeo(construirIlha());
+const geoMarExterno=subirGeo(construirMarExterno());
+const geoMar=subirGeo(construirMar());
+const geoVeg=subirGeo(construirVegetacao());
+const geoCorpo=subirGeo(construirCorpoHeli());
+const geoRotor=subirGeo(construirRotor());
+const geoRotorCauda=subirGeo(construirRotorCauda());
+const geoCaixa=subirGeo(construirCaixa());
+const geoFeixe=subirGeo(construirFeixe());
+const geoSombra=subirGeo(construirSombra());
+posicionarCaixas();
+
+/* partículas: borrifo do rotor + poeira dourada */
+const N_PART=90, partPos=new Float32Array(N_PART*3), partVel=[];
+for(let i=0;i<N_PART;i++){ partVel.push([0,0,0]); partPos[i*3+1]=-50; }
+const bufPart=gl.createBuffer();
+const VS_P="attribute vec3 aPos; uniform mat4 uMVP; void main(){ vec4 clip=uMVP*vec4(aPos,1.0); gl_Position=clip; gl_PointSize=clamp(64.0/max(clip.w,1.0),1.25,4.0); }"; // teto 4 px: nunca cobre cena/heli/HUD
+const FS_P="precision mediump float; void main(){ vec2 d=gl_PointCoord-0.5; float r2=dot(d,d); if(r2>0.25) discard; gl_FragColor=vec4(1.0,0.92,0.78,0.28*(1.0-smoothstep(0.05,0.25,r2))); }";
+const progP=gl.createProgram();
+gl.attachShader(progP,compilar(gl.VERTEX_SHADER,VS_P));
+gl.attachShader(progP,compilar(gl.FRAGMENT_SHADER,FS_P));
+gl.linkProgram(progP);
+const locPartPos=gl.getAttribLocation(progP,"aPos"), locPartMVP=gl.getUniformLocation(progP,"uMVP");
+
+/* ============ matrizes ============ */
+function perspectiva(fov, asp, perto, longe){
+  const f=1/Math.tan(fov/2), nf=1/(perto-longe);
+  return [f/asp,0,0,0, 0,f,0,0, 0,0,(longe+perto)*nf,-1, 0,0,2*longe*perto*nf,0];
+}
+function olhar(olho, alvo, cima){
+  const z=norm3([olho[0]-alvo[0],olho[1]-alvo[1],olho[2]-alvo[2]]);
+  const x=norm3([cima[1]*z[2]-cima[2]*z[1], cima[2]*z[0]-cima[0]*z[2], cima[0]*z[1]-cima[1]*z[0]]);
+  const y=[z[1]*x[2]-z[2]*x[1], z[2]*x[0]-z[0]*x[2], z[0]*x[1]-z[1]*x[0]];
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+          -(x[0]*olho[0]+x[1]*olho[1]+x[2]*olho[2]),
+          -(y[0]*olho[0]+y[1]*olho[1]+y[2]*olho[2]),
+          -(z[0]*olho[0]+z[1]*olho[1]+z[2]*olho[2]),1];
+}
+function mult(a,b){
+  const o=new Array(16).fill(0);
+  for(let c=0;c<4;c++) for(let r=0;r<4;r++)
+    for(let k=0;k<4;k++) o[c*4+r]+=a[k*4+r]*b[c*4+k];
+  return o;
+}
+function modelo(px,py,pz, ry,rx,rz, esc){
+  const cy=Math.cos(ry),sy=Math.sin(ry),cx=Math.cos(rx),sx=Math.sin(rx),cz=Math.cos(rz),sz=Math.sin(rz);
+  const Ry=[cy,0,-sy,0, 0,1,0,0, sy,0,cy,0, 0,0,0,1];
+  const Rx=[1,0,0,0, 0,cx,sx,0, 0,-sx,cx,0, 0,0,0,1];
+  const Rz=[cz,sz,0,0, -sz,cz,0,0, 0,0,1,0, 0,0,0,1];
+  let m=mult(Ry,mult(Rx,Rz));
+  const s=esc||1;
+  for(let i=0;i<12;i++) m[i]*=s;
+  m[12]=px; m[13]=py; m[14]=pz;
+  return m;
+}
+const IDENT=modelo(0,0,0,0,0,0,1);
+
+/* ============ entrada ============ */
+addEventListener("keydown",e=>{ keys[e.code]=true;
+  if(e.code==="Space") e.preventDefault();
+  if(e.code==="KeyR") reiniciar(); });
+addEventListener("keyup",e=>{ keys[e.code]=false; });
+document.querySelectorAll(".toque button").forEach(b=>{
+  const k=b.getAttribute("data-k");
+  b.addEventListener("pointerdown",e=>{ e.preventDefault(); keys[k]=true; });
+  ["pointerup","pointerleave","pointercancel"].forEach(ev=>b.addEventListener(ev,()=>{ keys[k]=false; }));
+});
+document.getElementById("btnRestart").addEventListener("click",reiniciar);
+function redimensionar(){
+  const dpr=Math.min(devicePixelRatio||1,2);
+  const w=Math.round(innerWidth*dpr), h=Math.round(innerHeight*dpr);
+  if(canvas.width!==w||canvas.height!==h){ canvas.width=w; canvas.height=h; }
+  gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
+}
+addEventListener("resize",redimensionar); redimensionar();
+
+/* ============ lógica ============ */
+function reiniciar(){
+  pos=[0,16,62]; vel=[0,0,0]; vy=0; yaw=0; pitchVis=0; rollVis=0;
+  score=0; crateIdx=0; tempo=0; estado="voando"; camPos=[0,22,84];
+  posicionarCaixas();
+  document.getElementById("msg").style.display="none";
+}
+function atualizar(dt){
+  rotorA+=dt*28;
+  if(estado!=="voando") return;
+  tempo+=dt;
+  const frente=[Math.sin(yaw),0,-Math.cos(yaw)];   // yaw=0 -> -z (ilha)
+  const direita=[Math.cos(yaw),0,Math.sin(yaw)];   // direita da tela
+  let giro=0, empuxo=0, sobe=0;
+  if(keys["KeyA"]||keys["ArrowLeft"]) giro-=1;     // A = esquerda
+  if(keys["KeyD"]||keys["ArrowRight"]) giro+=1;    // D = direita
+  if(keys["KeyW"]||keys["ArrowUp"]) empuxo+=1;
+  if(keys["KeyS"]||keys["ArrowDown"]) empuxo-=0.6;
+  if(keys["Space"]) sobe+=1;
+  if(keys["ShiftLeft"]||keys["ShiftRight"]) sobe-=1;
+  yaw+=giro*1.55*dt;  // d(forward)/d(yaw)=direita: yaw+ vira p/ direita da tela
+  const ACEL=26;
+  vel[0]+=frente[0]*empuxo*ACEL*dt; vel[2]+=frente[2]*empuxo*ACEL*dt;
+  const arrasto=Math.exp(-dt*0.85);
+  vel[0]*=arrasto; vel[2]*=arrasto;
+  const vHoriz=Math.hypot(vel[0],vel[2]), VMAX=34;
+  if(vHoriz>VMAX){ vel[0]*=VMAX/vHoriz; vel[2]*=VMAX/vHoriz; }
+  vy+=(sobe*22-vy*2.2)*dt;
+  pos[0]+=vel[0]*dt; pos[2]+=vel[2]*dt; pos[1]+=vy*dt;
+  const distCentro=Math.hypot(pos[0],pos[2]);
+  if(distCentro>190){ pos[0]*=190/distCentro; pos[2]*=190/distCentro; }
+  const chao=Math.max(alturaTerreno(pos[0],pos[2]),0)+2.6;  // colisão c/ terreno/mar
+  if(pos[1]<chao){ pos[1]=chao; if(vy<0) vy=0; }
+  if(pos[1]>70){ pos[1]=70; if(vy>0) vy=0; }
+  const alvoPitch=clamp(empuxo*0.30+vHoriz*0.006,0,0.42)*(empuxo<0?-0.5:1);
+  const alvoRoll=clamp(-giro*0.42,-0.45,0.45);
+  pitchVis+=(alvoPitch-pitchVis)*Math.min(1,dt*4);
+  rollVis+=(alvoRoll-rollVis)*Math.min(1,dt*4);
+  // coleta: pairar perto da caixa ativa
+  const cx=CRATES[crateIdx];
+  if(cx){
+    const d=Math.hypot(pos[0]-cx.x,pos[1]-(cx.y+2.2),pos[2]-cx.z);
+    if(d<5.2){
+      score++; crateIdx++;
+      if(crateIdx>=TOTAL_CAIXAS){
+        estado="fim";
+        document.getElementById("msgTexto").textContent=
+          "Você recolheu as "+TOTAL_CAIXAS+" caixas em "+tempo.toFixed(1).replace(".",",")+" segundos. A ilha agradece, piloto!";
+        document.getElementById("msg").style.display="block";
+      }
+    }
+  }
+  // partículas do rotor wash
+  for(let i=0;i<N_PART;i++){
+    partPos[i*3]+=partVel[i][0]*dt; partPos[i*3+1]+=partVel[i][1]*dt; partPos[i*3+2]+=partVel[i][2]*dt;
+    partVel[i][1]-=dt*3;
+    if(partPos[i*3+1]<-10||Math.random()<dt*0.35){
+      const a=Math.random()*Math.PI*2, r=2.5+Math.random()*4;
+      partPos[i*3]=pos[0]+Math.cos(a)*r; partPos[i*3+1]=pos[1]-2.2; partPos[i*3+2]=pos[2]+Math.sin(a)*r;
+      partVel[i]=[Math.cos(a)*(2+Math.random()*3),-1.2-Math.random()*2,Math.sin(a)*(2+Math.random()*3)];
+    }
+  }
+  // HUD
+  document.getElementById("hudScore").textContent="Caixas: "+score+"/"+TOTAL_CAIXAS;
+  document.getElementById("hudTempo").textContent="Tempo: "+tempo.toFixed(1).replace(".",",")+" s";
+  if(cx){
+    const dx=cx.x-pos[0], dz=cx.z-pos[2];
+    const dist=Math.hypot(dx,dz);
+    document.getElementById("hudDist").textContent=Math.round(dist)+" m";
+    const rumoAlvo=Math.atan2(dx,-dz);            // mesmo referencial do yaw
+    let rel=rumoAlvo-yaw;
+    document.getElementById("seta").style.transform="rotate("+(-90+rel*180/Math.PI)+"deg)";
+  }
+}
+
+/* ============ desenho ============ */
+function desenharGeo(g, matModelo, vp, alpha){
+  gl.uniformMatrix4fv(LOC.uModel,false,matModelo);
+  gl.uniformMatrix4fv(LOC.uMVP,false,mult(vp,matModelo));
+  gl.uniform1f(LOC.uAlpha,alpha===undefined?1:alpha);
+  const liga=(atributo,buf)=>{ gl.bindBuffer(gl.ARRAY_BUFFER,buf.b);
+    gl.enableVertexAttribArray(atributo); gl.vertexAttribPointer(atributo,buf.sz,gl.FLOAT,false,0,0); };
+  liga(LOC.aPos,g.p); liga(LOC.aNor,g.n); liga(LOC.aCor,g.col); liga(LOC.aMisc,g.misc);
+  gl.drawArrays(gl.TRIANGLES,0,g.qtd);
+}
+let ultimo=performance.now(), tempoGlobal=0;
+function quadro(agora){
+  requestAnimationFrame(quadro);
+  const dt=clamp((agora-ultimo)/1000,0.001,0.05); ultimo=agora; tempoGlobal+=dt;
+  atualizar(dt);
+  // câmera atrás do helicóptero, suave
+  const frente=[Math.sin(yaw),0,-Math.cos(yaw)];
+  const alvoCam=[pos[0]-frente[0]*19, pos[1]+7.5, pos[2]-frente[2]*19];
+  const k=1-Math.exp(-dt*3.2);
+  camPos=[lerp(camPos[0],alvoCam[0],k), lerp(camPos[1],alvoCam[1],k), lerp(camPos[2],alvoCam[2],k)];
+  const chaoCam=Math.max(alturaTerreno(camPos[0],camPos[2]),0)+2.2;
+  if(camPos[1]<chaoCam) camPos[1]=chaoCam;
+  redimensionar(); // viewport todo frame; so realoca se o tamanho mudou
+  // near 0,5 / far 750: camera a 19 m do heli e ceu a 420 m; razao 1500 (era 0,1/900=9000, depth sem precisao)
+  const vp=mult(perspectiva(1.05,gl.drawingBufferWidth/gl.drawingBufferHeight,0.5,750),
+                olhar(camPos,[pos[0]+frente[0]*10,pos[1]+1.2,pos[2]+frente[2]*10],[0,1,0]));
+  // estado limpo ANTES do clear: depthMask/colorMask/scissor afetam o proprio clear (fantasma/smearing)
+  gl.depthMask(true); gl.colorMask(true,true,true,true);
+  gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE); // winding misto: capim/frondes sao dupla face
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.clearDepth(1);
+  gl.clearColor(0.93,0.68,0.45,1); // = horizonte do ceu/nevoa apos tonemap
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT); // cor + profundidade, todo frame, passe principal
+  gl.useProgram(prog);
+  gl.uniform1f(LOC.uTempo,tempoGlobal);
+  gl.uniform3fv(LOC.uSol,SOL); gl.uniform3fv(LOC.uCam,camPos);
+  // ceu primeiro SEM escrever depth: a esfera de 420 m nao pode ocluir mar (canto a 458 m ja no inicio) nem nuvens
+  gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+  desenharGeo(geoCeu,modelo(camPos[0],camPos[1],camPos[2],0,0,0,1),vp); // centrada na camera: preenche qualquer angulo
+  gl.depthMask(true); gl.depthFunc(gl.LESS);
+  // opacos (blend desligado, escrevem depth): nuvens, mar, ilha, vegetacao, caixas, helicoptero
+  desenharGeo(geoNuvens,IDENT,vp);
+  desenharGeo(geoMarExterno,IDENT,vp); // mar de fundo ate o horizonte, antes do detalhado
+  desenharGeo(geoMar,IDENT,vp);
+  desenharGeo(geoIlha,IDENT,vp);
+  desenharGeo(geoVeg,IDENT,vp);
+  for(let i=crateIdx;i<CRATES.length;i++){
+    const c=CRATES[i];
+    desenharGeo(geoCaixa,modelo(c.x,c.y+Math.sin(tempoGlobal*2+i)*0.12,c.z,tempoGlobal*0.6+i,0,0,1),vp);
+  }
+  // helicóptero: yaw visual = -yaw porque o modelo aponta p/ -z e Ry gira ao contrário
+  const mHeli=modelo(pos[0],pos[1]+Math.sin(tempoGlobal*2.3)*0.12,pos[2],-yaw,-pitchVis,rollVis,1); // -pitchVis: nariz p/ baixo ao acelerar
+  desenharGeo(geoCorpo,mHeli,vp);
+  desenharGeo(geoRotor,mult(mHeli,modelo(0,2.35,0.45,rotorA,0,0,1)),vp);
+  desenharGeo(geoRotorCauda,mult(mHeli,modelo(0.42,0.45,6.9,0,0,rotorA*2.7,1)),vp);
+  // transparentes POR ULTIMO, longe -> perto, sem escrever depth (testam contra os opacos):
+  // feixe na frente do heli tinge o heli; atras, o depth do heli o oclui. Antes o heli opaco apagava o feixe.
+  const ativa=CRATES[crateIdx];
+  const altChao=Math.max(alturaTerreno(pos[0],pos[2]),0);
+  const alturaSobre=clamp(pos[1]-altChao,2,60);
+  const sombraX=pos[0]-SOL[0]*alturaSobre*0.9, sombraZ=pos[2]-SOL[2]*alturaSobre*0.9;
+  const distCam=(x,y,z)=>Math.hypot(x-camPos[0],y-camPos[1],z-camPos[2]);
+  const transparentes=[];
+  if(ativa) transparentes.push({d:distCam(ativa.x,ativa.y+15,ativa.z), desenha:()=>{
+    gl.useProgram(prog);
+    desenharGeo(geoFeixe,modelo(ativa.x,ativa.y,ativa.z,tempoGlobal*0.8,0,0,1),vp,0.30); }});
+  transparentes.push({d:distCam(sombraX,altChao,sombraZ), desenha:()=>{
+    gl.useProgram(prog);
+    // +0,30 sobre o chao (era 0,18): menos z-fighting da elipse plana contra a encosta
+    desenharGeo(geoSombra,modelo(sombraX,altChao+0.30,sombraZ,
+                -yaw,0,0,clamp(1.5-alturaSobre*0.012,0.55,1.4)),vp,clamp(0.5-alturaSobre*0.006,0.12,0.45)); }});
+  transparentes.push({d:distCam(pos[0],pos[1],pos[2]), desenha:()=>{
+    gl.useProgram(progP);
+    gl.uniformMatrix4fv(locPartMVP,false,vp);
+    gl.bindBuffer(gl.ARRAY_BUFFER,bufPart);
+    gl.bufferData(gl.ARRAY_BUFFER,partPos,gl.DYNAMIC_DRAW);
+    // desliga os atributos do programa principal: ficavam ligados a buffers pequenos
+    // (rotor de cauda, 72 vertices) num draw de 320 pontos -> draw invalido/lixo
+    [LOC.aPos,LOC.aNor,LOC.aCor,LOC.aMisc].forEach(a=>{
+      if(a>=0&&a!==locPartPos) gl.disableVertexAttribArray(a); });
+    gl.enableVertexAttribArray(locPartPos);
+    gl.vertexAttribPointer(locPartPos,3,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.POINTS,0,N_PART); }});
+  transparentes.sort((a,b)=>b.d-a.d);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false); gl.depthFunc(gl.LEQUAL); // LEQUAL: transparente coplanar nao pisca
+  transparentes.forEach(t=>t.desenha());
+  gl.depthMask(true); gl.depthFunc(gl.LESS); gl.disable(gl.BLEND);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Lago das Lanternas — Patinador</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#16233f;font-family:Georgia,'Times New Roman',serif;color:#fff8ea}
+#glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.hud{position:fixed;top:14px;left:14px;background:#101d33;border:2px solid #f2b04e;border-radius:14px;padding:12px 16px;min-width:210px;box-shadow:0 10px 28px rgba(0,0,0,.45);z-index:5}
+.hud h1{font-size:19px;letter-spacing:.4px;color:#ffd98a;margin-bottom:6px}
+.hud p{font-family:Verdana,sans-serif;font-size:13px;line-height:1.65;color:#eef4ff}
+.hud b{color:#ffd98a}
+#dica{position:fixed;top:14px;right:14px;background:#101d33;border:2px solid #35507c;border-radius:14px;padding:11px 15px;font-family:Verdana,sans-serif;font-size:12.5px;line-height:1.7;color:#dbe8ff;z-index:5;text-align:right}
+#msgBox{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#101d33;border:3px solid #f2b04e;border-radius:20px;padding:28px 34px;text-align:center;z-index:9;box-shadow:0 24px 60px rgba(0,0,0,.55);display:none;max-width:min(92vw,460px)}
+#msgTitle{font-size:32px;color:#ffd98a;margin-bottom:10px}
+#msgText{font-family:Verdana,sans-serif;font-size:15px;line-height:1.6;color:#eef4ff;margin-bottom:18px}
+#restartBtn{background:#f2b04e;color:#231603;border:0;border-radius:12px;padding:13px 26px;font-family:Verdana,sans-serif;font-size:16px;font-weight:bold;cursor:pointer}
+#restartBtn:hover{background:#ffc46b}
+#touch{position:fixed;left:0;right:0;bottom:16px;display:none;justify-content:space-between;padding:0 16px;z-index:6;pointer-events:none}
+.grupo{display:flex;gap:12px;pointer-events:auto}
+.tbtn{width:68px;height:68px;border-radius:50%;border:2px solid #f2b04e;background:#101d33;color:#ffd98a;font-size:26px;font-family:Verdana,sans-serif;cursor:pointer;touch-action:none}
+.tbtn:active{background:#f2b04e;color:#231603}
+@media(pointer:coarse){#touch{display:flex}#dica{display:none}}
+@media(max-width:760px){#dica{display:none}.hud{max-width:calc(100vw - 28px)}}
+@media(max-width:640px){.hud{min-width:0;padding:9px 12px}.hud h1{font-size:16px}.hud p{font-size:12px}.tbtn{width:58px;height:58px;font-size:22px}.grupo{gap:8px}#touch{padding:0 10px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="hud">
+<h1>🏮 Lago das Lanternas</h1>
+<p>Luzes: <b id="hudScore">0 / 12</b><br>
+Tempo: <b id="hudTime">75s</b> &nbsp; Pontos: <b id="hudPoints">0</b><br>
+Velocidade: <b id="hudSpeed">0 km/h</b></p>
+</div>
+<div id="dica">W / ↑ deslizar &nbsp;·&nbsp; S / ↓ frear<br>A / ← esquerda &nbsp;·&nbsp; D / → direita<br>Espaço: impulso &nbsp;·&nbsp; R: reiniciar<br>Colete as 12 luzes antes do tempo acabar.<br>Blocos de gelo tiram 2 segundos!</div>
+<div id="msgBox"><div id="msgTitle">Você venceu!</div><p id="msgText"></p><button id="restartBtn">Patinar de novo (R)</button></div>
+<div id="touch">
+<div class="grupo"><button class="tbtn" data-k="left" aria-label="Esquerda">◀</button><button class="tbtn" data-k="right" aria-label="Direita">▶</button></div>
+<div class="grupo"><button class="tbtn" data-k="space" aria-label="Impulso">⚡</button></div>
+<div class="grupo"><button class="tbtn" data-k="down" aria-label="Frear">▼</button><button class="tbtn" data-k="up" aria-label="Deslizar">▲</button></div>
+</div>
+<script>
+'use strict';
+/* Lago das Lanternas: WebGL puro, offline, sem biblioteca.
+   Câmera ATRÁS do patinador olhando para a frente do movimento.
+   Frente = (sin(rumo), 0, -cos(rumo)). Com rumo=0 a frente é -Z e a
+   direita da tela é +X; D aumenta rumo (vira para +X = direita) e
+   A diminui rumo (vira para -X = esquerda). Provado por projeção:
+   ponto à frente e acima dá NDC y positivo, deslocamento do D dá NDC x positivo. */
+const canvas=document.getElementById('glcanvas');
+const gl=canvas.getContext('webgl',{antialias:true})||canvas.getContext('experimental-webgl');
+const hudScore=document.getElementById('hudScore'),hudTime=document.getElementById('hudTime');
+const hudPoints=document.getElementById('hudPoints'),hudSpeed=document.getElementById('hudSpeed');
+const msgBox=document.getElementById('msgBox'),msgTitle=document.getElementById('msgTitle'),msgText=document.getElementById('msgText');
+if(!gl){msgBox.style.display='block';msgTitle.textContent='Sem WebGL';msgText.textContent='Este navegador não liberou WebGL, então o lago não abre aqui. Tente um navegador atualizado.';throw new Error('WebGL indisponível');}
+const reduzMovimento=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- estado do jogo (variáveis secas) ---------- */
+const LAGO_X=34, LAGO_Z=24;            // semieixos do lago oval
+const TOTAL_LUZES=12, TEMPO_INICIAL=75;
+let px=0, pz=15, rumo=Math.PI;         // começa no sul do lago, olhando p/ -Z? não: rumo PI => frente +Z... corrigido em reiniciar()
+let velocidade=0, inclinacao=0, passada=0, tempo=TEMPO_INICIAL, pontos=0, coletadas=0;
+let estado='jogando', tempoTotal=0, cooldownBloco=0, impulso=0;
+const teclas={up:false,down:false,left:false,right:false,space:false};
+const luzes=[], blocos=[];
+const SOL=[-0.45,0.16,-0.81];          // sol baixo, atrás das montanhas ao norte
+
+function reiniciar(){
+  px=0; pz=15; rumo=0;                 // frente (0,0,-1): atravessa o lago para o norte
+  velocidade=0; inclinacao=0; passada=0; tempo=TEMPO_INICIAL; pontos=0; coletadas=0;
+  estado='jogando'; cooldownBloco=0; impulso=0;
+  teclas.up=teclas.down=teclas.left=teclas.right=teclas.space=false;
+  luzes.length=0; blocos.length=0;
+  for(let i=0;i<TOTAL_LUZES;i++){
+    const a=i/TOTAL_LUZES*Math.PI*2+0.35, r=0.45+0.4*((i*37)%10)/10;
+    luzes.push({x:Math.cos(a)*LAGO_X*r, z:Math.sin(a)*LAGO_Z*r, pega:false, fase:i*1.7});
+  }
+  const posBlocos=[[-12,-6],[10,-12],[16,6],[-18,8],[-8.5,-14.5],[-7,3.5],[20,-4],[-22,-10]];
+  for(const b of posBlocos) blocos.push({x:b[0],z:b[1],r:1.45,rot:(b[0]*13+b[1]*7)%3});
+  msgBox.style.display='none';
+  atualizarHUD();
+}
+function frente(){ return [Math.sin(rumo),-Math.cos(rumo)]; }
+function passo(dt){
+  if(estado!=='jogando') return;
+  tempo-=dt; tempoTotal+=dt;
+  if(cooldownBloco>0) cooldownBloco-=dt;
+  if(impulso>0) impulso-=dt;
+  const giro=1.05*(0.55+Math.min(1,Math.abs(velocidade)/12)*0.65);
+  if(teclas.left)  rumo-=giro*dt;      // A: esquerda da tela
+  if(teclas.right) rumo+=giro*dt;      // D: direita da tela
+  const alvoIncl=(teclas.left?-0.38:0)+(teclas.right?0.38:0);
+  inclinacao+=(alvoIncl-inclinacao)*Math.min(1,dt*7);
+  if(teclas.up) velocidade+=8.5*dt;
+  if(teclas.down) velocidade-=15*dt;
+  if(teclas.space&&impulso<=0&&velocidade>2){ velocidade+=5; impulso=1.6; }
+  velocidade-=velocidade*0.30*dt;      // atrito do gelo: desliza longe
+  const teto=impulso>0?16:13;          // impulso passa do teto normal sem desperdiçar
+  velocidade=Math.max(-3.5,Math.min(teto,velocidade));
+  const f=frente();
+  px+=f[0]*velocidade*dt; pz+=f[1]*velocidade*dt;
+  passada+=Math.abs(velocidade)*dt*0.85;
+  /* margem de neve: empurra de volta para o gelo */
+  const e=(px*px)/(LAGO_X*LAGO_X)+(pz*pz)/(LAGO_Z*LAGO_Z);
+  if(e>0.94){
+    const s=Math.sqrt(0.94/e); px*=s; pz*=s;
+    velocidade*=Math.exp(-1.6*dt);   // neve freia por tempo, não por frame
+    /* desliza ao longo da margem em vez de travar */
+    const tang=Math.atan2(pz/LAGO_Z,px/LAGO_X)+Math.PI/2;
+    let dif=tang-rumo; while(dif>Math.PI)dif-=Math.PI*2; while(dif<-Math.PI)dif+=Math.PI*2;
+    if(Math.abs(dif)>Math.PI/2) dif+=dif>0?-Math.PI:Math.PI;
+    rumo+=dif*Math.min(1,dt*2.2);
+  }
+  /* blocos de gelo: colisão circular, rebote e -2s */
+  for(const b of blocos){
+    const dx=px-b.x,dz=pz-b.z,d2=dx*dx+dz*dz,rr=b.r+0.55;
+    if(d2<rr*rr&&d2>0.0001){
+      const d=Math.sqrt(d2), nx=dx/d, nz=dz/d;
+      px=b.x+nx*rr; pz=b.z+nz*rr;
+      /* desliza ao redor do bloco em vez de travar de frente nele */
+      const f2=frente(), dot=f2[0]*nx+f2[1]*nz;
+      if(dot<0){
+        let gx=f2[0]-1.7*dot*nx, gz=f2[1]-1.7*dot*nz;
+        const gl=Math.hypot(gx,gz)||1; gx/=gl; gz/=gl;
+        rumo=Math.atan2(gx,-gz);
+      }
+      if(cooldownBloco<=0){ tempo-=2; pontos=Math.max(0,pontos-40); cooldownBloco=1.2; velocidade*=0.5; }
+    }
+  }
+  /* coletar luzes */
+  for(const l of luzes){
+    if(l.pega) continue;
+    const dx=px-l.x,dz=pz-l.z;
+    if(dx*dx+dz*dz<3.61){   /* coleta a até 1,9 m */ l.pega=true; coletadas++; pontos+=100; }
+  }
+  if(coletadas>=TOTAL_LUZES){
+    pontos+=Math.round(tempo)*15; estado='vitoria';
+    mostrarMsg('🏮 Lago iluminado!','Você coletou as 12 luzes com '+Math.ceil(tempo)+'s de sobra e fez '+pontos+' pontos. As lanternas aprovam a coreografia.');
+  }else if(tempo<=0){
+    tempo=0; estado='derrota';
+    mostrarMsg('O gelo escureceu…','O tempo acabou com '+coletadas+' de 12 luzes e '+pontos+' pontos. Aperte R e deslize mais rápido, usando o impulso com espaço.');
+  }
+  atualizarHUD();
+}
+function mostrarMsg(t,txt){ msgTitle.textContent=t; msgText.textContent=txt; msgBox.style.display='block'; }
+function atualizarHUD(){
+  hudScore.textContent=coletadas+' / '+TOTAL_LUZES;
+  hudTime.textContent=Math.ceil(tempo)+'s';
+  hudTime.style.color=tempo<12?'#ff9a7a':'';
+  hudPoints.textContent=pontos;
+  hudSpeed.textContent=Math.round(Math.abs(velocidade)*3.6)+' km/h';
+}
+
+/* ---------- matemática de matrizes (coluna-maior, padrão WebGL) ---------- */
+function perspectiva(fov,asp,perto,longe){
+  const f=1/Math.tan(fov/2),m=new Float32Array(16);
+  m[0]=f/asp;m[5]=f;m[10]=(longe+perto)/(perto-longe);m[11]=-1;m[14]=2*longe*perto/(perto-longe);
+  return m;
+}
+function olharPara(olho,alvo){
+  let zx=olho[0]-alvo[0],zy=olho[1]-alvo[1],zz=olho[2]-alvo[2];
+  let l=Math.hypot(zx,zy,zz); zx/=l;zy/=l;zz/=l;
+  let xx=zz,xy=0,xz=-zx; l=Math.hypot(xx,xy,xz)||1; xx/=l;xz/=l;   // direita = cima × z = (zz,0,-zx); o sinal trocado punha a cena de cabeça para baixo (roll 180°) e espelhava A/D
+  const yx=zy*xz-zz*xy, yy=zz*xx-zx*xz, yz=zx*xy-zy*xx;
+  const m=new Float32Array(16);
+  m[0]=xx;m[1]=yx;m[2]=zx;m[4]=xy;m[5]=yy;m[6]=zy;m[8]=xz;m[9]=yz;m[10]=zz;
+  m[12]=-(xx*olho[0]+xy*olho[1]+xz*olho[2]);
+  m[13]=-(yx*olho[0]+yy*olho[1]+yz*olho[2]);
+  m[14]=-(zx*olho[0]+zy*olho[1]+zz*olho[2]); m[15]=1;
+  return m;
+}
+function multiplicar(a,b){
+  const m=new Float32Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++){
+    let s=0; for(let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k]; m[c*4+r]=s;
+  }
+  return m;
+}
+function modelo(x,y,z,rotY,rotX,rotZ,sx,sy,sz){
+  const cy=Math.cos(rotY),sy2=Math.sin(rotY),cx=Math.cos(rotX),sx2=Math.sin(rotX),cz=Math.cos(rotZ),sz2=Math.sin(rotZ);
+  /* R = Ry * Rx * Rz, depois escala e translação */
+  const m=new Float32Array(16);
+  m[0]=(cy*cz+sy2*sx2*sz2)*sx;  m[1]=(cx*sz2)*sx;            m[2]=(-sy2*cz+cy*sx2*sz2)*sx;
+  m[4]=(-cy*sz2+sy2*sx2*cz)*sy; m[5]=(cx*cz)*sy;             m[6]=(sy2*sz2+cy*sx2*cz)*sy;
+  m[8]=(sy2*cx)*sz;             m[9]=(-sx2)*sz;              m[10]=(cy*cx)*sz;
+  m[12]=x;m[13]=y;m[14]=z;m[15]=1;
+  return m;
+}
+const IDENTIDADE=modelo(0,0,0,0,0,0,1,1,1);
+
+/* ---------- ruído procedural determinístico ---------- */
+function hash2(x,y){ const s=Math.sin(x*127.1+y*311.7)*43758.5453; return s-Math.floor(s); }
+function ruido(x,y){
+  const xi=Math.floor(x),yi=Math.floor(y),xf=x-xi,yf=y-yi;
+  const u=xf*xf*(3-2*xf),v=yf*yf*(3-2*yf);
+  return hash2(xi,yi)*(1-u)*(1-v)+hash2(xi+1,yi)*u*(1-v)+hash2(xi,yi+1)*(1-u)*v+hash2(xi+1,yi+1)*u*v;
+}
+function fbm(x,y){ return ruido(x,y)*0.55+ruido(x*2.1,y*2.1)*0.28+ruido(x*4.3,y*4.3)*0.17; }
+
+/* ---------- construtor de malhas: posição, normal suave, cor ---------- */
+function novaMalha(){ return {pos:[],nor:[],cor:[],idx:[]}; }
+function vertice(m,x,y,z,nx,ny,nz,cor){
+  m.pos.push(x,y,z); m.nor.push(nx,ny,nz); m.cor.push(cor[0],cor[1],cor[2]);
+  return m.pos.length/3-1;
+}
+function triangulo(m,a,b,c){ m.idx.push(a,b,c); }
+/* aplica uma primitiva unitária (pos/nor/idx) com matriz de modelo e cor */
+function porPrimitiva(m,prim,mat,cor){
+  const base=m.pos.length/3;
+  for(let i=0;i<prim.pos.length;i+=3){
+    const x=prim.pos[i],y=prim.pos[i+1],z=prim.pos[i+2];
+    const wx=mat[0]*x+mat[4]*y+mat[8]*z+mat[12];
+    const wy=mat[1]*x+mat[5]*y+mat[9]*z+mat[13];
+    const wz=mat[2]*x+mat[6]*y+mat[10]*z+mat[14];
+    let nx=prim.nor[i],ny=prim.nor[i+1],nz=prim.nor[i+2];
+    /* normal: rotação apenas (escala uniforme por eixo aproxima bem aqui) */
+    const rx=mat[0]*nx+mat[4]*ny+mat[8]*nz, ry=mat[1]*nx+mat[5]*ny+mat[9]*nz, rz=mat[2]*nx+mat[6]*ny+mat[10]*nz;
+    const l=Math.hypot(rx,ry,rz)||1;
+    vertice(m,wx,wy,wz,rx/l,ry/l,rz/l,cor);
+  }
+  for(const i of prim.idx) m.idx.push(base+i);
+}
+function esferaPrim(seg,aneis,expoente){
+  const p={pos:[],nor:[],idx:[]};
+  for(let j=0;j<=aneis;j++){
+    const phi=j/aneis*Math.PI, sp=Math.sin(phi), cp=Math.cos(phi);
+    for(let i=0;i<=seg;i++){
+      const th=i/seg*Math.PI*2;
+      let x=sp*Math.cos(th), y=cp, z=sp*Math.sin(th);
+      if(expoente){ /* superelipsoide: caixa de cantos chanfrados, normal suave */
+        x=Math.sign(x)*Math.pow(Math.abs(x),expoente);
+        y=Math.sign(y)*Math.pow(Math.abs(y),expoente);
+        z=Math.sign(z)*Math.pow(Math.abs(z),expoente);
+      }
+      const l=Math.hypot(x,y,z)||1;
+      p.pos.push(x,y,z); p.nor.push(x/l,y/l,z/l);
+    }
+  }
+  for(let j=0;j<aneis;j++)for(let i=0;i<seg;i++){
+    const a=j*(seg+1)+i,b=a+1,c=a+seg+1,d=c+1;
+    p.idx.push(a,b,c,b,d,c);
+  }
+  return p;
+}
+function cilindroPrim(seg,rTopo,rBase){
+  const p={pos:[],nor:[],idx:[]};
+  for(let j=0;j<=1;j++){
+    const y=j===0?-0.5:0.5, r=j===0?rBase:rTopo;
+    for(let i=0;i<=seg;i++){
+      const th=i/seg*Math.PI*2,c=Math.cos(th),s=Math.sin(th);
+      p.pos.push(c*r,y,s*r);
+      const incl=(rBase-rTopo), l=Math.hypot(1,incl);
+      p.nor.push(c/l,incl/l,s/l);
+    }
+  }
+  for(let i=0;i<seg;i++){ const a=i,b=i+1,c=i+seg+1,d=c+1; p.idx.push(a,c,b,b,c,d); }
+  /* tampas */
+  const centroB=p.pos.length/3; p.pos.push(0,-0.5,0); p.nor.push(0,-1,0);
+  const centroT=p.pos.length/3; p.pos.push(0,0.5,0); p.nor.push(0,1,0);
+  for(let i=0;i<seg;i++){
+    p.idx.push(centroB,i,i+1);
+    p.idx.push(centroT,seg+2+i,seg+1+i);
+  }
+  return p;
+}
+function conePrim(seg){ return cilindroPrim(seg,0.02,1); }
+function toroPrim(seg,aneis,rTubo){
+  const p={pos:[],nor:[],idx:[]};
+  for(let j=0;j<=aneis;j++){
+    const phi=j/aneis*Math.PI*2;
+    for(let i=0;i<=seg;i++){
+      const th=i/seg*Math.PI*2;
+      const cx=Math.cos(th),sz=Math.sin(th);
+      const x=(1+rTubo*Math.cos(phi))*cx, y=rTubo*Math.sin(phi), z=(1+rTubo*Math.cos(phi))*sz;
+      p.pos.push(x,y,z);
+      p.nor.push(Math.cos(phi)*cx,Math.sin(phi),Math.cos(phi)*sz);
+    }
+  }
+  for(let j=0;j<aneis;j++)for(let i=0;i<seg;i++){
+    const a=j*(seg+1)+i,b=a+1,c=a+seg+1,d=c+1;
+    p.idx.push(a,c,b,b,c,d);
+  }
+  return p;
+}
+function discoPrim(seg){
+  const p={pos:[0,0,0],nor:[0,1,0],idx:[]};
+  for(let i=0;i<=seg;i++){
+    const th=i/seg*Math.PI*2;
+    p.pos.push(Math.cos(th),0,Math.sin(th)); p.nor.push(0,1,0);
+  }
+  for(let i=0;i<seg;i++) p.idx.push(0,i+2,i+1);
+  return p;
+}
+const PRIM={
+  esfera:esferaPrim(20,14,0),
+  chanfro:esferaPrim(18,12,0.55),
+  cilindro:cilindroPrim(14,1,1),
+  tronco:cilindroPrim(10,0.55,1),
+  cone:conePrim(14),
+  toro:toroPrim(24,10,0.16),
+  disco:discoPrim(36)
+};
+function por(m,prim,x,y,z,rotY,rotX,rotZ,sx,sy,sz,cor){
+  porPrimitiva(m,prim,modelo(x,y,z,rotY,rotX,rotZ,sx,sy,sz),cor);
+}
+
+/* ---------- cenário ---------- */
+const COR={
+  neve:[0.93,0.95,1.0], neveSombra:[0.72,0.80,0.96], pinho:[0.10,0.30,0.24],
+  pinhoClaro:[0.16,0.42,0.30], tronco:[0.32,0.20,0.12], madeira:[0.45,0.30,0.17],
+  telhado:[0.55,0.22,0.16], pedra:[0.45,0.50,0.62], geloBloco:[0.62,0.82,0.98]
+};
+function alturaBruta(x,z){
+  const e=(x*x)/(LAGO_X*LAGO_X)+(z*z)/(LAGO_Z*LAGO_Z);
+  const fora=Math.max(0,Math.min(1,(e-1.15)/1.6));
+  return -0.25+fora*(fbm(x*0.045+7,z*0.045+3)*3.1+Math.max(0,Math.hypot(x,z)-70)*0.10);
+}
+const ALT_CABANA=alturaBruta(-31,-27);
+function alturaNeve(x,z){
+  let h=alturaBruta(x,z);
+  const dCab=Math.hypot(x+31,z+27);      // clareira plana: cabana não flutua nem enterra
+  if(dCab<12){ const t=Math.max(0,Math.min(1,(dCab-6)/6)), u=t*t*(3-2*t); h=ALT_CABANA+(h-ALT_CABANA)*u; }
+  return h;
+}
+function construirNeve(){
+  const m=novaMalha(), N=140, TAM=300;
+  for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){
+    const x=(i/N-0.5)*TAM, z=(j/N-0.5)*TAM, y=alturaNeve(x,z);
+    const d=0.9, hx=alturaNeve(x+d,z)-alturaNeve(x-d,z), hz=alturaNeve(x,z+d)-alturaNeve(x,z-d);
+    let nx=-hx/(2*d),ny=1,nz=-hz/(2*d); const l=Math.hypot(nx,ny,nz);
+    const mistura=Math.min(1,Math.max(0,fbm(x*0.08,z*0.08)*1.2-0.15));
+    const cor=[COR.neveSombra[0]+(COR.neve[0]-COR.neveSombra[0])*mistura,
+               COR.neveSombra[1]+(COR.neve[1]-COR.neveSombra[1])*mistura,
+               COR.neveSombra[2]+(COR.neve[2]-COR.neveSombra[2])*mistura];
+    vertice(m,x,y,z,nx/l,ny/l,nz/l,cor);
+  }
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const a=j*(N+1)+i,b=a+1,c=a+N+1,d=c+1;
+    triangulo(m,a,c,b); triangulo(m,b,c,d);
+  }
+  /* margem fofa: anel de montinhos de neve abraçando o lago */
+  for(let i=0;i<46;i++){
+    const a=i/46*Math.PI*2, r=1.03+hash2(i,3)*0.05;
+    const x=Math.cos(a)*LAGO_X*r, z=Math.sin(a)*LAGO_Z*r;
+    por(m,PRIM.esfera,x,-0.35,z,-a,0,0,2.6+hash2(i,5)*1.6,0.85,1.7,COR.neve);
+  }
+  return m;
+}
+function construirGelo(){
+  const m=novaMalha(), ANEIS=26, SEG=84;
+  for(let j=0;j<=ANEIS;j++){
+    const r=j/ANEIS;
+    for(let i=0;i<=SEG;i++){
+      const a=i/SEG*Math.PI*2;
+      const x=Math.cos(a)*LAGO_X*r, z=Math.sin(a)*LAGO_Z*r;
+      const tom=0.82+fbm(x*0.11+20,z*0.11)*0.30;
+      vertice(m,x,0,z,0,1,0,[0.62*tom,0.80*tom,0.97*tom]);
+    }
+  }
+  for(let j=0;j<ANEIS;j++)for(let i=0;i<SEG;i++){
+    const a=j*(SEG+1)+i,b=a+1,c=a+SEG+1,d=c+1;
+    triangulo(m,a,b,c); triangulo(m,b,d,c);   // normal +Y: gelo de frente p/ a camera (antes culled, via-se a neve)
+  }
+  return m;
+}
+function construirMontanhas(){
+  const m=novaMalha(), SEG=180;
+  const aneis=[{r:118,h:0},{r:140,h:1},{r:168,h:0.55},{r:205,h:0}];
+  for(let j=0;j<aneis.length;j++){
+    for(let i=0;i<=SEG;i++){
+      const a=i/SEG*Math.PI*2;
+      const crista=0.55+fbm(Math.cos(a)*3.1+9,Math.sin(a)*3.1+4)*0.9;
+      const y=-2+aneis[j].h*34*crista;
+      const neveTopo=Math.min(1,Math.max(0,(y-9)/16));
+      const cor=[0.36+(0.95-0.36)*neveTopo,0.42+(0.96-0.42)*neveTopo,0.58+(1.0-0.58)*neveTopo];
+      vertice(m,Math.cos(a)*aneis[j].r,y,Math.sin(a)*aneis[j].r,0,1,0,cor);
+    }
+  }
+  /* normais suaves por gradiente do anel */
+  for(let j=0;j<aneis.length;j++)for(let i=0;i<=SEG;i++){
+    const k=(j*(SEG+1)+i)*3;
+    const i0=(j*(SEG+1)+Math.max(0,i-1))*3, i1=(j*(SEG+1)+Math.min(SEG,i+1))*3;
+    const j0=(Math.max(0,j-1)*(SEG+1)+i)*3, j1=(Math.min(aneis.length-1,j+1)*(SEG+1)+i)*3;
+    const tx=m.pos[i1]-m.pos[i0],ty=m.pos[i1+1]-m.pos[i0+1],tz=m.pos[i1+2]-m.pos[i0+2];
+    const rx=m.pos[j1]-m.pos[j0],ry=m.pos[j1+1]-m.pos[j0+1],rz=m.pos[j1+2]-m.pos[j0+2];
+    let nx=ty*rz-tz*ry,ny=tz*rx-tx*rz,nz=tx*ry-ty*rx;
+    const l=Math.hypot(nx,ny,nz)||1;
+    if(ny<0){nx=-nx;ny=-ny;nz=-nz;}
+    m.nor[k]=nx/l;m.nor[k+1]=ny/l;m.nor[k+2]=nz/l;
+  }
+  for(let j=0;j<aneis.length-1;j++)for(let i=0;i<SEG;i++){
+    const a=j*(SEG+1)+i,b=a+1,c=a+SEG+1,d=c+1;
+    triangulo(m,a,b,c); triangulo(m,b,d,c);   // encosta interna de frente p/ o lago
+  }
+  return m;
+}
+function construirPinheiro(){
+  const m=novaMalha();
+  por(m,PRIM.tronco,0,0.9,0,0,0,0.05,0.30,1.8,0.30,COR.tronco);
+  por(m,PRIM.cone,0,2.7,0,0,0,0,2.05,3.4,2.05,COR.pinho);
+  por(m,PRIM.cone,0,4.4,0,0.4,0,0,1.55,3.0,1.55,COR.pinhoClaro);
+  por(m,PRIM.cone,0,6.0,0,0.9,0,0,1.02,2.6,1.02,COR.pinho);
+  por(m,PRIM.cone,0,6.55,0,0.2,0,0,0.72,1.5,0.72,COR.neve);   // neve no topo
+  por(m,PRIM.esfera,0,0.12,0,0,0,0,1.5,0.30,1.5,COR.neve);    // montinho na base
+  return m;
+}
+function construirLanterna(){
+  const m=novaMalha();
+  por(m,PRIM.cilindro,0,1.55,0,0,0,0,0.11,3.1,0.11,[0.16,0.13,0.11]);
+  por(m,PRIM.chanfro,0,0.22,0,0,0,0,0.42,0.30,0.42,COR.pedra);
+  por(m,PRIM.cone,0,3.78,0,0,0,0,0.62,0.55,0.62,[0.20,0.16,0.13]); // chapéu
+  por(m,PRIM.esfera,0,4.12,0,0,0,0,0.16,0.16,0.16,COR.neve);
+  for(const sx of[-1,1])for(const sz of[-1,1])
+    por(m,PRIM.cilindro,sx*0.34,3.28,sz*0.34,0,0,0,0.045,0.78,0.045,[0.16,0.13,0.11]);
+  return m;
+}
+function construirBrilhoLanterna(){
+  const m=novaMalha();
+  por(m,PRIM.chanfro,0,3.28,0,0,0,0,0.34,0.42,0.34,[1.0,0.62,0.22]);
+  por(m,PRIM.esfera,0,3.28,0,0,0,0,0.20,0.26,0.20,[1.0,0.82,0.45]);
+  return m;
+}
+function construirCabana(){
+  const m=novaMalha();
+  por(m,PRIM.chanfro,0,1.7,0,0,0,0,3.4,1.7,2.6,COR.madeira);
+  for(let i=0;i<5;i++) /* toras horizontais da parede */
+    por(m,PRIM.cilindro,0,0.55+i*0.62,2.62,0,0,Math.PI/2,0.30,6.6,0.30,[0.52,0.36,0.20]);
+  por(m,PRIM.chanfro,-1.4,1.55,2.72,0,0,0,0.62,0.72,0.10,[1.0,0.72,0.32]); // janela acesa
+  por(m,PRIM.chanfro,1.5,1.35,2.72,0,0,0,0.58,1.25,0.10,[0.30,0.19,0.10]); // porta
+  por(m,PRIM.chanfro,0,3.85,-1.35,0,0.62,0,3.9,0.28,2.1,COR.telhado);
+  por(m,PRIM.chanfro,0,3.85,1.35,0,-0.62,0,3.9,0.28,2.1,COR.telhado);
+  por(m,PRIM.chanfro,0,4.14,-1.55,0,0.62,0,3.95,0.22,2.0,COR.neve);
+  por(m,PRIM.chanfro,0,4.14,1.55,0,-0.62,0,3.95,0.22,2.0,COR.neve);
+  por(m,PRIM.cilindro,0,5.02,0,0,0,Math.PI/2,0.22,7.6,0.22,[0.34,0.21,0.12]); // cumeeira
+  por(m,PRIM.esfera,0,5.20,0,0,0,0,3.9,0.24,0.52,COR.neve);
+  por(m,PRIM.chanfro,2.2,4.7,-0.6,0,0,0,0.45,1.1,0.45,COR.pedra);          // chaminé
+  por(m,PRIM.esfera,0,0.10,3.4,0,0,0,3.6,0.35,1.2,COR.neve);
+  return m;
+}
+function construirBloco(){
+  const m=novaMalha();
+  por(m,PRIM.chanfro,0,0.85,0,0,0.06,0.10,1.45,0.95,1.15,COR.geloBloco);
+  por(m,PRIM.chanfro,0.5,1.75,-0.3,0.7,0.2,0.35,0.8,0.55,0.7,[0.78,0.90,1.0]);
+  por(m,PRIM.esfera,0,1.86,0,0,0,0,1.25,0.28,0.95,COR.neve);
+  return m;
+}
+function construirPedra(){
+  const m=novaMalha();
+  por(m,PRIM.chanfro,0,0.42,0,0.4,0.15,0.10,0.85,0.55,0.70,COR.pedra);
+  por(m,PRIM.chanfro,0.55,0.28,0.30,1.1,-0.1,0.3,0.45,0.34,0.40,[0.55,0.60,0.72]);
+  por(m,PRIM.esfera,0,0.88,0,0,0,0,0.72,0.20,0.58,COR.neve);
+  return m;
+}
+/* festa no lago: bandeirinhas entre as lanternas e bonecos de neve na margem */
+function construirFesta(){
+  const m=novaMalha();
+  const cores=[[0.85,0.25,0.22],[0.98,0.72,0.18],[0.20,0.55,0.75],[0.30,0.70,0.40],[0.92,0.55,0.75]];
+  for(let i=0;i<16;i++){
+    const a0=i/16*Math.PI*2+0.12, a1=(i+1)/16*Math.PI*2+0.12;
+    const x0=Math.cos(a0)*(LAGO_X+2.2), z0=Math.sin(a0)*(LAGO_Z+2.2);
+    const x1=Math.cos(a1)*(LAGO_X+2.2), z1=Math.sin(a1)*(LAGO_Z+2.2);
+    const y0=alturaNeve(x0,z0)+3.55, y1=alturaNeve(x1,z1)+3.55;
+    const ang=Math.atan2(-(z1-z0),x1-x0);
+    for(let k=1;k<8;k++){
+      const t=k/8, x=x0+(x1-x0)*t, z=z0+(z1-z0)*t;
+      const y=y0+(y1-y0)*t-Math.sin(t*Math.PI)*0.55;   // varal cede no meio
+      por(m,PRIM.cone,x,y-0.23,z,ang,0,Math.PI,0.34,0.46,0.06,cores[(i+k)%cores.length]);
+    }
+  }
+  const boneco=(bx,bz,esc)=>{
+    const by=alturaNeve(bx,bz)-0.08;
+    const dl=Math.hypot(bx,bz)||1, dx=-bx/dl, dz=-bz/dl;      // olha para o lago
+    const px2=-dz, pz2=dx, rotY=Math.atan2(dx,dz);
+    por(m,PRIM.esfera,bx,by+0.72*esc,bz,0,0,0,0.88*esc,0.78*esc,0.88*esc,COR.neve);
+    por(m,PRIM.esfera,bx,by+1.78*esc,bz,0,0,0,0.62*esc,0.60*esc,0.62*esc,COR.neve);
+    por(m,PRIM.esfera,bx,by+2.62*esc,bz,0,0,0,0.45*esc,0.45*esc,0.45*esc,COR.neve);
+    por(m,PRIM.toro,bx,by+2.28*esc,bz,0,0,0,0.42*esc,0.42*esc,0.42*esc,[0.78,0.16,0.20]);
+    por(m,PRIM.cone,bx+dx*0.52*esc,by+2.60*esc,bz+dz*0.52*esc,rotY,Math.PI/2,0,0.09*esc,0.46*esc,0.09*esc,[0.95,0.50,0.12]);
+    for(const lado of [-1,1]){
+      por(m,PRIM.esfera,bx+dx*0.40*esc+px2*lado*0.16*esc,by+2.78*esc,bz+dz*0.40*esc+pz2*lado*0.16*esc,0,0,0,0.05*esc,0.05*esc,0.05*esc,[0.10,0.08,0.08]);
+      por(m,PRIM.cilindro,bx+px2*lado*0.82*esc,by+2.05*esc,bz+pz2*lado*0.82*esc,rotY,0,lado*1.05,0.05*esc,1.05*esc,0.05*esc,COR.tronco);
+    }
+    for(let i=0;i<3;i++)
+      por(m,PRIM.esfera,bx+dx*0.60*esc,by+(2.02-i*0.34)*esc,bz+dz*0.60*esc,0,0,0,0.06*esc,0.06*esc,0.06*esc,[0.15,0.15,0.20]);
+    por(m,PRIM.cone,bx,by+3.22*esc,bz,0,0,0.16,0.42*esc,0.55*esc,0.42*esc,[0.78,0.16,0.20]);
+    por(m,PRIM.esfera,bx+0.09*esc,by+3.52*esc,bz,0,0,0,0.13*esc,0.13*esc,0.13*esc,COR.neve);
+  };
+  boneco(30,-18,1.15);    // margem de neve (e=1,34), fora do gelo patinável
+  boneco(-28,20,0.85);
+  return m;
+}
+function construirLuz(){
+  const m=novaMalha();
+  por(m,PRIM.esfera,0,0,0,0,0,0,0.42,0.52,0.42,[1.0,0.70,0.25]);
+  por(m,PRIM.toro,0,0,0,0,Math.PI/2.4,0,0.85,0.85,0.85,[1.0,0.82,0.40]);
+  return m;
+}
+/* patinador modelado por partes, desenhado com matrizes animadas */
+function partePatinador(prim,sx,sy,sz,cor){
+  const m=novaMalha(); por(m,prim,0,0,0,0,0,0,sx,sy,sz,cor); return m;
+}
+const PELE=[0.96,0.72,0.55], CASACO=[0.78,0.16,0.20], CASACO_ESC=[0.58,0.10,0.14];
+const CALCA=[0.14,0.20,0.42], CACHECOL=[0.98,0.72,0.18], BOTA=[0.92,0.94,0.98];
+const PARTES={
+  quadril:partePatinador(PRIM.chanfro,0.40,0.30,0.30,CALCA),
+  tronco:partePatinador(PRIM.chanfro,0.46,0.62,0.34,CASACO),
+  peito:partePatinador(PRIM.chanfro,0.40,0.30,0.38,CASACO_ESC),
+  cabeca:partePatinador(PRIM.esfera,0.30,0.34,0.30,PELE),
+  gorro:partePatinador(PRIM.esfera,0.33,0.26,0.33,CACHECOL),
+  pompom:partePatinador(PRIM.esfera,0.13,0.13,0.13,[1,1,1]),
+  braco:partePatinador(PRIM.cilindro,0.13,0.62,0.13,CASACO),
+  luva:partePatinador(PRIM.esfera,0.14,0.16,0.14,CACHECOL),
+  coxa:partePatinador(PRIM.cilindro,0.16,0.55,0.16,CALCA),
+  canela:partePatinador(PRIM.cilindro,0.12,0.55,0.12,CALCA),
+  bota:partePatinador(PRIM.chanfro,0.13,0.14,0.34,BOTA),
+  lamina:partePatinador(PRIM.chanfro,0.025,0.07,0.40,[0.85,0.90,0.97]),
+  cachecol:partePatinador(PRIM.toro,0.30,0.30,0.30,CACHECOL),
+  nariz:partePatinador(PRIM.esfera,0.07,0.07,0.09,[0.90,0.62,0.46]),
+  olho:partePatinador(PRIM.esfera,0.035,0.045,0.03,[0.10,0.08,0.08]),
+  faixa:partePatinador(PRIM.chanfro,0.16,0.07,0.55,CACHECOL),
+  sombra:partePatinador(PRIM.disco,1,1,1,[0.05,0.10,0.22]),
+  brilhoChao:partePatinador(PRIM.disco,1,1,1,[1.0,0.58,0.18])
+};
+
+/* ---------- shaders: luz, névoa aérea, ACES, gelo com fresnel ---------- */
+const VS=`
+attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCor; attribute vec4 aInst; attribute float aInstY;
+uniform mat4 uMVP; uniform mat4 uModelo; uniform float uUsaInst; uniform float uTempo; uniform float uVento;
+varying vec3 vMundo; varying vec3 vNor; varying vec3 vCor;
+void main(){
+  vec3 p=aPos; vec3 n=aNor;
+  if(uUsaInst>0.5){
+    float c=cos(aInst.w), s=sin(aInst.w);
+    p=vec3(p.x*c+p.z*s, p.y, -p.x*s+p.z*c)*aInst.z;
+    n=vec3(n.x*c+n.z*s, n.y, -n.x*s+n.z*c);
+    float balanco=sin(uTempo*1.3+aInst.x*0.35+aInst.y*0.21)*uVento*max(0.0,p.y-1.5)*0.012;
+    p.x+=balanco; p.z+=balanco*0.6;
+    p+=vec3(aInst.x,aInstY,aInst.y);   // plantado na altura da neve
+  }
+  vec4 mundo=uModelo*vec4(p,1.0);
+  vMundo=mundo.xyz;
+  vNor=normalize(mat3(uModelo[0].xyz,uModelo[1].xyz,uModelo[2].xyz)*n);
+  vCor=aCor;
+  gl_Position=uMVP*mundo;
+}`;
+const FS=`
+precision highp float;
+varying vec3 vMundo; varying vec3 vNor; varying vec3 vCor;
+uniform vec3 uCamera; uniform vec3 uSol; uniform float uTempo;
+uniform float uModo; uniform float uAlpha; uniform float uEmissivo;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+float ruido(vec2 p){
+  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+}
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }
+void main(){
+  vec3 N=normalize(vNor);
+  vec3 V=normalize(uCamera-vMundo);
+  float dist=length(uCamera-vMundo);
+  vec3 base=vCor;
+  float detalhe=ruido(vMundo.xz*2.6)*0.10+ruido(vMundo.xz*11.0)*0.05;
+  base*=0.93+detalhe;
+  float especular=0.0;
+  if(uModo>0.5&&uModo<1.5){ /* gelo: fresnel, rachaduras, brilho do sol */
+    float fres=pow(1.0-max(dot(N,V),0.0),3.0);
+    base=mix(base,vec3(0.85,0.90,1.0),0.25+fres*0.55);
+    float rach=ruido(vMundo.xz*0.55);
+    float linha=1.0-smoothstep(0.0,0.035,abs(rach-0.5));
+    base=mix(base,vec3(0.35,0.55,0.80),linha*0.55);
+    float bolha=step(0.985,hash(floor(vMundo.xz*7.0)));
+    base+=bolha*0.10;
+    especular=pow(max(dot(reflect(-uSol,N),V),0.0),90.0)*0.9;
+  }
+  if(uModo>1.5&&uModo<2.5){ /* neve: cintilação fina */
+    float brilho=step(0.992,hash(floor(vMundo.xz*23.0)+floor(uTempo*2.0)));
+    base+=brilho*0.16;
+    especular=pow(max(dot(reflect(-uSol,N),V),0.0),28.0)*0.18;
+  }
+  float dif=max(dot(N,uSol),0.0);
+  float ceuLuz=0.5+0.5*N.y;
+  vec3 luz=vec3(1.0,0.72,0.50)*dif*1.15+vec3(0.42,0.52,0.78)*ceuLuz*0.55+vec3(0.20,0.22,0.30);
+  vec3 cor=base*luz+vec3(1.0,0.80,0.58)*especular;
+  cor+=base*uEmissivo*(0.85+0.15*sin(uTempo*7.0+vMundo.x*2.0+vMundo.z));
+  float nevoa=1.0-exp(-dist*dist*0.000055);
+  cor=mix(cor,vec3(0.80,0.72,0.82),clamp(nevoa,0.0,0.92));
+  cor=aces(cor*1.12);
+  cor=pow(cor,vec3(0.4545));
+  gl_FragColor=vec4(cor,uAlpha);
+}`;
+const VS_CEU=`
+attribute vec3 aPos; uniform mat4 uMVP; varying vec3 vDir;
+void main(){ vDir=aPos; vec4 p=uMVP*vec4(aPos,1.0); gl_Position=p.xyww; }`;
+const FS_CEU=`
+precision highp float;
+varying vec3 vDir; uniform vec3 uSol; uniform float uTempo;
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }
+void main(){
+  vec3 d=normalize(vDir);
+  float h=clamp(d.y,-0.08,1.0);
+  vec3 cor=mix(vec3(0.98,0.72,0.52),vec3(0.30,0.44,0.78),pow(max(h,0.0),0.55));
+  cor=mix(cor,vec3(0.16,0.24,0.52),smoothstep(0.35,1.0,h));
+  float sol=max(dot(d,uSol),0.0);
+  cor+=vec3(1.0,0.62,0.30)*pow(sol,180.0)*2.4;   /* disco */
+  cor+=vec3(1.0,0.55,0.28)*pow(sol,7.0)*0.38;    /* brilho do horizonte */
+  cor+=vec3(0.95,0.75,0.62)*pow(1.0-abs(d.y),9.0)*0.22;
+  cor=pow(aces(cor*1.12),vec3(0.4545));
+  gl_FragColor=vec4(cor,1.0);
+}`;
+const VS_NEVE=`
+attribute vec3 aPos; attribute float aTam;
+uniform mat4 uMVP; uniform float uTempo;
+varying float vA;
+void main(){
+  vec3 p=aPos;
+  p.y=mod(p.y-uTempo*(1.1+aTam*0.5),26.0);
+  p.x+=sin(uTempo*0.9+aPos.z)*1.4+uTempo*0.35;
+  p.x=mod(p.x+55.0,110.0)-55.0;
+  vec4 mv=uMVP*vec4(p,1.0);
+  gl_Position=mv;
+  float tam=aTam*90.0/max(1.0,mv.w);
+  gl_PointSize=clamp(tam,1.0,4.0);   /* teto duro de 4px: nunca cobre a cena */
+  vA=0.30;
+}`;
+const FS_NEVE=`
+precision mediump float;
+varying float vA;
+void main(){
+  vec2 q=gl_PointCoord-0.5;
+  float a=(1.0-smoothstep(0.08,0.5,length(q)))*vA;
+  gl_FragColor=vec4(1.0,0.99,0.97,a);
+}`;
+
+function criarPrograma(vs,fs){
+  function compilar(tipo,fonte){
+    const s=gl.createShader(tipo); gl.shaderSource(s,fonte); gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ msgBox.style.display='block'; msgTitle.textContent='Erro no shader'; msgText.textContent='Este navegador não compilou o shader do jogo, então o lago não abre aqui. Tente um navegador atualizado.'; throw new Error(gl.getShaderInfoLog(s)); }
+    return s;
+  }
+  const p=gl.createProgram();
+  gl.attachShader(p,compilar(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,compilar(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)){ msgBox.style.display='block'; msgTitle.textContent='Erro no shader'; msgText.textContent='Este navegador não ligou o programa WebGL do jogo, então o lago não abre aqui. Tente um navegador atualizado.'; throw new Error(gl.getProgramInfoLog(p)); }
+  return p;
+}
+const prog=criarPrograma(VS,FS), progCeu=criarPrograma(VS_CEU,FS_CEU), progNeve=criarPrograma(VS_NEVE,FS_NEVE);
+const loc={
+  pos:gl.getAttribLocation(prog,'aPos'), nor:gl.getAttribLocation(prog,'aNor'),
+  cor:gl.getAttribLocation(prog,'aCor'), inst:gl.getAttribLocation(prog,'aInst'),
+  instY:gl.getAttribLocation(prog,'aInstY'),
+  mvp:gl.getUniformLocation(prog,'uMVP'), modelo:gl.getUniformLocation(prog,'uModelo'),
+  usaInst:gl.getUniformLocation(prog,'uUsaInst'), tempo:gl.getUniformLocation(prog,'uTempo'),
+  vento:gl.getUniformLocation(prog,'uVento'), camera:gl.getUniformLocation(prog,'uCamera'),
+  sol:gl.getUniformLocation(prog,'uSol'), modo:gl.getUniformLocation(prog,'uModo'),
+  alpha:gl.getUniformLocation(prog,'uAlpha'), emissivo:gl.getUniformLocation(prog,'uEmissivo')
+};
+const extInst=gl.getExtension('ANGLE_instanced_arrays');
+/* índices Uint16: nenhuma malha passa de 65535 vértices */
+
+function enviarMalha(m,instancias){
+  const bufPos=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bufPos);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(m.pos),gl.STATIC_DRAW);
+  const bufNor=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bufNor);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(m.nor),gl.STATIC_DRAW);
+  const bufCor=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bufCor);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(m.cor),gl.STATIC_DRAW);
+  const bufIdx=gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,bufIdx);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint16Array(m.idx),gl.STATIC_DRAW);
+  let bufInst=null;
+  if(instancias){
+    bufInst=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,bufInst);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(instancias),gl.STATIC_DRAW);
+  }
+  return {bufPos,bufNor,bufCor,bufIdx,bufInst,n:m.idx.length,
+          nInst:instancias?instancias.length/5:0, instancias:instancias||null};
+}
+let vpAtual=null, cameraAtual=[0,6,26];
+function desenharMalha(malha,mat,modo,alpha,emissivo,vento){
+  gl.useProgram(prog);
+  gl.uniformMatrix4fv(loc.mvp,false,multiplicar(vpAtual,mat));
+  gl.uniformMatrix4fv(loc.modelo,false,mat);
+  gl.uniform1f(loc.tempo,tempoTotal);
+  gl.uniform1f(loc.vento,vento||0);
+  gl.uniform3fv(loc.camera,cameraAtual);
+  gl.uniform3fv(loc.sol,SOL);
+  gl.uniform1f(loc.modo,modo||0);
+  gl.uniform1f(loc.alpha,alpha===undefined?1:alpha);
+  gl.uniform1f(loc.emissivo,emissivo||0);
+  const pares=[[loc.pos,malha.bufPos],[loc.nor,malha.bufNor],[loc.cor,malha.bufCor]];
+  for(const par of pares){
+    gl.bindBuffer(gl.ARRAY_BUFFER,par[1]);
+    gl.enableVertexAttribArray(par[0]);
+    gl.vertexAttribPointer(par[0],3,gl.FLOAT,false,0,0);
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,malha.bufIdx);
+  if(malha.nInst>0&&extInst){
+    gl.uniform1f(loc.usaInst,1);
+    gl.bindBuffer(gl.ARRAY_BUFFER,malha.bufInst);
+    gl.enableVertexAttribArray(loc.inst);
+    gl.vertexAttribPointer(loc.inst,4,gl.FLOAT,false,20,0);
+    gl.enableVertexAttribArray(loc.instY);
+    gl.vertexAttribPointer(loc.instY,1,gl.FLOAT,false,20,16);
+    extInst.vertexAttribDivisorANGLE(loc.inst,1);
+    extInst.vertexAttribDivisorANGLE(loc.instY,1);
+    extInst.drawElementsInstancedANGLE(gl.TRIANGLES,malha.n,gl.UNSIGNED_SHORT,0,malha.nInst);
+    extInst.vertexAttribDivisorANGLE(loc.inst,0);
+    extInst.vertexAttribDivisorANGLE(loc.instY,0);
+    gl.disableVertexAttribArray(loc.inst);
+    gl.disableVertexAttribArray(loc.instY);
+  }else if(malha.nInst>0){ /* reserva sem instancing: desenha um a um */
+    gl.uniform1f(loc.usaInst,0);
+    gl.disableVertexAttribArray(loc.inst);
+    gl.disableVertexAttribArray(loc.instY);
+    for(let i=0;i<malha.nInst;i++){
+      const d=malha.instancias;
+      const mm=multiplicar(mat,modelo(d[i*5],d[i*5+4],d[i*5+1],d[i*5+3],0,0,d[i*5+2],d[i*5+2],d[i*5+2]));
+      gl.uniformMatrix4fv(loc.mvp,false,multiplicar(vpAtual,mm));
+      gl.uniformMatrix4fv(loc.modelo,false,mm);
+      gl.drawElements(gl.TRIANGLES,malha.n,gl.UNSIGNED_SHORT,0);
+    }
+  }else{
+    gl.uniform1f(loc.usaInst,0);
+    gl.disableVertexAttribArray(loc.inst);
+    gl.disableVertexAttribArray(loc.instY);
+    gl.drawElements(gl.TRIANGLES,malha.n,gl.UNSIGNED_SHORT,0);
+  }
+}
+
+/* instâncias: pinheiros e lanternas ao redor do lago, fora do gelo */
+function espalharPinheiros(){
+  const lista=[];   /* instancia = (x, z, escala, rotacao, y do terreno) */
+  let tentativas=0;
+  while(lista.length<850&&tentativas<2600){   /* 170 pinheiros x 5 floats */
+    tentativas++;
+    const a=hash2(tentativas,11)*Math.PI*2;
+    const r=1.22+hash2(tentativas,17)*1.5;
+    const x=Math.cos(a)*LAGO_X*r, z=Math.sin(a)*LAGO_Z*r;
+    if(Math.hypot(x+31,z+27)<11) continue;          // clareira da cabana
+    if(Math.abs(x)<5&&z>LAGO_Z) continue;           // caminho de entrada
+    lista.push(x,z,0.85+hash2(tentativas,23)*0.9,hash2(tentativas,29)*Math.PI*2,alturaNeve(x,z)-0.18);
+  }
+  return lista;
+}
+function posicoesLanternas(){
+  const lista=[];
+  for(let i=0;i<16;i++){
+    const a=i/16*Math.PI*2+0.12;
+    const lx=Math.cos(a)*(LAGO_X+2.2), lz=Math.sin(a)*(LAGO_Z+2.2);
+    lista.push(lx,lz,1,a+Math.PI/2,alturaNeve(lx,lz)-0.06);
+  }
+  return lista;
+}
+const malhaNeve=enviarMalha(construirNeve());
+const malhaGelo=enviarMalha(construirGelo());
+const malhaMontanhas=enviarMalha(construirMontanhas());
+const malhaPinheiros=enviarMalha(construirPinheiro(),espalharPinheiros());
+const listaLanternas=posicoesLanternas();
+const malhaLanternas=enviarMalha(construirLanterna(),listaLanternas);
+const malhaBrilho=enviarMalha(construirBrilhoLanterna(),listaLanternas);
+const malhaPedras=enviarMalha(construirPedra(),(function(){
+  const lista=[];
+  for(let i=0;i<42;i++){
+    const a=hash2(i,61)*Math.PI*2, r=1.10+hash2(i,67)*0.22;
+    const x=Math.cos(a)*LAGO_X*r, z=Math.sin(a)*LAGO_Z*r;
+    if(Math.hypot(x+31,z+27)<9) continue;
+    lista.push(x,z,0.5+hash2(i,71)*0.65,hash2(i,73)*Math.PI*2,alturaNeve(x,z)-0.10);
+  }
+  return lista;
+})());
+const malhaCabana=enviarMalha(construirCabana());
+const malhaFesta=enviarMalha(construirFesta());
+const malhaBloco=enviarMalha(construirBloco());
+const malhaLuz=enviarMalha(construirLuz());
+const malhaCeu=enviarMalha((function(){ const m=novaMalha(); por(m,PRIM.esfera,0,0,0,0,0,0,1,1,1,[1,1,1]); return m; })());
+const pecas={};
+for(const nome in PARTES) pecas[nome]=enviarMalha(PARTES[nome]);
+
+/* neve caindo: pontos pequenos, alpha baixo */
+const N_NEVE=reduzMovimento?0:420;
+const nevePos=new Float32Array(N_NEVE*3), neveTam=new Float32Array(N_NEVE);
+for(let i=0;i<N_NEVE;i++){
+  nevePos[i*3]=(hash2(i,41)-0.5)*110;
+  nevePos[i*3+1]=hash2(i,43)*26;
+  nevePos[i*3+2]=(hash2(i,47)-0.5)*110;
+  neveTam[i]=0.5+hash2(i,53)*1.1;
+}
+const bufNevePos=gl.createBuffer(), bufNeveTam=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,bufNevePos);
+gl.bufferData(gl.ARRAY_BUFFER,nevePos,gl.STATIC_DRAW);
+gl.bindBuffer(gl.ARRAY_BUFFER,bufNeveTam);
+gl.bufferData(gl.ARRAY_BUFFER,neveTam,gl.STATIC_DRAW);
+
+function desenharPatinador(){
+  const f=frente();
+  const balanco=Math.sin(passada)*Math.min(1,Math.abs(velocidade)/9);
+  const agacha=0.10+Math.min(0.16,Math.abs(velocidade)*0.008);
+  const baseY=0.02+Math.abs(Math.sin(passada))*0.05*Math.min(1,Math.abs(velocidade)/8);
+  /* sombra de contato suave, deslocada a favor do sol */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  desenharMalha(pecas.sombra,modelo(px+0.55,0.03,pz+0.95,-rumo,0,0,1.15,1,1.9),0,0.34,0);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+  const R=rumo, incl=inclinacao;
+  function peca(nome,x,y,z,rotX,rotZ){
+    /* deslocamento local (x=lado, z=frente local -z) girado pelo rumo */
+    const wx=px+Math.cos(R)*x-Math.sin(R)*z;   // direita=(cos,sin), frente=(sin,-cos), frente local=-z
+    const wz=pz+Math.sin(R)*x+Math.cos(R)*z;
+    desenharMalha(pecas[nome],modelo(wx,y+baseY,wz,-R,rotX||0,(rotZ||0)-incl),0,1,0);
+  }
+  /* pernas em passada alternada: coxa, canela, bota e lâmina */
+  for(const lado of[-1,1]){
+    const fase=balanco*lado;
+    const quadrilY=1.02-agacha, joelhoY=0.58-agacha*0.4;
+    const peZ=fase*0.55, peX=lado*0.20+Math.abs(fase)*0.10*lado;
+    peca('coxa',lado*0.20,(quadrilY+joelhoY)/2,-peZ*0.35,-fase*0.75,lado*0.06);
+    peca('canela',peX,(joelhoY+0.20)/2,-peZ*0.8,fase*0.45,lado*0.04);
+    peca('bota',peX,0.16,-peZ,0,0);
+    peca('lamina',peX,0.045,-peZ,0,0);
+  }
+  peca('quadril',0,1.08-agacha,0,-0.10,0);
+  peca('tronco',0,1.62-agacha,-0.06,-0.22,0);
+  peca('peito',0,1.86-agacha,-0.13,-0.22,0);
+  /* braços balançando ao contrário das pernas */
+  for(const lado of[-1,1]){
+    const fase=-balanco*lado;
+    peca('braco',lado*0.58,1.72-agacha,-fase*0.30,fase*0.85,lado*0.38);
+    peca('luva',lado*0.82,1.28-agacha,-fase*0.62,0,0);
+  }
+  peca('cabeca',0,2.42-agacha,-0.20,-0.10,0);
+  peca('gorro',0,2.62-agacha,-0.18,-0.10,0);
+  peca('pompom',0,2.86-agacha,-0.16,0,0);
+  peca('nariz',0,2.40-agacha,-0.50,0,0);
+  peca('olho',-0.11,2.50-agacha,-0.47,0,0);
+  peca('olho',0.11,2.50-agacha,-0.47,0,0);
+  peca('cachecol',0,2.16-agacha,-0.17,-0.18,0);   // toro deitado: anel no pescoço
+  /* faixa do cachecol voando atrás, ondulando com a velocidade */
+  const voa=0.35+Math.min(1,Math.abs(velocidade)/12)*0.8;
+  peca('faixa',0.14,2.14-agacha,0.42,-(voa+Math.sin(tempoTotal*9)*0.14),0.12);
+  peca('faixa',-0.10,2.08-agacha,0.55,-(voa+0.25+Math.cos(tempoTotal*7.3)*0.16),-0.10);
+  void f;
+}
+
+function desenhar(){
+  const f=frente();
+  /* câmera atrás e acima, olhando para a frente do movimento */
+  const camX=px-f[0]*10.5, camZ=pz-f[1]*10.5, camY=5.4;
+  cameraAtual=[camX,camY,camZ];
+  const alvo=[px+f[0]*7,1.35,pz+f[1]*7];
+  const proj=perspectiva(1.02,canvas.width/Math.max(1,canvas.height),0.3,430);
+  vpAtual=multiplicar(proj,olharPara(cameraAtual,alvo));
+  gl.clearColor(0.55,0.62,0.82,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.disable(gl.CULL_FACE);   // céu é esfera vista de dentro
+  /* céu primeiro, sem escrever profundidade */
+  gl.useProgram(progCeu); gl.depthMask(false);
+  gl.uniformMatrix4fv(gl.getUniformLocation(progCeu,'uMVP'),false,
+    multiplicar(proj,olharPara([0,0,0],[alvo[0]-camX,alvo[1]-camY,alvo[2]-camZ])));
+  gl.uniform3fv(gl.getUniformLocation(progCeu,'uSol'),SOL);
+  gl.uniform1f(gl.getUniformLocation(progCeu,'uTempo'),tempoTotal);
+  const aPosCeu=gl.getAttribLocation(progCeu,'aPos');
+  gl.bindBuffer(gl.ARRAY_BUFFER,malhaCeu.bufPos);
+  gl.enableVertexAttribArray(aPosCeu);
+  gl.vertexAttribPointer(aPosCeu,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,malhaCeu.bufIdx);
+  gl.drawElements(gl.TRIANGLES,malhaCeu.n,gl.UNSIGNED_SHORT,0);
+  gl.disableVertexAttribArray(aPosCeu);
+  gl.depthMask(true);
+  gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);   // winding corrigido: cull ligado no mundo
+  /* mundo */
+  desenharMalha(malhaMontanhas,IDENTIDADE,0,1,0);
+  desenharMalha(malhaNeve,IDENTIDADE,2,1,0);
+  desenharMalha(malhaGelo,IDENTIDADE,1,1,0);
+  desenharMalha(malhaPinheiros,IDENTIDADE,0,1,0,reduzMovimento?0:1);
+  desenharMalha(malhaPedras,IDENTIDADE,0,1,0);
+  desenharMalha(malhaLanternas,IDENTIDADE,0,1,0);
+  desenharMalha(malhaBrilho,IDENTIDADE,0,1,1.9);
+  desenharMalha(malhaCabana,modelo(-31,alturaNeve(-31,-27),-27,0.65,0,0,1.15,1.15,1.15),0,1,0.12);
+  desenharMalha(malhaFesta,IDENTIDADE,0,1,0.25);   // bandeirinhas e bonecos de neve
+  for(const b of blocos)
+    desenharMalha(malhaBloco,modelo(b.x,0,b.z,b.rot,0,0,1,1,1),1,1,0);
+  /* luzes coletáveis flutuando e girando */
+  for(const l of luzes){
+    if(l.pega) continue;
+    const y=1.25+Math.sin(tempoTotal*2.4+l.fase)*0.28;
+    desenharMalha(malhaLuz,modelo(l.x,y,l.z,tempoTotal*1.8+l.fase,0.25,0,1,1,1),0,1,1.5);
+  }
+  desenharPatinador();
+  /* translúcidos por último: reflexo das lanternas e brilho das luzes no gelo */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE); gl.depthMask(false);
+  for(let i=0;i<16;i++){
+    const lx=listaLanternas[i*5]*0.94, lz=listaLanternas[i*5+1]*0.94;
+    const tremula=0.16+0.05*Math.sin(tempoTotal*6+i*2.3);
+    desenharMalha(pecas.brilhoChao,modelo(lx,0.045,lz,0,0,0,2.6,1,2.6),0,tremula,1.6);
+  }
+  for(const l of luzes){
+    if(l.pega) continue;
+    desenharMalha(pecas.brilhoChao,modelo(l.x,0.05,l.z,0,0,0,1.5,1,1.5),0,0.20,1.8);
+  }
+  gl.depthMask(true); gl.disable(gl.BLEND);
+  /* neve caindo por cima de tudo, mas miúda e transparente */
+  if(N_NEVE>0){
+    gl.useProgram(progNeve);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progNeve,'uMVP'),false,vpAtual);
+    gl.uniform1f(gl.getUniformLocation(progNeve,'uTempo'),tempoTotal);
+    const aPos=gl.getAttribLocation(progNeve,'aPos'), aTam=gl.getAttribLocation(progNeve,'aTam');
+    gl.bindBuffer(gl.ARRAY_BUFFER,bufNevePos);
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,0,0);
+    gl.bindBuffer(gl.ARRAY_BUFFER,bufNeveTam);
+    gl.enableVertexAttribArray(aTam); gl.vertexAttribPointer(aTam,1,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.POINTS,0,N_NEVE);
+    gl.disableVertexAttribArray(aPos); gl.disableVertexAttribArray(aTam);
+    gl.depthMask(true); gl.disable(gl.BLEND);
+  }
+}
+
+/* ---------- entrada: teclado e toque ---------- */
+const MAPA_TECLAS={KeyW:'up',ArrowUp:'up',KeyS:'down',ArrowDown:'down',
+  KeyA:'left',ArrowLeft:'left',KeyD:'right',ArrowRight:'right',Space:'space'};
+function limparTeclas(){ teclas.up=teclas.down=teclas.left=teclas.right=teclas.space=false; }
+window.addEventListener('keydown',function(e){
+  if(e.repeat){ if(MAPA_TECLAS[e.code]) e.preventDefault(); return; }  // segurar não redispara R nem acumula
+  if(e.code==='KeyR'){ reiniciar(); return; }
+  const k=MAPA_TECLAS[e.code];
+  if(k){ teclas[k]=true; e.preventDefault(); }
+});
+window.addEventListener('keyup',function(e){
+  const k=MAPA_TECLAS[e.code];
+  if(k){ teclas[k]=false; e.preventDefault(); }
+});
+document.getElementById('restartBtn').addEventListener('click',reiniciar);
+const botoes=document.querySelectorAll('.tbtn');
+for(let i=0;i<botoes.length;i++){
+  const btn=botoes[i], k=btn.getAttribute('data-k');
+  const liga=function(e){ teclas[k]=true; e.preventDefault(); };
+  const desliga=function(e){ teclas[k]=false; e.preventDefault(); };
+  btn.addEventListener('touchstart',liga,{passive:false});
+  btn.addEventListener('touchend',desliga,{passive:false});
+  btn.addEventListener('touchcancel',desliga,{passive:false});
+  btn.addEventListener('mousedown',liga);
+  btn.addEventListener('mouseup',desliga);
+  btn.addEventListener('mouseleave',desliga);
+}
+function redimensionar(){
+  const dpr=Math.min(2,window.devicePixelRatio||1);
+  canvas.width=Math.floor(window.innerWidth*dpr);
+  canvas.height=Math.floor(window.innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener('blur',limparTeclas);   // tecla presa: soltou fora da janela, para
+document.addEventListener('visibilitychange',function(){ if(document.hidden) limparTeclas(); });
+window.addEventListener('resize',redimensionar);
+redimensionar();
+reiniciar();
+let ultimo=performance.now();
+function quadro(agora){
+  requestAnimationFrame(quadro);
+  let dt=(agora-ultimo)/1000; ultimo=agora;
+  if(document.hidden) return;
+  dt=Math.min(dt,0.05);
+  if(estado==='jogando') passo(dt); else tempoTotal+=dt;
+  desenhar();
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

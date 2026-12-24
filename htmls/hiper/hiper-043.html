@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vaso de porcelana azul e branca — luz de janela</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#171512;font-family:Georgia,'Times New Roman',serif;color:#f2ead9}
+  #c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #c:active{cursor:grabbing}
+  .hud{position:fixed;top:18px;left:18px;max-width:340px;background:#1d1a16;border:1px solid #4a4033;border-radius:14px;padding:16px 18px 14px;box-shadow:0 18px 44px rgba(0,0,0,.55)}
+  .hud h1{margin:0 0 6px;font-size:21px;line-height:1.15;font-weight:600;letter-spacing:.01em}
+  .hud p{margin:0;font:13px/1.55 system-ui,sans-serif;color:#cfc4ae}
+  .hud .tag{display:inline-block;margin-bottom:9px;padding:4px 8px;background:#2c261e;border:1px solid #6d5b3d;border-left:3px solid #c9a45c;border-radius:3px;font:600 10px system-ui,sans-serif;letter-spacing:.14em;text-transform:uppercase;color:#e8cf9e}
+  .bar{position:fixed;left:18px;bottom:18px;display:flex;gap:8px;align-items:center;background:#1d1a16;border:1px solid #4a4033;border-radius:12px;padding:10px 12px;box-shadow:0 14px 36px rgba(0,0,0,.5);font:12px system-ui,sans-serif;color:#cfc4ae}
+  button{background:#2c261e;color:#f2ead9;border:1px solid #5d4f38;border-radius:8px;padding:7px 11px;font:600 12px system-ui,sans-serif;cursor:pointer}
+  button:hover{background:#3a3226} button:focus-visible,input:focus-visible{outline:2px solid #e8cf9e;outline-offset:2px}
+  input[type=range]{accent-color:#c9a45c;width:110px}
+  .hint{position:fixed;right:18px;bottom:18px;background:#1d1a16;border:1px solid #4a4033;border-radius:10px;padding:8px 11px;font:12px system-ui,sans-serif;color:#bfb298}
+  @media(max-width:640px){.hud{max-width:calc(100vw - 36px)}.hint{display:none}.bar{flex-wrap:wrap;max-width:calc(100vw - 36px)}}
+  @media (prefers-reduced-motion: reduce){*{scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Vaso de porcelana azul e branca com craquelê e flores secas, iluminado por luz dura de janela. Arraste para orbitar."></canvas>
+<section class="hud">
+  <span class="tag">Porcelana · craquelê · janela</span>
+  <h1>Vaso azul e branco, flores secas</h1>
+  <p>Esmalte com microfalhas, pintura à mão irregular e rede fina de craquelê. A luz entra de lado, dura, e desenha a sombra na mesa — nada de brilho plástico.</p>
+</section>
+<div class="bar">
+  <button id="pause" type="button">Pausar órbita</button>
+  <button id="reset" type="button">Recentrar</button>
+  <label for="sun">Luz da janela</label>
+  <input id="sun" type="range" min="-40" max="40" value="0" aria-label="Ângulo da luz da janela">
+</div>
+<div class="hint">Arrastar orbita · roda aproxima</div>
+<script>
+'use strict';
+/* WebGL2 puro, offline. PBR próprio (GGX + ambiente procedural em cards),
+   ACES, shadow map duro, pintura/craquelê procedurais no fragment shader. */
+const canvas=document.getElementById('c');
+const gl=canvas.getContext('webgl2',{antialias:true,alpha:false});
+if(!gl){document.querySelector('.hud p').textContent='Este navegador não expôs WebGL2.';throw new Error('sem webgl2');}
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- shaders ---------- */
+const VS=`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec2 aUv;
+layout(location=3) in float aMat;
+layout(location=4) in vec3 aTint;
+uniform mat4 uMVP; uniform mat4 uLightVP;
+out vec3 vPos; out vec3 vNor; out vec2 vUv; out float vMat; out vec3 vTint; out vec4 vLight;
+void main(){vPos=aPos;vNor=aNor;vUv=aUv;vMat=aMat;vTint=aTint;
+ vLight=uLightVP*vec4(aPos,1.0);gl_Position=uMVP*vec4(aPos,1.0);}`;
+const FS=`#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNor; in vec2 vUv; in float vMat; in vec3 vTint; in vec4 vLight;
+uniform vec3 uCam; uniform vec3 uLightDir; uniform vec3 uLightCol; uniform float uTime;
+uniform sampler2D uShadow;
+out vec4 frag;
+float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+float hash1(float n){return fract(sin(n*127.1)*43758.5453);}
+float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);
+ return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=0.5,s=0.0;for(int i=0;i<4;i++){s+=a*noise(p);p=p*2.03+vec2(17.3,9.1);a*=0.5;}return s;}
+/* voronoi: devolve distância à borda da célula (para o craquelê) */
+float vorEdge(vec2 p){
+ vec2 ip=floor(p),fp=fract(p);float f1=8.0,f2=8.0;
+ for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+  vec2 g=vec2(float(i),float(j));
+  vec2 o=vec2(hash(ip+g),hash(ip+g+19.7));
+  vec2 r=g+o-fp;float d=dot(r,r);
+  if(d<f1){f2=f1;f1=d;}else if(d<f2){f2=d;}
+ }
+ return sqrt(f2)-sqrt(f1);
+}
+/* ambiente em cards: janela retangular brilhante com borda, parede escura,
+   rebote quente baixo, teto fraco. É a borda do card que desenha o reflexo. */
+vec3 envColor(vec3 d){
+ float up=clamp(d.y*0.5+0.5,0.0,1.0);
+ vec3 col=mix(vec3(0.045,0.038,0.032),vec3(0.16,0.145,0.125),pow(up,1.6));
+ /* card da janela: retângulo em direcção, com caixilho escuro no meio */
+ vec3 wdir=normalize(vec3(-0.72,0.42,0.35));
+ float facing=dot(d,wdir);
+ vec2 q=vec2(dot(d,normalize(cross(vec3(0,1,0),wdir))),dot(d,vec3(0,1,0)))/max(facing,0.001);
+ float win=(1.0-smoothstep(0.55,0.62,abs(q.x)))*(1.0-smoothstep(0.78,0.85,abs(q.y)))*step(0.25,facing);
+ float mullion=(1.0-smoothstep(0.02,0.035,abs(q.x)))*0.85+(1.0-smoothstep(0.018,0.03,abs(q.y-0.1)))*0.7;
+ col+=vec3(1.25,1.12,0.92)*win*(1.0-clamp(mullion,0.0,0.9))*2.6;
+ /* céu frio acima da janela e rebote quente da mesa */
+ col+=vec3(0.10,0.13,0.18)*pow(clamp(d.y,0.0,1.0),3.0);
+ col+=vec3(0.20,0.12,0.06)*pow(clamp(-d.y,0.0,1.0),2.0)*0.7;
+ /* segundo card estreito e fraco do lado oposto: separa o contorno escuro */
+ float rim=pow(clamp(dot(d,normalize(vec3(0.8,0.25,-0.4))),0.0,1.0),24.0);
+ col+=vec3(0.35,0.30,0.24)*rim;
+ return col;
+}
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+
+/* pintura azul à mão: motivos repetidos mas deformados por ruído,
+   pincelada com falhas, pigmento acumulado na borda do traço */
+float brush(vec2 p,float seed){
+ float w=noise(p*3.0+seed)*0.16;
+ return noise(p*vec2(14.0,3.0)+seed+w*8.0)*0.65+noise(p*vec2(38.0,9.0)+seed*2.0)*0.35;
+}
+void porcelain(vec2 uv,out vec3 albedo,out float rough,out float bump){
+ /* uv.x volta ao vaso (0..1), uv.y sobe do pé ao lábio */
+ vec2 p=vec2(uv.x*6.0,uv.y);
+ float warp=noise(p*vec2(2.0,3.0))*0.10-0.05;      /* mão humana: nada é régua */
+ vec2 q=p+vec2(warp,warp*0.6);
+ float paint=0.0; float edge=0.0;
+ /* filetes horizontais com espessura a respirar */
+ float bands[5];bands[0]=0.10;bands[1]=0.16;bands[2]=0.80;bands[3]=0.86;bands[4]=0.965;
+ for(int i=0;i<5;i++){
+  float thick=0.010+0.008*noise(vec2(q.x*7.0,float(i)*13.0));
+  float d=abs(q.y-bands[i]+ (noise(vec2(q.x*5.0,float(i)))-0.5)*0.012);
+  float line=(1.0-smoothstep(thick*0.35,thick,d));
+  paint=max(paint,line*(0.55+0.45*brush(q*2.0,float(i))));
+  edge=max(edge,(1.0-smoothstep(thick,thick*1.6,d))*(1.0-line));
+ }
+ /* ramo principal: caule ondulado + folhas + flor, repetido 3x com jitter */
+ for(int k=0;k<3;k++){
+  float fk=float(k);
+  vec2 c=vec2(fk*2.0+1.0+(hash1(fk*7.0)-0.5)*0.22,0.47+(hash1(fk*3.0)-0.5)*0.05);
+  vec2 d=q-c; d.x=mod(d.x+3.0,6.0)-3.0;
+  /* flor: pétalas por distância angular deformada */
+  float ang=atan(d.y,d.x);
+  float petal=0.155+0.045*sin(ang*5.0+noise(q*6.0)*2.4)+0.02*sin(ang*11.0);
+  float r=length(d*vec2(1.0,1.25));
+  float flower=(1.0-smoothstep(petal*0.55,petal,r))*(0.45+0.55*smoothstep(0.02,0.10,r));
+  float heart=(1.0-smoothstep(0.02,0.045,r));
+  paint=max(paint,flower*(0.5+0.5*brush(q*3.0,fk+2.0)));
+  paint=max(paint,heart*0.9);
+  edge=max(edge,(1.0-smoothstep(petal,petal*1.25,r))*(1.0-flower)*0.8);
+  /* folhas: elipses rodadas dos dois lados do caule */
+  for(int s=0;s<4;s++){
+   float fs=float(s);
+   vec2 lc=c+vec2((mod(fs,2.0)*2.0-1.0)*(0.30+0.10*hash1(fs+fk)),-0.20+fs*0.13);
+   vec2 ld=q-lc; ld.x=mod(ld.x+3.0,6.0)-3.0;
+   float ca=cos(0.7*(mod(fs,2.0)*2.0-1.0)),sa=sin(0.7*(mod(fs,2.0)*2.0-1.0));
+   vec2 rd=mat2(ca,-sa,sa,ca)*ld;
+   float leaf=(1.0-smoothstep(0.55,1.0,length(rd*vec2(3.4,7.5))));
+   float vein=(1.0-smoothstep(0.004,0.012,abs(rd.y)))*(1.0-smoothstep(0.05,0.30,abs(rd.x)));
+   paint=max(paint,leaf*(0.35+0.5*brush(q*4.0,fs+fk*5.0)));
+   paint=max(paint,vein*0.85);
+  }
+  /* caule curvo a ligar a flor ao pé */
+  float stemX=c.x+0.16*sin((q.y-0.18)*5.2+fk);
+  float dx=mod(q.x-stemX+3.0,6.0)-3.0;
+  float stem=(1.0-smoothstep(0.007,0.020,abs(dx)))*smoothstep(0.14,0.24,q.y)*(1.0-smoothstep(0.42,0.52,q.y));
+  paint=max(paint,stem*(0.55+0.45*brush(q*3.0,fk+9.0)));
+ }
+ /* pontilhado miúdo entre motivos, falhado onde o pincel secou */
+ vec2 grid=vec2(q.x*3.0,q.y*9.0);
+ vec2 cell=fract(grid)-0.5;
+ float dots=(1.0-smoothstep(0.07,0.16,length(cell)))*step(0.35,hash(floor(grid)));
+ dots*=smoothstep(0.20,0.30,q.y)*(1.0-smoothstep(0.66,0.76,q.y));
+ paint=max(paint,dots*0.55*brush(q*5.0,4.0));
+ /* esmalte branco quente, nunca branco de plástico: manchas de forno */
+ vec3 glaze=mix(vec3(0.86,0.84,0.79),vec3(0.93,0.91,0.86),noise(p*vec2(3.0,5.0)));
+ glaze*=0.96+0.07*noise(p*vec2(9.0,14.0));
+ /* azul cobalto com variação: fundo aguado, borda carregada */
+ vec3 blue=mix(vec3(0.10,0.20,0.48),vec3(0.05,0.11,0.34),clamp(paint+edge*0.7,0.0,1.0));
+ blue*=0.85+0.35*brush(q*6.0,7.0);
+ albedo=mix(glaze,blue,clamp(paint,0.0,1.0)*0.94);
+ albedo=mix(albedo,blue*0.72,edge*0.45);
+ /* craquelê: rede fina escurecida, mais densa perto do pé e do lábio */
+ float crackZone=0.55+0.45*(1.0-smoothstep(0.05,0.45,uv.y))+0.3*smoothstep(0.8,1.0,uv.y);
+ float e1=vorEdge(vec2(uv.x*46.0,uv.y*30.0));
+ float e2=vorEdge(vec2(uv.x*95.0+31.0,uv.y*62.0));
+ float crack=((1.0-smoothstep(0.012,0.055,e1))*0.75+(1.0-smoothstep(0.01,0.04,e2))*0.45)*crackZone;
+ albedo*=1.0-clamp(crack,0.0,0.85)*0.38;
+ albedo=mix(albedo,vec3(0.42,0.36,0.28),clamp(crack,0.0,1.0)*0.22);
+ /* microfalhas do esmalte: picadas, bolhinhas, casca de laranja */
+ float pinhole=step(0.9975,hash(floor(vec2(uv.x*420.0,uv.y*300.0))));
+ float speckle=step(0.994,hash(floor(vec2(uv.x*260.0,uv.y*190.0))+7.0));
+ albedo*=1.0-pinhole*0.45-speckle*0.18;
+ float orange=noise(vec2(uv.x*160.0,uv.y*110.0))*0.7+noise(vec2(uv.x*340.0,uv.y*230.0))*0.3;
+ rough=0.13+0.16*orange+0.30*clamp(crack,0.0,1.0)+pinhole*0.35;
+ rough+=0.10*(1.0-smoothstep(0.0,0.25,uv.y));           /* pé mais gasto */
+ rough=clamp(rough,0.08,0.62);
+ bump=orange*0.6+crack*0.8+pinhole;
+}
+void wood(vec2 uv,out vec3 albedo,out float rough,out float bump){
+ vec2 p=uv*vec2(3.0,3.0);
+ float grain=fbm(vec2(p.x*2.2,p.y*26.0+fbm(p*3.0)*3.0));
+ float rings=sin((p.y*22.0+fbm(p*2.5)*6.0))*0.5+0.5;
+ float knot=(1.0-smoothstep(0.05,0.35,length((uv-vec2(0.78,0.30))*vec2(1.0,2.4))));
+ vec3 dark=vec3(0.16,0.10,0.06),light=vec3(0.38,0.25,0.15);
+ albedo=mix(dark,light,grain*0.65+rings*0.22);
+ albedo*=1.0-knot*0.45;
+ albedo*=0.92+0.16*noise(uv*vec2(300.0,40.0));    /* fibra */
+ float scratch=(1.0-smoothstep(0.003,0.012,abs(fract(uv.y*37.0+hash1(floor(uv.y*37.0)))-0.5)))*step(0.8,hash1(floor(uv.y*37.0)));
+ albedo+=scratch*0.05;
+ rough=clamp(0.52+0.30*grain-knot*0.12,0.38,0.85);
+ bump=grain;
+}
+void plaster(vec2 uv,out vec3 albedo,out float rough,out float bump){
+ float m=noise(uv*vec2(6.0,4.0))*0.7+noise(uv*vec2(18.0,12.0))*0.3;
+ albedo=mix(vec3(0.42,0.38,0.32),vec3(0.55,0.50,0.43),m);
+ albedo*=0.94+0.10*noise(uv*220.0);
+ /* mancha de humidade discreta ao canto, sem virar cenário de terror */
+ float stain=(1.0-smoothstep(0.1,0.55,length((uv-vec2(0.08,0.12))*vec2(1.0,1.6))));
+ albedo=mix(albedo,vec3(0.36,0.32,0.26),stain*0.35);
+ rough=0.92;bump=m;
+}
+float shadowFactor(){
+ vec3 pr=vLight.xyz/vLight.w*0.5+0.5;
+ if(pr.x<0.0||pr.x>1.0||pr.y<0.0||pr.y>1.0||pr.z>1.0)return 1.0;
+ float bias=0.0016;float s=0.0;vec2 texel=vec2(1.0/2048.0);
+ for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
+  float d=texture(uShadow,pr.xy+vec2(float(i),float(j))*texel).r;
+  s+=(pr.z-bias>d)?0.0:1.0;
+ }
+ return s/9.0;   /* PCF de 1 texel: sombra dura, borda quase de faca */
+}
+void main(){
+ vec3 N=normalize(vNor);
+ vec3 V=normalize(uCam-vPos);
+ vec3 albedo;float rough;float bump=0.0;float wrap=0.0;
+ if(vMat<0.5){porcelain(vUv,albedo,rough,bump);}
+ else if(vMat<1.5){wood(vUv,albedo,rough,bump);}
+ else if(vMat<2.5){ /* caule seco: fibra longitudinal, cor de palha velha */
+  float fib=noise(vec2(vUv.x*40.0,vUv.y*3.0));
+  albedo=vTint*(0.78+0.4*fib);rough=0.88;bump=fib;wrap=0.25;
+ }else if(vMat<3.5){ /* pétala/folha seca: veios, pontas queimadas de sol */
+  float vein=noise(vec2(vUv.x*26.0,vUv.y*4.0));
+  float tip=smoothstep(0.55,1.0,vUv.y);
+  albedo=vTint*(0.80+0.38*vein);
+  albedo=mix(albedo,vec3(0.36,0.24,0.14),tip*0.45);
+  albedo*=0.90+0.18*noise(vUv*18.0);
+  rough=0.94;bump=vein;wrap=0.55;
+ }else if(vMat<4.5){plaster(vUv,albedo,rough,bump);}
+ else{ /* interior escuro do gargalo / terra seca */
+  albedo=vTint*(0.7+0.5*noise(vUv*30.0));rough=0.97;
+ }
+ /* perturbar a normal com o bump procedural: casca de laranja no esmalte,
+    fibra na madeira — é isto que mata o aspecto de plástico liso */
+ vec3 tang=normalize(cross(abs(N.y)>0.9?vec3(1,0,0):vec3(0,1,0),N));
+ vec3 bitan=cross(N,tang);
+ float e=0.012;
+ float bx=noise(vUv*vec2(140.0,100.0)+vec2(e,0.0))-noise(vUv*vec2(140.0,100.0)-vec2(e,0.0));
+ float by=noise(vUv*vec2(140.0,100.0)+vec2(0.0,e))-noise(vUv*vec2(140.0,100.0)-vec2(0.0,e));
+ float bAmp=(vMat<0.5)?0.055:0.03;
+ N=normalize(N-(tang*bx+bitan*by)*bAmp*(0.4+bump));
+ vec3 L=normalize(uLightDir);
+ vec3 H=normalize(L+V);
+ float ndl=clamp((dot(N,L)+wrap)/(1.0+wrap),0.0,1.0);
+ float ndv=max(dot(N,V),0.001);
+ float ndh=max(dot(N,H),0.0);
+ float vdh=max(dot(V,H),0.0);
+ /* GGX + Smith + Fresnel Schlick, F0 dielétrico (esmalte/madeira/pétala) */
+ float alpha=max(rough*rough,0.004);
+ float denom=ndh*ndh*(alpha*alpha-1.0)+1.0;
+ float D=alpha*alpha/(3.14159*denom*denom);
+ float k=alpha*0.5;
+ float G=(ndl/(ndl*(1.0-k)+k))*(ndv/(ndv*(1.0-k)+k));
+ vec3 F0=vec3(0.04);
+ vec3 F=F0+(1.0-F0)*pow(1.0-vdh,5.0);
+ vec3 spec=D*G*F/max(4.0*ndl*ndv,0.001);
+ float sh=shadowFactor();
+ /* oclusão de contacto: anel escuro duro sob o pé do vaso */
+ float contact=1.0;
+ if(vMat>0.5&&vMat<1.5){
+  float d=length(vPos.xz);
+  contact=0.35+0.65*smoothstep(0.30,0.62,d);
+ }
+ vec3 direct=(albedo*(1.0-F)/3.14159+spec)*uLightCol*ndl*sh;
+ /* ambiente: difuso fraco + reflexo do card da janela, rugosidade a desfocar */
+ vec3 R=reflect(-V,N);
+ vec3 envSharp=envColor(R);
+ vec3 envBlur=envColor(normalize(mix(R,N,rough*0.75)));
+ vec3 env=mix(envSharp,envBlur,clamp(rough*1.6,0.0,1.0));
+ vec3 fres=F0+(vec3(1.0)-F0)*pow(1.0-ndv,5.0);
+ vec3 ambient=albedo*envColor(N)*0.55+env*fres*(1.0-rough*0.55);
+ /* contraluz nas pétalas secas: translucidez fingida mas contida */
+ float back=pow(clamp(dot(V,-L),0.0,1.0),3.0)*wrap;
+ vec3 col=(direct+ambient)*contact+albedo*uLightCol*back*0.35*sh;
+ /* vinheta leve e grão de filme: fotografia, não render de catálogo */
+ vec2 sp=gl_FragCoord.xy/vec2(textureSize(uShadow,0))*2.0;
+ col*=1.0-0.18*pow(clamp(length(vPos.xz)*0.16,0.0,1.0),2.0);
+ col=aces(col*1.12);
+ col=pow(col,vec3(0.4545));
+ float grain=(hash(gl_FragCoord.xy+fract(uTime)*371.0)-0.5)*0.016;
+ frag=vec4(col+grain,1.0);
+}`;
+const DVS=`#version 300 es
+layout(location=0) in vec3 aPos;uniform mat4 uMVP;
+void main(){gl_Position=uMVP*vec4(aPos,1.0);}`;
+const DFS=`#version 300 es
+precision highp float;out vec4 f;void main(){f=vec4(1.0);}`;
+function prog(vs,fs){const p=gl.createProgram();
+ for(const [t,s] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+  const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);
+  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(sh));
+  gl.attachShader(p,sh);}
+ gl.linkProgram(p);
+ if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+ return p;}
+const sceneProg=prog(VS,FS),depthProg=prog(DVS,DFS);
+
+/* ---------- geometria em espaço do mundo, um só buffer ---------- */
+const P=[],N=[],UV=[],MAT=[],TINT=[];
+function vert(p,n,uv,mat,tint){P.push(...p);N.push(...n);UV.push(...uv);MAT.push(mat);TINT.push(...tint);}
+function tri(a,b,c,na,nb,nc,ua,ub,uc,mat,tint){vert(a,na,ua,mat,tint);vert(b,nb,ub,mat,tint);vert(c,nc,uc,mat,tint);}
+function quad(a,b,c,d,na,nb,nc,nd,mat,tint){
+ tri(a,b,c,na,nb,nc,[0,0],[1,0],[1,1],mat,tint);
+ tri(a,c,d,na,nc,nd,[0,0],[1,1],[0,1],mat,tint);}
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{const l=Math.hypot(...a)||1;return[a[0]/l,a[1]/l,a[2]/l];};
+let seed=43;const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647;};
+
+/* vaso torneado: perfil com pé, barriga, ombro, gargalo e lábio virado.
+   Raio com ondulação de torno e lábio levemente irregular: feito à mão. */
+function vase(){
+ const profile=[[0.001,0.0],[0.30,0.0],[0.335,0.035],[0.315,0.09],[0.36,0.16],
+  [0.50,0.34],[0.575,0.58],[0.565,0.82],[0.48,1.05],[0.345,1.22],[0.265,1.34],
+  [0.245,1.46],[0.275,1.56],[0.325,1.63],[0.335,1.68],[0.30,1.70],[0.255,1.66],
+  [0.235,1.56],[0.24,1.44]];
+ const SEG=128,rows=[];
+ for(let j=0;j<profile.length;j++){
+  const [r0,y]=profile[j],row=[];
+  for(let i=0;i<=SEG;i++){
+   const a=i/SEG*Math.PI*2;
+   const wob=1+0.006*Math.sin(a*3+y*4)+0.004*Math.sin(a*7-y*9);
+   const r=r0*wob, yy=y+(j>=14?0.006*Math.sin(a*5+1.3):0);
+   row.push([Math.cos(a)*r,yy,Math.sin(a)*r]);
+  }rows.push(row);
+ }
+ for(let j=0;j<profile.length-1;j++)for(let i=0;i<SEG;i++){
+  const a=rows[j][i],b=rows[j][i+1],c=rows[j+1][i+1],d=rows[j+1][i];
+  const n=norm(cross(sub(d,a),sub(b,a)));
+  const u0=i/SEG,u1=(i+1)/SEG,v0=profile[j][1]/1.70,v1=profile[j+1][1]/1.70;
+  const inner=j>=15?5:0; /* interior do gargalo escuro, sem pintura */
+  tri(a,c,b,n,n,n,[u0,v0],[u1,v1],[u1,v0],inner,[0.10,0.09,0.07]);
+  tri(a,d,c,n,n,n,[u0,v0],[u0,v1],[u1,v1],inner,[0.10,0.09,0.07]);
+ }
+ /* fundo de terra seca lá dentro, de onde saem os caules */
+ const cy=1.50;
+ for(let i=0;i<SEG;i++){
+  const a=i/SEG*Math.PI*2,b=(i+1)/SEG*Math.PI*2;
+  tri([0,cy,0],[Math.cos(b)*0.235,cy,Math.sin(b)*0.235],[Math.cos(a)*0.235,cy,Math.sin(a)*0.235],
+      [0,1,0],[0,1,0],[0,1,0],[.5,.5],[.5+Math.cos(b)*.5,.5+Math.sin(b)*.5],[.5+Math.cos(a)*.5,.5+Math.sin(a)*.5],
+      5,[0.16,0.12,0.08]);
+ }
+}
+/* tubo ao longo de Bézier quadrática, afunilando: caules secos */
+function tube(p0,p1,p2,r0,r1,mat,tint,seg=7,steps=14){
+ const pts=[],frames=[];
+ for(let s=0;s<=steps;s++){
+  const t=s/steps,u=1-t;
+  const p=[u*u*p0[0]+2*u*t*p1[0]+t*t*p2[0],u*u*p0[1]+2*u*t*p1[1]+t*t*p2[1],u*u*p0[2]+2*u*t*p1[2]+t*t*p2[2]];
+  const tan=norm([2*u*(p1[0]-p0[0])+2*t*(p2[0]-p1[0]),2*u*(p1[1]-p0[1])+2*t*(p2[1]-p1[1]),2*u*(p1[2]-p0[2])+2*t*(p2[2]-p1[2])]);
+  const side=norm(cross(tan,Math.abs(tan[1])>0.9?[1,0,0]:[0,1,0]));
+  const up=cross(side,tan);
+  pts.push(p);frames.push([side,up,r0+(r1-r0)*t]);
+ }
+ for(let s=0;s<steps;s++)for(let i=0;i<seg;i++){
+  const a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2,ring=[];
+  for(const [idx,ang] of [[s,a0],[s,a1],[s+1,a1],[s+1,a0]]){
+   const [side,up,r]=frames[idx];
+   const n=[side[0]*Math.cos(ang)+up[0]*Math.sin(ang),side[1]*Math.cos(ang)+up[1]*Math.sin(ang),side[2]*Math.cos(ang)+up[2]*Math.sin(ang)];
+   ring.push([[pts[idx][0]+n[0]*r,pts[idx][1]+n[1]*r,pts[idx][2]+n[2]*r],n]);
+  }
+  const v0=s/steps,v1=(s+1)/steps;
+  tri(ring[0][0],ring[2][0],ring[1][0],ring[0][1],ring[2][1],ring[1][1],[i/seg,v0],[(i+1)/seg,v1],[(i+1)/seg,v0],mat,tint);
+  tri(ring[0][0],ring[3][0],ring[2][0],ring[0][1],ring[3][1],ring[2][1],[i/seg,v0],[i/seg,v1],[(i+1)/seg,v1],mat,tint);
+ }
+ return pts[steps];
+}
+/* elipsóide achatado e amassado: pétalas, botões, folhas de eucalipto seco */
+function blob(center,rx,ry,rz,yaw,pitch,mat,tint,rough=0.16){
+ const LA=10,LO=14,cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ const pt=(la,lo)=>{
+  const th=la/LA*Math.PI,ph=lo/LO*Math.PI*2;
+  const dent=1-rough*Math.abs(Math.sin(ph*3+th*2))*Math.sin(th);
+  let x=Math.sin(th)*Math.cos(ph)*rx*dent,y=Math.cos(th)*ry,z=Math.sin(th)*Math.sin(ph)*rz*dent;
+  let y2=y*cp-z*sp,z2=y*sp+z*cp;
+  const nn=norm([Math.sin(th)*Math.cos(ph)/Math.max(rx,1e-4),Math.cos(th)/Math.max(ry,1e-4),Math.sin(th)*Math.sin(ph)/Math.max(rz,1e-4)]);
+  const ny=nn[1]*cp-nn[2]*sp,nz=nn[1]*sp+nn[2]*cp;
+  return{ p:[center[0]+x*cy+z2*sy,center[1]+y2,center[2]-x*sy+z2*cy],
+          n:norm([nn[0]*cy+nz*sy,ny,-nn[0]*sy+nz*cy]) };
+ };
+ for(let la=0;la<LA;la++)for(let lo=0;lo<LO;lo++){
+  const a=pt(la,lo),b=pt(la,lo+1),c=pt(la+1,lo+1),d=pt(la+1,lo);
+  tri(a.p,c.p,b.p,a.n,c.n,b.n,[lo/LO,la/LA],[(lo+1)/LO,(la+1)/LA],[(lo+1)/LO,la/LA],mat,tint);
+  tri(a.p,d.p,c.p,a.n,d.n,c.n,[lo/LO,la/LA],[lo/LO,(la+1)/LA],[(lo+1)/LO,(la+1)/LA],mat,tint);
+ }
+}
+/* arranjo seco: hastes de trigo, cápsulas, lavanda gasta, eucalipto, plumas */
+function arrangement(){
+ const straw=[0.62,0.50,0.30],ochre=[0.66,0.44,0.20],rust=[0.55,0.30,0.17],
+       mauve=[0.48,0.38,0.44],sage=[0.45,0.52,0.44],cream=[0.78,0.70,0.54];
+ const heads=[];
+ for(let i=0;i<17;i++){
+  const ang=rnd()*Math.PI*2,lean=0.16+rnd()*0.55,h=0.82+rnd()*0.62;
+  const base=[(rnd()-0.5)*0.16,1.48,(rnd()-0.5)*0.16];
+  const tip=[Math.cos(ang)*lean,1.48+h,Math.sin(ang)*lean];
+  const mid=[base[0]*0.4+tip[0]*0.25,1.48+h*0.55,base[2]*0.4+tip[2]*0.25];
+  const tint=[straw,ochre,rust][i%3];
+  tube(base,mid,tip,0.013,0.005,2,tint);
+  heads.push({tip,ang,kind:i%4});
+  /* folhinhas secas agarradas ao caule, poucas e tortas */
+  if(i%3===0){
+   const lp=[mid[0]+(rnd()-0.5)*0.2,mid[1]+0.12,mid[2]+(rnd()-0.5)*0.2];
+   blob(lp,0.10,0.018,0.045,rnd()*6.28,0.7+rnd()*0.5,3,sage,0.3);
+  }
+ }
+ for(const {tip,ang,kind} of heads){
+  if(kind===0){ /* espiga de trigo: grãos alternados a subir */
+   for(let g=0;g<9;g++){
+    const t=g/9,side=(g%2?1:-1);
+    blob([tip[0]+Math.cos(ang+1.57)*side*0.035*(1-t*0.5),tip[1]+t*0.30,tip[2]+Math.sin(ang+1.57)*side*0.035*(1-t*0.5)],
+         0.030,0.075,0.024,ang,side*0.45,3,g%3?ochre:cream,0.22);
+   }
+  }else if(kind===1){ /* cápsula de papoila seca com coroa */
+   blob(tip,0.075,0.095,0.075,ang,0.15,3,[0.58,0.47,0.33],0.12);
+   blob([tip[0],tip[1]+0.10,tip[2]],0.055,0.020,0.055,ang,0,3,rust,0.35);
+  }else if(kind===2){ /* lavanda gasta: botões miúdos em espiral */
+   for(let g=0;g<16;g++){
+    const t=g/16,a=g*2.4;
+    blob([tip[0]+Math.cos(a)*0.032*(1-t*0.6),tip[1]+t*0.26,tip[2]+Math.sin(a)*0.032*(1-t*0.6)],
+         0.026,0.040,0.026,a,0.3,3,g%4?mauve:cream,0.25);
+   }
+  }else{ /* pluma de pampas: cone fofo mas com sombra e cor suja, não algodão */
+   for(let g=0;g<7;g++){
+    const t=g/7;
+    blob([tip[0]+Math.cos(ang)*t*0.10,tip[1]+t*0.34,tip[2]+Math.sin(ang)*t*0.10],
+         0.055*(1-t*0.55),0.11,0.055*(1-t*0.55),ang,0.35,3,g%2?cream:[0.70,0.60,0.45],0.4);
+   }
+  }
+ }
+ /* pétalas caídas na mesa: o arranjo está seco há meses e nota-se */
+ for(let i=0;i<14;i++){
+  const a=rnd()*Math.PI*2,d=0.55+rnd()*0.85;
+  blob([Math.cos(a)*d,0.012,Math.sin(a)*d*0.8+0.15],0.055+rnd()*0.04,0.008,0.030,rnd()*6.28,(rnd()-0.5)*0.25,3,
+       [ochre,rust,cream,mauve][i%4],0.45);
+ }
+}
+function room(){
+ /* mesa de madeira escura com espessura, parede de reboco atrás */
+ const W=7,D=5;
+ quad([-W,0,-D],[W,0,-D],[W,0,D],[-W,0,D],[0,1,0],[0,1,0],[0,1,0],[0,1,0],1,[1,1,1]);
+ quad([-W,-0.22,D],[W,-0.22,D],[W,0,D],[-W,0,D],[0,0,1],[0,0,1],[0,0,1],[0,0,1],1,[0.7,0.7,0.7]);
+ const wallZ=-2.35;
+ const a=[-W,-0.2,wallZ],b=[W,-0.2,wallZ],c=[W,5.2,wallZ],d=[-W,5.2,wallZ],n=[0,0,1];
+ tri(a,b,c,n,n,n,[0,0],[1,0],[1,1],4,[1,1,1]);
+ tri(a,c,d,n,n,n,[0,0],[1,1],[0,1],4,[1,1,1]);
+ /* rodapé escuro: ancora a parede e dá escala */
+ quad([-W,0,wallZ+0.02],[W,0,wallZ+0.02],[W,0.16,wallZ+0.02],[-W,0.16,wallZ+0.02],
+      [0,0,1],[0,0,1],[0,0,1],[0,0,1],1,[0.45,0.42,0.40]);
+}
+vase();arrangement();room();
+const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+function buffer(data,loc,size){
+ const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+ gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+ gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,0,0);
+}
+buffer(P,0,3);buffer(N,1,3);buffer(UV,2,2);buffer(MAT,3,1);buffer(TINT,4,3);
+const vertCount=P.length/3;
+
+/* ---------- shadow map ---------- */
+const SH=2048;
+const shadowTex=gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D,shadowTex);
+gl.texImage2D(gl.TEXTURE_2D,0,gl.DEPTH_COMPONENT24,SH,SH,0,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,null);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+const fbo=gl.createFramebuffer();
+gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,shadowTex,0);
+gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+
+/* ---------- matrizes ---------- */
+function mul(a,b){const o=new Float32Array(16);
+ for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;}
+function persp(fov,asp,n,f){const t=1/Math.tan(fov/2),o=new Float32Array(16);
+ o[0]=t/asp;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o;}
+function ortho(l,r,b,t,n,f){const o=new Float32Array(16);
+ o[0]=2/(r-l);o[5]=2/(t-b);o[10]=-2/(f-n);o[12]=-(r+l)/(r-l);o[13]=-(t+b)/(t-b);o[14]=-(f+n)/(f-n);o[15]=1;return o;}
+function look(eye,at,up){
+ const z=norm(sub(eye,at)),x=norm(cross(up,z)),y=cross(z,x),o=new Float32Array(16);
+ o[0]=x[0];o[1]=y[0];o[2]=z[0];o[4]=x[1];o[5]=y[1];o[6]=z[1];o[8]=x[2];o[9]=y[2];o[10]=z[2];
+ o[12]=-x[0]*eye[0]-x[1]*eye[1]-x[2]*eye[2];
+ o[13]=-y[0]*eye[0]-y[1]*eye[1]-y[2]*eye[2];
+ o[14]=-z[0]*eye[0]-z[1]*eye[1]-z[2]*eye[2];o[15]=1;return o;
+}
+
+/* ---------- interação: órbita lenta, arrastar, roda, luz ---------- */
+let yaw=0.55,pitch=0.32,dist=4.9,playing=!reduced,dragging=false,lx=0,ly=0;
+const pauseBtn=document.getElementById('pause');
+pauseBtn.textContent=playing?'Pausar órbita':'Retomar órbita';
+pauseBtn.addEventListener('click',()=>{playing=!playing;pauseBtn.textContent=playing?'Pausar órbita':'Retomar órbita';});
+document.getElementById('reset').addEventListener('click',()=>{yaw=0.55;pitch=0.32;dist=4.9;});
+canvas.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener('pointermove',e=>{
+ if(!dragging)return;
+ yaw-=(e.clientX-lx)*0.006;pitch=Math.max(0.06,Math.min(1.15,pitch+(e.clientY-ly)*0.005));
+ lx=e.clientX;ly=e.clientY;
+});
+canvas.addEventListener('pointerup',()=>dragging=false);
+canvas.addEventListener('wheel',e=>{e.preventDefault();dist=Math.max(2.6,Math.min(7.5,dist+e.deltaY*0.003));},{passive:false});
+let sunDeg=0;
+document.getElementById('sun').addEventListener('input',e=>sunDeg=+e.target.value);
+
+function resize(){
+ const dpr=Math.min(devicePixelRatio||1,1.5);
+ canvas.width=Math.floor(innerWidth*dpr);canvas.height=Math.floor(innerHeight*dpr);
+}
+addEventListener('resize',resize);resize();
+gl.enable(gl.DEPTH_TEST); /* sem culling: interior do gargalo e pétalas dos dois lados */
+
+let last=performance.now(),sceneTime=0,rafId=0,tabHidden=document.hidden;
+function frame(now){
+ rafId=requestAnimationFrame(frame);
+ if(tabHidden){last=now;return;}
+ const dt=Math.min((now-last)/1000,0.05);last=now;
+ if(!reduced)sceneTime+=dt;
+ if(playing&&!dragging&&!reduced)yaw+=dt*0.07;
+ const target=[0,1.24,0];
+ const eye=[target[0]+Math.sin(yaw)*Math.cos(pitch)*dist,
+            target[1]+Math.sin(pitch)*dist,
+            target[2]+Math.cos(yaw)*Math.cos(pitch)*dist];
+ /* sol de janela: alto, de lado, ligeiramente atrás — sombra longa e dura */
+ const sa=sunDeg*Math.PI/180;
+ const lightDir=norm([-0.78*Math.cos(sa)-0.25*Math.sin(sa),0.62,0.30*Math.cos(sa)+0.78*Math.sin(sa)]);
+ const lightPos=[lightDir[0]*7,lightDir[1]*7+1.2,lightDir[2]*7];
+ const lightVP=mul(ortho(-3.4,3.4,-3.4,3.4,1,16),look(lightPos,[0,0.9,0],[0,1,0]));
+ /* passe de profundidade */
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+ gl.viewport(0,0,SH,SH);gl.clear(gl.DEPTH_BUFFER_BIT);
+ gl.useProgram(depthProg);gl.bindVertexArray(vao);
+ gl.uniformMatrix4fv(gl.getUniformLocation(depthProg,'uMVP'),false,lightVP);
+ gl.drawArrays(gl.TRIANGLES,0,vertCount);
+ /* passe principal */
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+ gl.viewport(0,0,canvas.width,canvas.height);
+ gl.clearColor(0.05,0.045,0.04,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ const mvp=mul(persp(0.72,canvas.width/canvas.height,0.1,40),look(eye,target,[0,1,0]));
+ gl.useProgram(sceneProg);
+ const U=n=>gl.getUniformLocation(sceneProg,n);
+ gl.uniformMatrix4fv(U('uMVP'),false,mvp);
+ gl.uniformMatrix4fv(U('uLightVP'),false,lightVP);
+ gl.uniform3fv(U('uCam'),eye);
+ gl.uniform3fv(U('uLightDir'),lightDir);
+ gl.uniform3fv(U('uLightCol'),[3.4,3.05,2.55]);
+ gl.uniform1f(U('uTime'),reduced?0:sceneTime);
+ gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,shadowTex);
+ gl.uniform1i(U('uShadow'),0);
+ gl.bindVertexArray(vao);
+ gl.drawArrays(gl.TRIANGLES,0,vertCount);
+}
+document.addEventListener('visibilitychange',()=>{
+ tabHidden=document.hidden;
+ if(tabHidden){cancelAnimationFrame(rafId);rafId=0;}
+ else if(!rafId){last=performance.now();rafId=requestAnimationFrame(frame);}
+});
+rafId=requestAnimationFrame(frame);
+</script>
+</body>
+</html>

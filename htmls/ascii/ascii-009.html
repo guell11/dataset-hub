@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foguete de Letras — ASCII shader</title>
+<style>
+  :root{
+    --petroleo:#05262c; --petroleo2:#08333b; --turquesa:#2ee6c8;
+    --turquesa-claro:#b8fff2; --texto:#e6fff9; --muted:#8fc9bf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--petroleo);color:var(--texto);
+    font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  main{max-width:1120px;margin:0 auto;padding:32px 24px 40px}
+  header{margin-bottom:20px}
+  h1{margin:0;font-size:clamp(44px,8.5vw,96px);line-height:.92;
+    font-weight:900;letter-spacing:-.03em;text-transform:uppercase}
+  h1 .linha2{color:var(--turquesa)}
+  .sub{margin:14px 0 0;font-size:clamp(15px,2vw,19px);color:var(--muted);max-width:56ch}
+  .palco-wrap{background:var(--petroleo2);border:2px solid #0e4a54;border-radius:28px;
+    padding:14px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  canvas#palco{display:block;width:100%;aspect-ratio:8/5;border-radius:18px;background:#041e23}
+  pre#fallback{display:none;margin:0;width:100%;aspect-ratio:8/5;overflow:hidden;
+    border-radius:18px;background:#041e23;color:var(--turquesa);
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:11px;line-height:1.05;padding:12px}
+  .controles{display:flex;flex-wrap:wrap;align-items:center;gap:18px 28px;
+    margin-top:18px;background:var(--petroleo2);border:2px solid #0e4a54;
+    border-radius:22px;padding:18px 22px}
+  .controle{display:flex;align-items:center;gap:14px;flex:1 1 340px}
+  label{font-weight:800;font-size:15px;white-space:nowrap}
+  input[type="range"]{flex:1;accent-color:var(--turquesa);height:28px;cursor:pointer}
+  input[type="range"]:focus-visible,button:focus-visible{outline:3px solid var(--turquesa-claro);outline-offset:3px}
+  .valor{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;
+    color:var(--turquesa);min-width:9ch}
+  button{background:var(--turquesa);color:#04302a;border:0;border-radius:999px;
+    padding:12px 24px;font:inherit;font-weight:900;cursor:pointer}
+  button:hover{background:var(--turquesa-claro)}
+  button:active{transform:translateY(1px)}
+  .grade-info{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--muted);font-size:14px}
+  #aviso{display:none;margin:14px 0 0;color:var(--turquesa-claro);font-weight:700}
+  footer{margin-top:18px;color:var(--muted);font-size:14px}
+  @media (max-width:640px){
+    main{padding:22px 14px 30px}
+    canvas#palco,pre#fallback{aspect-ratio:10/11}
+    .controles{flex-direction:column;align-items:stretch}
+    .controle{flex-wrap:wrap}
+    button{width:100%}
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Foguete<br><span class="linha2">de letras</span></h1>
+    <p class="sub">Um foguete subindo desenhado só com caracteres: o shader calcula a
+      luz de cada célula e escolhe o glifo certo no atlas. Mexe no slider e vê a
+      grade apertar ou afrouxar.</p>
+  </header>
+
+  <section class="palco-wrap" aria-label="Palco do foguete em ASCII">
+    <canvas id="palco" role="img"
+      aria-label="Foguete turquesa com janela, aletas e chama subindo, desenhado com caracteres ASCII sobre fundo petróleo"></canvas>
+    <pre id="fallback" aria-label="Foguete em ASCII, versão estática"></pre>
+    <p id="aviso">WebGL não rolou neste navegador, então ficou a versão estática em texto puro.</p>
+  </section>
+
+  <section class="controles" aria-label="Controles da grade">
+    <div class="controle">
+      <label for="densidade">Densidade da grade</label>
+      <input id="densidade" type="range" min="56" max="160" step="2" value="110">
+      <span class="valor" id="valorDensidade">110 colunas</span>
+    </div>
+    <span class="grade-info" id="gradeInfo">grade —</span>
+    <button id="btnRelancar" type="button">Relançar</button>
+  </section>
+
+  <footer>Rampa de glifos do vazio ao denso, célula compensada na proporção do
+    caractere e pausa automática quando a aba some.</footer>
+</main>
+
+<script>
+"use strict";
+/* Foguete ASCII: WebGL puro + atlas de glifos desenhado em canvas.
+   A luminância da cena é analítica (corpo, janela, aletas, chama, rastro);
+   o fragment shader espelha lumAt() e escolhe o glifo pela luz da célula. */
+const ramp = " .:-=+*#%@";
+const PROPORCAO_CHAR = 0.55;           // largura/altura típica do caractere
+let cols = 110;                        // colunas da grade (slider manda)
+let rows = 38;                         // recalculado em ajustar()
+let cellW = 10;                        // px CSS por célula, recalculado
+let cellH = cellW / PROPORCAO_CHAR;    // célula alta compensa o caractere
+let tempo = 1.2;                       // segundos da cena (frame bonito)
+let inicio = 0;                        // performance.now() do lançamento
+let rodando = false;                   // rAF ativo?
+let rafId = 0;
+const reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const palco = document.getElementById("palco");
+const fallback = document.getElementById("fallback");
+const aviso = document.getElementById("aviso");
+const slider = document.getElementById("densidade");
+const valorDensidade = document.getElementById("valorDensidade");
+const gradeInfo = document.getElementById("gradeInfo");
+const btnRelancar = document.getElementById("btnRelancar");
+
+/* ---- cena analítica em JS: mesma matemática do shader, serve ao fallback ---- */
+function sstep(a, b, x) {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+}
+function hash2(ix, iy) {
+  const n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+function lumAt(x, y, t) {
+  let lum = 0.02;
+  const sx = Math.floor((x + 2) * 14), sy = Math.floor(y * 14);
+  if (hash2(sx, sy) > 0.93) {
+    const d = Math.hypot(x - ((sx + 0.5) / 14 - 2), y - (sy + 0.5) / 14);
+    lum = Math.max(lum, 0.30 * sstep(0.012, 0.0, d));
+  }
+  const cloudTop = 0.085 + 0.025 * Math.sin(x * 9.0 + 1.3) + 0.015 * Math.sin(x * 23.0);
+  if (y < cloudTop) lum = Math.max(lum, 0.16 + 0.10 * sstep(cloudTop, cloudTop - 0.05, y));
+  const ry = y - 0.018 * Math.sin(t * 1.5);          // balanço do foguete
+  for (let i = 0; i < 7; i++) {                       // rastro de fumaça
+    const ph = (t * 0.16 + i / 7) % 1;
+    const py = 0.34 - ph * 0.30, px = 0.05 * Math.sin(ph * 9.0 + i) * ph;
+    const pr = 0.035 + ph * 0.11;
+    const d = Math.hypot(x - px, (ry - py) * 1.25);
+    lum = Math.max(lum, (0.34 * (1 - ph) + 0.04) * sstep(pr, pr * 0.45, d));
+  }
+  const flameLen = 0.19 + 0.035 * Math.sin(t * 21.0) + 0.02 * Math.sin(t * 34.0 + 1.7);
+  if (ry < 0.40 && ry > 0.40 - flameLen) {            // chama tremulando
+    const pr = (0.40 - ry) / flameLen;
+    const fw = 0.062 * Math.pow(Math.sin(Math.PI * Math.min(1, pr * 0.92 + 0.08)), 0.65) * (1 - pr * 0.35);
+    const d = Math.abs(x) / Math.max(fw, 0.001);
+    if (d < 1) lum = Math.max(lum, 0.55 + 0.45 * (1 - d) - 0.25 * pr);
+  }
+  const ax = Math.abs(x);
+  if (ry > 0.33 && ry < 0.55 && ax > 0.07 && ax < 0.21) {   // aletas varridas
+    const top = 0.55 - (ax - 0.07) * 1.55;
+    if (ry < top && ry > 0.33 + (ax - 0.07) * 0.35)
+      lum = Math.max(lum, 0.72 - 0.25 * (ax - 0.07) / 0.14);
+  }
+  let w = 0;                                          // perfil do corpo
+  if (ry >= 0.38 && ry <= 0.72) w = 0.105 - 0.012 * sstep(0.72, 0.38, ry);
+  else if (ry > 0.72 && ry < 0.90) {
+    const q = (ry - 0.72) / 0.18;
+    w = 0.105 * Math.sqrt(Math.max(0, 1 - q * q));    // bico arredondado
+  }
+  if (w > 0 && ax < w) {
+    let body = 0.52 + 0.34 * (1 - ax / w);
+    if (ax > w - 0.014) body = 0.98;                  // contorno aceso
+    if (Math.abs(ry - 0.47) < 0.012) body = 0.95;     // faixa do casco
+    lum = Math.max(lum, body);
+    const wd = Math.hypot(x, ry - 0.655);             // janela
+    if (wd < 0.046) lum = 0.07;
+    else if (wd < 0.060) lum = 1.0;
+    if (wd < 0.046 && Math.hypot(x + 0.016, ry - 0.672) < 0.013) lum = 0.85;
+  }
+  return Math.min(1, lum);
+}
+function gradeTexto(colsTexto, aspecto, t) {
+  const linhas = Math.max(8, Math.round(colsTexto / (aspecto / PROPORCAO_CHAR)));
+  const partes = [];
+  for (let r = 0; r < linhas; r++) {
+    let linha = "";
+    for (let c = 0; c < colsTexto; c++) {
+      const x = ((c + 0.5) / colsTexto - 0.5) * aspecto;
+      const y = 1 - (r + 0.5) / linhas;
+      const idx = Math.min(ramp.length - 1, Math.floor(lumAt(x, y, t) * ramp.length));
+      linha += ramp[idx];
+    }
+    partes.push(linha);
+  }
+  return partes.join("\n");
+}
+
+/* ---- WebGL: atlas de glifos + fragment que escolhe o caractere ---- */
+const VERT = [
+  "attribute vec2 aPos;",
+  "varying vec2 vUv;",
+  "void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }"
+].join("\n");
+const FRAG = [
+  "precision highp float;",
+  "varying vec2 vUv;",
+  "uniform sampler2D uAtlas;",
+  "uniform float uTempo;",
+  "uniform float uCols;",
+  "uniform float uRows;",
+  "uniform float uAspecto;",
+  "float hash2(float ix, float iy){",
+  "  float n = sin(ix * 127.1 + iy * 311.7) * 43758.5453;",
+  "  return n - floor(n);",
+  "}",
+  "float lumAt(vec2 p, float t){",
+  "  float x = p.x; float y = p.y; float lum = 0.02;",
+  "  float sx = floor((x + 2.0) * 14.0); float sy = floor(y * 14.0);",
+  "  if (hash2(sx, sy) > 0.93) {",
+  "    float d = length(vec2(x - ((sx + 0.5) / 14.0 - 2.0), y - (sy + 0.5) / 14.0));",
+  "    lum = max(lum, 0.30 * (1.0 - smoothstep(0.0, 0.012, d)));",
+  "  }",
+  "  float cloudTop = 0.085 + 0.025 * sin(x * 9.0 + 1.3) + 0.015 * sin(x * 23.0);",
+  "  if (y < cloudTop)",
+  "    lum = max(lum, 0.16 + 0.10 * (1.0 - smoothstep(cloudTop - 0.05, cloudTop, y)));",
+  "  float ry = y - 0.018 * sin(t * 1.5);",
+  "  for (int i = 0; i < 7; i++) {",
+  "    float fi = float(i);",
+  "    float ph = fract(t * 0.16 + fi / 7.0);",
+  "    float py = 0.34 - ph * 0.30;",
+  "    float px = 0.05 * sin(ph * 9.0 + fi) * ph;",
+  "    float pr = 0.035 + ph * 0.11;",
+  "    float d = length(vec2(x - px, (ry - py) * 1.25));",
+  "    lum = max(lum, (0.34 * (1.0 - ph) + 0.04) * (1.0 - smoothstep(pr * 0.45, pr, d)));",
+  "  }",
+  "  float flameLen = 0.19 + 0.035 * sin(t * 21.0) + 0.02 * sin(t * 34.0 + 1.7);",
+  "  if (ry < 0.40 && ry > 0.40 - flameLen) {",
+  "    float pr = (0.40 - ry) / flameLen;",
+  "    float fw = 0.062 * pow(sin(3.14159 * min(1.0, pr * 0.92 + 0.08)), 0.65) * (1.0 - pr * 0.35);",
+  "    float d = abs(x) / max(fw, 0.001);",
+  "    if (d < 1.0) lum = max(lum, 0.55 + 0.45 * (1.0 - d) - 0.25 * pr);",
+  "  }",
+  "  float ax = abs(x);",
+  "  if (ry > 0.33 && ry < 0.55 && ax > 0.07 && ax < 0.21) {",
+  "    float top = 0.55 - (ax - 0.07) * 1.55;",
+  "    if (ry < top && ry > 0.33 + (ax - 0.07) * 0.35)",
+  "      lum = max(lum, 0.72 - 0.25 * (ax - 0.07) / 0.14);",
+  "  }",
+  "  float w = 0.0;",
+  "  if (ry >= 0.38 && ry <= 0.72) w = 0.105 - 0.012 * (1.0 - smoothstep(0.38, 0.72, ry));",
+  "  else if (ry > 0.72 && ry < 0.90) {",
+  "    float q = (ry - 0.72) / 0.18;",
+  "    w = 0.105 * sqrt(max(0.0, 1.0 - q * q));",
+  "  }",
+  "  if (w > 0.0 && ax < w) {",
+  "    float body = 0.52 + 0.34 * (1.0 - ax / w);",
+  "    if (ax > w - 0.014) body = 0.98;",
+  "    if (abs(ry - 0.47) < 0.012) body = 0.95;",
+  "    lum = max(lum, body);",
+  "    float wd = length(vec2(x, ry - 0.655));",
+  "    if (wd < 0.046) lum = 0.07;",
+  "    else if (wd < 0.060) lum = 1.0;",
+  "    if (wd < 0.046 && length(vec2(x + 0.016, ry - 0.672)) < 0.013) lum = 0.85;",
+  "  }",
+  "  return min(1.0, lum);",
+  "}",
+  "void main(){",
+  "  vec2 grade = vec2(uCols, uRows);",
+  "  vec2 celula = floor(vUv * grade);",
+  "  vec2 dentro = fract(vUv * grade);",
+  "  vec2 centro = (celula + 0.5) / grade;",
+  "  vec2 p = vec2((centro.x - 0.5) * uAspecto, centro.y);",
+  "  float lum = lumAt(p, uTempo);",
+  "  float idx = floor(min(lum, 0.999) * 10.0);",
+  "  vec2 atlasUv = vec2((idx + dentro.x) / 10.0, dentro.y);",
+  "  float tinta = texture2D(uAtlas, atlasUv).a;",
+  "  vec3 fundo = mix(vec3(0.012, 0.10, 0.12), vec3(0.02, 0.16, 0.18), vUv.y);",
+  "  vec3 cor = mix(vec3(0.05, 0.55, 0.50), vec3(0.72, 1.0, 0.94), lum);",
+  "  gl_FragColor = vec4(mix(fundo, cor, tinta), 1.0);",
+  "}"
+].join("\n");
+
+let gl = null, programa = null, locais = null;
+function compilar(tipo, fonte) {
+  const sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
+  return sh;
+}
+function montarAtlas() {
+  const celulaW = 36, celulaH = 64;              // proporção ~0,56 do caractere
+  const c = document.createElement("canvas");
+  c.width = celulaW * ramp.length;
+  c.height = celulaH;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "700 52px ui-monospace, Menlo, Consolas, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i < ramp.length; i++)
+    ctx.fillText(ramp[i], celulaW * i + celulaW / 2, celulaH / 2 + 2);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tex;
+}
+function iniciarGL() {
+  gl = palco.getContext("webgl", { antialias: false, alpha: false }) ||
+       palco.getContext("experimental-webgl");
+  if (!gl) return false;
+  const vs = compilar(gl.VERTEX_SHADER, VERT);
+  const fs = compilar(gl.FRAGMENT_SHADER, FRAG);
+  if (!vs || !fs) return false;
+  programa = gl.createProgram();
+  gl.attachShader(programa, vs);
+  gl.attachShader(programa, fs);
+  gl.linkProgram(programa);
+  if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) return false;
+  gl.useProgram(programa);
+  const bufferTela = gl.createBuffer();          // criado uma vez, reutilizado
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferTela);
+  gl.bufferData(gl.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const aPos = gl.getAttribLocation(programa, "aPos");
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  montarAtlas();
+  locais = {
+    uTempo: gl.getUniformLocation(programa, "uTempo"),
+    uCols: gl.getUniformLocation(programa, "uCols"),
+    uRows: gl.getUniformLocation(programa, "uRows"),
+    uAspecto: gl.getUniformLocation(programa, "uAspecto"),
+    uAtlas: gl.getUniformLocation(programa, "uAtlas")
+  };
+  gl.uniform1i(locais.uAtlas, 0);
+  return true;
+}
+function ajustar() {
+  const largura = palco.clientWidth || 960;
+  const altura = palco.clientHeight || 600;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  palco.width = Math.round(largura * dpr);
+  palco.height = Math.round(altura * dpr);
+  cellW = largura / cols;
+  cellH = cellW / PROPORCAO_CHAR;
+  rows = Math.max(10, Math.floor(altura / cellH));
+  gradeInfo.textContent = "grade " + cols + "×" + rows + " · célula " +
+    cellW.toFixed(1) + "×" + cellH.toFixed(1) + "px";
+  if (gl) gl.viewport(0, 0, palco.width, palco.height);
+}
+function desenhar(t) {
+  if (!gl) return;
+  const aspecto = (palco.clientWidth || 960) / (palco.clientHeight || 600);
+  gl.uniform1f(locais.uTempo, t);
+  gl.uniform1f(locais.uCols, cols);
+  gl.uniform1f(locais.uRows, rows);
+  gl.uniform1f(locais.uAspecto, aspecto);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function quadro(agora) {
+  if (!rodando) return;
+  tempo = 1.2 + (agora - inicio) / 1000;
+  desenhar(tempo);
+  rafId = requestAnimationFrame(quadro);
+}
+function ligar() {
+  if (rodando || reduzido || !gl) return;
+  rodando = true;
+  inicio = performance.now() - (tempo - 1.2) * 1000;
+  rafId = requestAnimationFrame(quadro);
+}
+function desligar() {
+  rodando = false;
+  cancelAnimationFrame(rafId);
+}
+function mostrarFallback() {
+  palco.style.display = "none";
+  fallback.style.display = "block";
+  aviso.style.display = "block";
+  const aspecto = window.innerWidth < 640 ? 10 / 11 : 8 / 5;
+  fallback.textContent = gradeTexto(84, aspecto, 1.2);
+  gradeInfo.textContent = "grade estática 84 colunas (sem WebGL)";
+}
+
+slider.addEventListener("input", function () {
+  cols = Number(slider.value);
+  valorDensidade.textContent = cols + " colunas";
+  ajustar();
+  if (!rodando) desenhar(tempo);                 // reduced-motion redesenha
+});
+btnRelancar.addEventListener("click", function () {
+  tempo = 1.2;
+  inicio = performance.now();
+  if (!rodando) desenhar(tempo);
+});
+window.addEventListener("resize", function () {
+  ajustar();
+  if (!rodando) desenhar(tempo);
+});
+document.addEventListener("visibilitychange", function () {
+  if (document.hidden) desligar(); else ligar();
+});
+
+if (iniciarGL()) {
+  ajustar();
+  desenhar(tempo);                               // primeiro frame já bonito
+  ligar();
+} else {
+  mostrarFallback();
+}
+</script>
+</body>
+</html>

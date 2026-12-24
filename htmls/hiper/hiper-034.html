@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sorvete derretendo na casquinha — hiper-realismo WebGL</title>
+<style>
+  /* Palco escuro de contraste real: fundo petróleo profundo, luz quente dura.
+     Nada de parede branca estourada nem bloom lavando a cena. */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #10181a; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3e7d7; }
+  #palco { position: fixed; inset: 0; display: block; width: 100%; height: 100%;
+           cursor: grab; touch-action: none; }
+  #palco:active { cursor: grabbing; }
+  /* HUD: bloco sólido e opaco, canto superior esquerdo, sem pill translúcida. */
+  #hud {
+    position: fixed; top: 18px; left: 18px; z-index: 3; max-width: 300px;
+    background: #17110d; border: 1px solid #4a3826; border-left: 5px solid #d96b7d;
+    padding: 14px 16px 12px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 20px; line-height: 1.15; font-weight: 600;
+            letter-spacing: .01em; color: #f7ead6; }
+  #hud p { margin: 0; font-family: Arial, Helvetica, sans-serif; font-size: 12px;
+           line-height: 1.55; color: #cdb99f; }
+  #hud .mat { margin-top: 8px; padding-top: 8px; border-top: 1px solid #3a2c1f;
+              color: #e8a7b2; font-size: 11px; letter-spacing: .04em;
+              text-transform: uppercase; }
+  #dica {
+    position: fixed; right: 18px; bottom: 16px; z-index: 3;
+    background: #17110d; border: 1px solid #4a3826; padding: 8px 12px;
+    font-family: Arial, Helvetica, sans-serif; font-size: 11.5px; color: #cdb99f;
+    box-shadow: 0 10px 24px rgba(0,0,0,.5);
+  }
+  #erro { position: fixed; inset: auto 18px 18px 18px; z-index: 4; display: none;
+          background: #3a1414; border: 1px solid #8a3a3a; color: #ffd9d9;
+          padding: 12px 14px; font-family: Arial, sans-serif; font-size: 13px; }
+  @media (max-width: 560px) {
+    #hud { top: 12px; left: 12px; max-width: 230px; padding: 11px 13px 10px; }
+    #hud h1 { font-size: 16px; }
+    #dica { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="palco" aria-label="Bola de sorvete de morango derretendo numa casquinha waffle, com um fio escorrendo pela lateral"></canvas>
+<header id="hud">
+  <h1>Derretendo na casquinha</h1>
+  <p>Bola de morango com subsuperfície, waffle tostado em relevo e um fio
+     brilhante escorrendo até quase pingar.</p>
+  <p class="mat">PBR próprio · ACES · luz dura</p>
+</header>
+<div id="dica">arraste para orbitar · role para aproximar</div>
+<div id="erro"></div>
+<script>
+"use strict";
+/* ===================================================================== */
+const canvas = document.getElementById("palco");
+const erroBox = document.getElementById("erro");
+const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+if (!gl) {
+  erroBox.style.display = "block";
+  erroBox.textContent = "Este navegador não liberou WebGL2, então a cena não pôde ser desenhada.";
+  throw new Error("sem WebGL2");
+}
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+/* ------------------------- shaders ------------------------- */
+const VS_FUNDO = `#version 300 es
+layout(location=0) in vec2 aPos;
+out vec2 vUv;
+void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos, 0.999, 1.0); }`;
+const FS_FUNDO = `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 cor;
+uniform float uTempo; uniform vec2 uRes;
+/* Fundo fotográfico simples: parede petróleo escura, halo quente e
+   difuso da janela à esquerda, vinheta fechando os cantos. Contraste
+   de verdade — o fundo nunca vira branco estourado. */
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+void main(){
+  vec2 p = vUv; float asp = uRes.x/max(uRes.y,1.0);
+  vec3 topo = vec3(0.030,0.055,0.060);
+  vec3 meio = vec3(0.075,0.105,0.105);
+  vec3 base = vec3(0.045,0.032,0.024);
+  vec3 c = mix(base, meio, smoothstep(0.0,0.55,p.y));
+  c = mix(c, topo, smoothstep(0.55,1.0,p.y));
+  vec2 janela = vec2((p.x-0.20)*asp, p.y-0.74);
+  c += vec3(0.30,0.20,0.10) * exp(-dot(janela,janela)*5.5) * 0.55;
+  vec2 halo = vec2((p.x-0.58)*asp, p.y-0.52);
+  c += vec3(0.10,0.055,0.035) * exp(-dot(halo,halo)*3.2);
+  float vin = 1.0 - smoothstep(0.35, 1.25, length((p-0.5)*vec2(asp,1.0)));
+  c *= mix(0.42, 1.0, vin);
+  c += (hash(p*uRes)-0.5)*0.012; /* grão fino anti-banding */
+  cor = vec4(c, 1.0);
+}`;
+const VS = `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec2 aUv;
+layout(location=3) in float aDado;   /* dado por vértice: fase/altura local */
+uniform mat4 uMVP; uniform mat4 uModelo;
+out vec3 vPos; out vec3 vNor; out vec2 vUv; out float vDado;
+void main(){
+  vec4 mundo = uModelo * vec4(aPos, 1.0);
+  vPos = mundo.xyz;
+  vNor = normalize(mat3(uModelo) * aNor);
+  vUv = aUv; vDado = aDado;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec3 vPos; in vec3 vNor; in vec2 vUv; in float vDado;
+out vec4 cor;
+uniform vec3 uCam;          /* posição da câmera no mundo */
+uniform vec3 uLuzDir;       /* direção PARA a luz principal dura */
+uniform vec3 uLuzCor;       /* cor/intensidade da luz principal */
+uniform float uTempo;
+uniform float uExposicao;   /* exposição antes do ACES */
+uniform int uTipo;          /* 0 sorvete 1 waffle 2 fio/gota 3 chão 4 pedaço */
+uniform vec3 uAlbedoBase;
+uniform float uRoughBase;
+uniform float uSSS;         /* força da subsuperfície (wrap + transmissão) */
+const float PI = 3.14159265359;
+/* ---- ruído procedural: valor + fbm, base de toda imperfeição ---- */
+float hash13(vec3 p){
+  p = fract(p*0.1031); p += dot(p, p.zyx+31.32);
+  return fract((p.x+p.y)*p.z);
+}
+float ruido(vec3 p){
+  vec3 i = floor(p), f = fract(p);
+  f = f*f*(3.0-2.0*f);
+  float n000=hash13(i),            n100=hash13(i+vec3(1,0,0));
+  float n010=hash13(i+vec3(0,1,0)),n110=hash13(i+vec3(1,1,0));
+  float n001=hash13(i+vec3(0,0,1)),n101=hash13(i+vec3(1,0,1));
+  float n011=hash13(i+vec3(0,1,1)),n111=hash13(i+vec3(1,1,1));
+  return mix(mix(mix(n000,n100,f.x),mix(n010,n110,f.x),f.y),
+             mix(mix(n001,n101,f.x),mix(n011,n111,f.x),f.y),f.z);
+}
+float fbm(vec3 p){
+  float s=0.0, a=0.55;
+  for(int i=0;i<4;i++){ s+=a*ruido(p); p=p*2.03+vec3(11.3,7.1,5.7); a*=0.52; }
+  return s;
+}
+float fbm2(vec2 p){ return fbm(vec3(p, 3.7)); }
+/* ---- ambiente procedural com cards: reflexão com borda definida ---- */
+/* Card retangular visto de uma direção: projeção perspectiva sobre o
+   plano do card; smoothstep estreito = borda nítida de softbox/janela,
+   que é o que separa reflexo fotográfico de brilho plástico difuso. */
+float card(vec3 d, vec3 centro, float larg, float alt){
+  vec3 n = normalize(centro);
+  float dn = dot(d, n);
+  if (dn <= 0.02) return 0.0;
+  vec3 t = normalize(cross(vec3(0.0,1.0,0.0), n));
+  vec3 b = cross(n, t);
+  vec3 p = d/dn;
+  float u = dot(p,t), v = dot(p,b);
+  float mx = 1.0 - smoothstep(larg-0.035, larg, abs(u));
+  float my = 1.0 - smoothstep(alt-0.035, alt, abs(v));
+  return mx*my;
+}
+vec3 ambiente(vec3 d){
+  /* céu/sala: gradiente frio em cima, chão quente embaixo */
+  vec3 c = mix(vec3(0.055,0.040,0.030), vec3(0.10,0.16,0.17),
+               smoothstep(-0.55, 0.75, d.y));
+  c += vec3(0.16,0.10,0.05)*pow(max(1.0-abs(d.y),0.0), 3.0); /* faixa quente do horizonte */
+  /* janela grande à esquerda-alta: o highlight principal alongado */
+  c += vec3(5.2,4.4,3.4) * card(d, vec3(-0.85,0.75,0.45), 0.55, 0.85);
+  /* softbox estreito à direita: fio de luz que desenha a borda */
+  c += vec3(2.6,2.5,2.7) * card(d, vec3(1.15,0.35,-0.25), 0.16, 0.95);
+  /* rebatedor quente baixo, fraco: levanta a sombra sem lavar */
+  c += vec3(0.55,0.34,0.18) * card(d, vec3(0.25,-0.9,0.7), 0.9, 0.45);
+  /* lâmpada pontual atrás: contorno no topo da bola */
+  c += vec3(3.0,2.2,1.5) * pow(max(dot(d, normalize(vec3(0.35,0.85,-0.9))),0.0), 90.0);
+  return c;
+}
+/* ---- PBR: GGX + geometria de Smith + Fresnel de Schlick ---- */
+float ggxD(float nH, float rough){
+  float a = rough*rough, a2 = a*a;
+  float d = nH*nH*(a2-1.0)+1.0;
+  return a2/(PI*d*d);
+}
+float smithG(float nV, float nL, float rough){
+  float k = (rough+1.0)*(rough+1.0)/8.0;
+  float gv = nV/(nV*(1.0-k)+k);
+  float gl = nL/(nL*(1.0-k)+k);
+  return gv*gl;
+}
+vec3 fresnel(float cosT, vec3 F0){
+  return F0 + (1.0-F0)*pow(clamp(1.0-cosT,0.0,1.0), 5.0);
+}
+/* Perturbação de normal por altura procedural (derivadas de tela):
+   é isto que põe relevo de verdade nos sulcos do waffle e nos
+   microcristais do sorvete sem textura externa nenhuma. */
+vec3 perturba(vec3 N, vec3 pos, float altura, float forca){
+  vec3 dpx = dFdx(pos), dpy = dFdy(pos);
+  float dhx = dFdx(altura), dhy = dFdy(altura);
+  vec3 r1 = cross(dpy, N), r2 = cross(N, dpx);
+  float det = dot(dpx, r1);
+  if (abs(det) < 1e-7) return N;
+  vec3 grad = sign(det)*(dhx*r1 + dhy*r2);
+  return normalize(abs(det)*N - forca*grad);
+}
+/* ACES fílmico (aproximação de Narkowicz) + gamma sRGB */
+vec3 aces(vec3 x){
+  return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0);
+}
+void main(){
+  vec3 N = normalize(vNor);
+  vec3 V = normalize(uCam - vPos);
+  if (dot(N,V) < 0.0 && uTipo != 3) N = -N;
+  vec3 albedo = uAlbedoBase;
+  float rough = uRoughBase;
+  float altura = 0.0, forcaBump = 0.0;
+  float ao = 1.0;
+  if (uTipo == 0) {
+    /* ===== BOLA DE MORANGO ===== */
+    float mancha = fbm(vPos*3.4);
+    float veio   = fbm(vPos*7.5 + 4.0);
+    vec3 creme   = vec3(0.95,0.68,0.64);
+    vec3 morango = vec3(0.82,0.30,0.38);
+    vec3 fundo   = vec3(0.62,0.20,0.28);
+    albedo = mix(morango, creme, smoothstep(0.42,0.78,mancha)*0.55);
+    albedo = mix(albedo, fundo, smoothstep(0.58,0.85,veio)*0.45);
+    /* sementinhas/pedacinhos: células escuras bem pequenas */
+    float cel = hash13(floor(vPos*30.0));
+    float pedaco = step(0.970, cel) * smoothstep(0.4,0.9,fbm(vPos*22.0));
+    albedo = mix(albedo, vec3(0.45,0.10,0.16), pedaco*0.55);
+    /* cristais de gelo: brilho pontual que só aparece de raspão */
+    float cristal = step(0.996, hash13(floor(vPos*90.0)));
+    /* derretimento: hemisfério de baixo + manchas = filme líquido */
+    float derrete = (1.0 - smoothstep(-0.55,0.25,N.y))*0.75
+                  + smoothstep(0.55,0.85,veio)*0.55;
+    derrete = clamp(derrete, 0.0, 1.0);
+    rough = mix(0.62, 0.16, derrete);
+    rough += (veio-0.5)*0.07;          /* rugosidade irregular */
+    rough = clamp(rough - cristal*0.15, 0.06, 0.9);
+    albedo *= 1.0 - derrete*0.10;                 /* molhado escurece um fio */
+    altura = fbm(vPos*14.0);
+    forcaBump = mix(0.08, 0.02, derrete);         /* derretido alisa o relevo */
+    ao = mix(0.72, 1.0, smoothstep(-0.9,0.35,N.y)); /* sombra própria embaixo */
+  }
+  else if (uTipo == 1) {
+    /* ===== CASQUINHA WAFFLE ===== */
+    float voltas = 13.0, descida = 4.6;
+    vec2 g = vec2(vUv.x*voltas + vUv.y*descida,
+                  vUv.x*voltas - vUv.y*descida);
+    vec2 f = abs(fract(g)-0.5);                    /* 0 no meio do losango */
+    float sulco = smoothstep(0.34, 0.50, max(f.x,f.y)); /* 1 dentro do sulco */
+    float crista = 1.0 - sulco;
+    float forno = fbm(vec3(vUv*vec2(9.0,5.0), 1.7));
+    float tosta = clamp(0.35 + vUv.y*0.45 + (forno-0.5)*0.9, 0.0, 1.0);
+    vec3 claro  = vec3(0.83,0.58,0.32);
+    vec3 medio  = vec3(0.66,0.40,0.19);
+    vec3 escuro = vec3(0.38,0.20,0.09);
+    albedo = mix(claro, medio, tosta);
+    albedo = mix(albedo, escuro, sulco*0.72);      /* sulco guarda sombra/tosta */
+    albedo *= 0.92 + crista*0.16;                  /* crista pega mais luz */
+    float queimado = smoothstep(0.72,0.92,fbm(vec3(vUv*vec2(14.0,8.0),8.0)));
+    albedo = mix(albedo, vec3(0.16,0.08,0.04), queimado*0.65);
+    float farinha = smoothstep(0.62,0.9,fbm(vec3(vUv*vec2(20.0,11.0),5.0)));
+    albedo = mix(albedo, vec3(0.90,0.80,0.64), farinha*0.28*(1.0-sulco));
+    /* umidade do sorvete escorrendo perto da boca: escurece e alisa */
+    float umido = (1.0 - smoothstep(0.0,0.30,vUv.y)) * (0.45+0.55*fbm(vec3(vUv*vec2(16.0,3.0),2.0)));
+    albedo *= 1.0 - umido*0.30;
+    rough = clamp(0.88 - umido*0.45 + (fbm(vPos*34.0)-0.5)*0.14, 0.18, 0.97);
+    altura = crista*crista*1.0 + fbm(vPos*28.0)*0.12;
+    forcaBump = 0.45;
+    ao = 0.55 + 0.45*crista;                       /* oclusão dentro do sulco */
+    ao *= mix(0.62, 1.0, smoothstep(0.0,0.22,vUv.y)); /* sombra da bola na boca */
+  }
+  else if (uTipo == 2) {
+    /* ===== FIO ESCORRENDO E GOTA ===== */
+    float estria = fbm(vec3(vUv*vec2(26.0,3.0), 6.0));
+    albedo = mix(vec3(0.86,0.36,0.42), vec3(0.96,0.58,0.58), estria*0.7);
+    rough = clamp(0.10 + estria*0.14 + (fbm(vPos*40.0)-0.5)*0.05, 0.05, 0.35);
+    altura = fbm(vPos*24.0)*0.3;
+    forcaBump = 0.03;
+    ao = 0.85 + 0.15*vDado;
+  }
+  else if (uTipo == 4) {
+    /* pedacinhos de morango cravados na bola: vermelho fundo, úmido */
+    float n = fbm(vPos*38.0);
+    albedo = mix(vec3(0.55,0.10,0.16), vec3(0.78,0.22,0.28), n);
+    rough = clamp(0.34 + (n-0.5)*0.2, 0.15, 0.6);
+    altura = fbm(vPos*30.0); forcaBump = 0.15; ao = 0.9;
+  }
+  else {
+    /* ===== CHÃO / MESA ===== */
+    vec2 p = vPos.xz;
+    float veio = fbm(vec3(p.x*1.4, p.y*7.0, 0.0));
+    float veio2 = fbm(vec3(p.x*5.0, p.y*18.0, 9.0));
+    albedo = mix(vec3(0.09,0.06,0.04), vec3(0.17,0.11,0.065), veio);
+    albedo *= 0.94 + veio2*0.10;
+    rough = clamp(0.58 + (veio-0.5)*0.12, 0.3, 0.8);
+    altura = veio; forcaBump = 0.02;
+    /* sombra projetada: centro deslocado, elipse alongada na luz */
+    vec2 centro = vec2(0.42, -0.30);
+    vec2 q = (p - centro) / vec2(1.55, 1.05);
+    float d = length(q);
+    float sombra = 1.0 - smoothstep(0.82, 1.0, d);       /* penumbra curta = sombra dura */
+    float nucleo = 1.0 - smoothstep(0.15, 0.55, length((p-vec2(0.10,-0.06))/vec2(0.85,0.62)));
+    ao = 1.0 - sombra*0.78 - nucleo*0.18;
+    ao = clamp(ao, 0.06, 1.0);
+    /* poça derretida sob a ponta: mancha rosada brilhante */
+    float poca = (1.0 - smoothstep(0.30,0.62,length((p-vec2(0.16,0.34))/vec2(0.75,0.5))))
+               * (0.5+0.5*fbm(vec3(p*7.0,4.0)));
+    albedo = mix(albedo, vec3(0.72,0.34,0.38), poca*0.55);
+    rough = mix(rough, 0.12, poca*0.8);
+  }
+  if (forcaBump > 0.0) N = perturba(N, vPos, altura, forcaBump);
+  /* ---------- iluminação ---------- */
+  vec3 L = normalize(uLuzDir);
+  vec3 H = normalize(L + V);
+  float nL = dot(N,L), nV = max(dot(N,V), 0.0), nH = max(dot(N,H),0.0);
+  vec3 F0 = vec3(0.04);                            /* dielétrico: comida, não metal */
+  vec3 F = fresnel(max(dot(H,V),0.0), F0);
+  float D = ggxD(nH, rough);
+  float G = smithG(nV, max(nL,0.0), rough);
+  vec3 espec = (D*G*F)/max(4.0*nV*max(nL,0.0), 1e-4);
+  /* difuso com wrap: a luz "dobra" a borda — subsuperfície falsa que
+     impede a bola de parecer borracha/plástico. Quanto maior uSSS,
+     mais a terminadora fica macia e rosada. */
+  float wrap = uSSS*0.85;
+  float difWrap = clamp((nL + wrap)/((1.0+wrap)*(1.0+wrap)), 0.0, 1.0);
+  vec3 kd = (1.0 - F) * (1.0 - 0.0);               /* metalness zero */
+  vec3 direto = (kd*albedo/PI*difWrap + espec*max(nL,0.0)) * uLuzCor;
+  /* transmissão: luz atravessando a borda fina (fio, gota, saia da
+     bola) acende por dentro quando a câmera olha contra a luz */
+  float atraves = pow(clamp(dot(V,-L)*0.5+0.5,0.0,1.0), 3.0)
+                * pow(1.0-nV, 1.5);
+  vec3 transmissao = albedo * vec3(1.0,0.45,0.42) * atraves * uSSS * 1.6;
+  /* ambiente: difuso de hemisfério + reflexo especular dos cards,
+     borrado conforme a roughness (amostras em cone ao redor de R) */
+  vec3 R = reflect(-V, N);
+  vec3 envDif = ambiente(N) * albedo * (0.35 + 0.65*ao);
+  vec3 envEsp = ambiente(R);
+  if (rough > 0.25) {
+    vec3 t1 = normalize(cross(N, vec3(0.0,1.0,0.0)) + vec3(0.001));
+    vec3 t2 = cross(N, t1);
+    float esp = rough*0.55;
+    envEsp = envEsp*0.5
+      + ambiente(normalize(R + t1*esp))*0.25
+      + ambiente(normalize(R - t2*esp))*0.25;
+  }
+  vec3 Fenv = fresnel(nV, F0);
+  vec3 ambienteTotal = envDif*0.55 + envEsp*Fenv*(1.0-rough*0.55);
+  /* luz de contorno fria atrás, só na silhueta: separa do fundo */
+  float rim = pow(1.0-nV, 3.0) * clamp(dot(N, normalize(vec3(0.4,0.5,-0.8))),0.0,1.0);
+  vec3 contorno = vec3(0.35,0.5,0.55) * rim * 0.5;
+  vec3 c = (direto + transmissao + contorno) * ao + ambienteTotal * ao;
+  /* ACES + gamma; exposição pensada pra highlight do fio quase
+     estourar sem lavar o rosa da bola nem o dourado do waffle */
+  c = aces(c * uExposicao);
+  c = pow(c, vec3(1.0/2.2));
+  cor = vec4(c, 1.0);
+}`;
+/* ------------------------- utilidades GL ------------------------- */
+function compila(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function programa(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compila(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compila(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    u[info.name] = gl.getUniformLocation(p, info.name);
+  }
+  return { p, u };
+}
+const progFundo = programa(VS_FUNDO, FS_FUNDO);
+const prog = programa(VS, FS);
+/* Matrizes mínimas (coluna-major, como o WebGL espera) */
+function perspectiva(fov, asp, perto, longe) {
+  const f = 1/Math.tan(fov/2), m = new Float32Array(16);
+  m[0]=f/asp; m[5]=f; m[10]=(longe+perto)/(perto-longe); m[11]=-1;
+  m[14]=2*longe*perto/(perto-longe);
+  return m;
+}
+function multiplica(a, b) {
+  const m = new Float32Array(16);
+  for (let c=0;c<4;c++) for (let r=0;r<4;r++) {
+    let s=0; for (let k=0;k<4;k++) s+=a[k*4+r]*b[c*4+k];
+    m[c*4+r]=s;
+  }
+  return m;
+}
+function olhaPara(olho, alvo, cima) {
+  const z = norm3(sub3(olho, alvo)), x = norm3(cruz(cima, z)), y = cruz(z, x);
+  const m = new Float32Array(16);
+  m[0]=x[0]; m[4]=x[1]; m[8]=x[2];
+  m[1]=y[0]; m[5]=y[1]; m[9]=y[2];
+  m[2]=z[0]; m[6]=z[1]; m[10]=z[2];
+  m[12]=-dot3(x,olho); m[13]=-dot3(y,olho); m[14]=-dot3(z,olho); m[15]=1;
+  return m;
+}
+function modelo(tx,ty,tz, sx,sy,sz, rotY) {
+  const c=Math.cos(rotY||0), s=Math.sin(rotY||0), m=new Float32Array(16);
+  m[0]=c*sx; m[2]=-s*sx; m[5]=sy; m[8]=s*sz; m[10]=c*sz;
+  m[12]=tx; m[13]=ty; m[14]=tz; m[15]=1;
+  return m;
+}
+const IDENT = modelo(0,0,0,1,1,1,0);
+function sub3(a,b){ return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]; }
+function dot3(a,b){ return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
+function cruz(a,b){ return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function norm3(a){ const l=Math.hypot(a[0],a[1],a[2])||1; return [a[0]/l,a[1]/l,a[2]/l]; }
+/* Ruído determinístico em JS para deslocar a geometria (mesma família
+   do shader): a bola nasce irregular, não é esfera perfeita de IA. */
+function hashJS(x,y,z){
+  let n = Math.sin(x*127.1+y*311.7+z*74.7)*43758.5453;
+  return n-Math.floor(n);
+}
+function ruidoJS(x,y,z){
+  const xi=Math.floor(x), yi=Math.floor(y), zi=Math.floor(z);
+  const xf=x-xi, yf=y-yi, zf=z-zi;
+  const u=xf*xf*(3-2*xf), v=yf*yf*(3-2*yf), w=zf*zf*(3-2*zf);
+  const L=(a,b,t)=>a+(b-a)*t;
+  return L(L(L(hashJS(xi,yi,zi),hashJS(xi+1,yi,zi),u),
+             L(hashJS(xi,yi+1,zi),hashJS(xi+1,yi+1,zi),u),v),
+           L(L(hashJS(xi,yi,zi+1),hashJS(xi+1,yi,zi+1),u),
+             L(hashJS(xi,yi+1,zi+1),hashJS(xi+1,yi+1,zi+1),u),v),w);
+}
+function fbmJS(x,y,z){
+  return ruidoJS(x,y,z)*0.55 + ruidoJS(x*2.1,y*2.1,z*2.1)*0.28
+       + ruidoJS(x*4.3,y*4.3,z*4.3)*0.17;
+}
+/* ------------------------- geometria ------------------------- */
+/* Malha genérica: posições, normais, uv, dado; índices Uint32. */
+function malha(pos, nor, uv, dado, idx) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const buf = (loc, arr, tam) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+  };
+  buf(0,pos,3); buf(1,nor,3); buf(2,uv,2); buf(3,dado,1);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, n: idx.length };
+}
+/* Normais suaves a partir dos triângulos (acumula área ponderada). */
+function normaisSuaves(pos, idx) {
+  const nor = new Float32Array(pos.length);
+  for (let i=0;i<idx.length;i+=3){
+    const a=idx[i]*3,b=idx[i+1]*3,c=idx[i+2]*3;
+    const ux=pos[b]-pos[a],uy=pos[b+1]-pos[a+1],uz=pos[b+2]-pos[a+2];
+    const vx=pos[c]-pos[a],vy=pos[c+1]-pos[a+1],vz=pos[c+2]-pos[a+2];
+    const nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+    for (const k of [a,b,c]){ nor[k]+=nx; nor[k+1]+=ny; nor[k+2]+=nz; }
+  }
+  for (let i=0;i<nor.length;i+=3){
+    const l=Math.hypot(nor[i],nor[i+1],nor[i+2])||1;
+    nor[i]/=l; nor[i+1]/=l; nor[i+2]/=l;
+  }
+  return Array.from(nor);
+}
+/* --- A BOLA: esfera deslocada por fbm, achatada embaixo, com saia
+       ondulada de derretido abraçando a boca da casquinha. --- */
+function criaBola() {
+  const LAT=92, LON=128, R=1.02, CY=1.62;
+  const pos=[], uv=[], dado=[], idx=[];
+  for (let i=0;i<=LAT;i++){
+    const v=i/LAT, phi=v*Math.PI;               /* 0 topo, PI base */
+    for (let j=0;j<=LON;j++){
+      const u=j/LON, th=u*Math.PI*2;
+      let dx=Math.sin(phi)*Math.cos(th), dy=Math.cos(phi), dz=Math.sin(phi)*Math.sin(th);
+      /* irregularidade de colherada: lóbulos grandes + micro relevo */
+      let r = R*(1 + (fbmJS(dx*1.8+5,dy*1.8,dz*1.8)-0.5)*0.11
+                   + (fbmJS(dx*6,dy*6,dz*6)-0.5)*0.035);
+      /* saia derretida: perto da base o raio abre em ondas desiguais */
+      const saia = Math.max(0,(v-0.72)/0.28);
+      const onda = 0.5+0.5*Math.sin(th*7+fbmJS(Math.cos(th)*2,0,Math.sin(th)*2)*6.0);
+      r += saia*saia*(0.05+0.13*onda);
+      let x=dx*r, y=CY+dy*r*0.94, z=dz*r;
+      y -= saia*saia*(0.10+0.22*onda);           /* pontas da saia escorrem */
+      if (v>0.93) y = Math.max(y, CY-R*0.98);    /* fundo não atravessa a boca */
+      pos.push(x,y,z); uv.push(u,v); dado.push(1-v);
+    }
+  }
+  for (let i=0;i<LAT;i++) for (let j=0;j<LON;j++){
+    const a=i*(LON+1)+j, b=a+1, c=a+LON+1, d=c+1;
+    idx.push(a,c,b, b,c,d);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- A CASQUINHA: cone afunilado com boca larga, ponta fechada e
+       leve torção; o relevo do waffle vive no shader (bump). --- */
+function criaCone() {
+  const ANEIS=56, LADOS=112, pos=[], uv=[], dado=[], idx=[];
+  const yTopo=1.18, yPonta=-1.55, rTopo=0.86;
+  for (let i=0;i<=ANEIS;i++){
+    const v=i/ANEIS;                              /* 0 boca, 1 ponta */
+    const y=yTopo+(yPonta-yTopo)*v;
+    let r=rTopo*Math.pow(1-v,0.92)+0.012;
+    r*=1+0.012*Math.sin(v*40);                    /* ondulação da enrolação */
+    for (let j=0;j<=LADOS;j++){
+      const u=j/LADOS, th=u*Math.PI*2+v*0.35;     /* torção leve da folha */
+      const rr=r*(1+(fbmJS(Math.cos(th)*3,v*6,Math.sin(th)*3)-0.5)*0.02);
+      pos.push(Math.cos(th)*rr, y, Math.sin(th)*rr);
+      uv.push(u,v); dado.push(1-v);
+    }
+  }
+  for (let i=0;i<ANEIS;i++) for (let j=0;j<LADOS;j++){
+    const a=i*(LADOS+1)+j, b=a+1, c=a+LADOS+1, d=c+1;
+    idx.push(a,b,c, b,d,c);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- BORDA ENROLADA da boca: toro irregular, waffle dobrado. --- */
+function criaBorda() {
+  const SEG=140, TUBO=22, pos=[], uv=[], dado=[], idx=[];
+  for (let i=0;i<=SEG;i++){
+    const u=i/SEG, th=u*Math.PI*2;
+    const cx=Math.cos(th)*0.865, cz=Math.sin(th)*0.865;
+    const cy=1.185+Math.sin(th*9+1.3)*0.012;
+    for (let j=0;j<=TUBO;j++){
+      const v=j/TUBO, ph=v*Math.PI*2;
+      const rt=0.055*(1+(fbmJS(Math.cos(th)*4,ph,Math.sin(th)*4)-0.5)*0.35);
+      const rx=Math.cos(th)*Math.cos(ph)*rt, rz=Math.sin(th)*Math.cos(ph)*rt;
+      pos.push(cx+rx, cy+Math.sin(ph)*rt*0.82, cz+rz);
+      uv.push(u*3, v*0.14); dado.push(1);
+    }
+  }
+  for (let i=0;i<SEG;i++) for (let j=0;j<TUBO;j++){
+    const a=i*(TUBO+1)+j, b=a+1, c=a+TUBO+1, d=c+1;
+    idx.push(a,c,b, b,c,d);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- FIO ESCORRENDO: tubo ao longo de uma curva que nasce na saia,
+       cola na parede do cone, afina no meio e engrossa antes da gota.
+       A curva segue o raio do cone para nunca flutuar nem afundar. --- */
+function raioConeEm(y){
+  const v=(1.18-y)/(1.18+1.55);
+  return 0.86*Math.pow(Math.max(1-v,0),0.92)+0.012;
+}
+function criaFio(angulo, yInicio, yFim, grossura, desvio) {
+  const PASSOS=90, LADOS=20, pos=[], uv=[], dado=[], idx=[];
+  for (let i=0;i<=PASSOS;i++){
+    const t=i/PASSOS;
+    const y=yInicio+(yFim-yInicio)*t;
+    const th=angulo+Math.sin(t*5.0+desvio)*0.05*(1-t); /* serpenteia um fio */
+    const rc=raioConeEm(y);
+    /* perfil: nasce grosso, afina esticando, engrossa perto da gota */
+    const perfil=0.55+0.75*Math.pow(1-t,2.2)+0.85*Math.pow(Math.max(t-0.78,0)/0.22,2);
+    const rt=grossura*perfil;
+    const cx=Math.cos(th)*(rc+rt*0.42), cz=Math.sin(th)*(rc+rt*0.42);
+    for (let j=0;j<=LADOS;j++){
+      const u=j/LADOS, ph=u*Math.PI*2;
+      /* seção achatada contra o cone: fio colado, não corda solta */
+      const ex=Math.cos(th)*Math.cos(ph)*rt*0.78 - Math.sin(th)*Math.sin(ph)*rt;
+      const ez=Math.sin(th)*Math.cos(ph)*rt*0.78 + Math.cos(th)*Math.sin(ph)*rt;
+      pos.push(cx+ex, y+Math.sin(ph)*0.0, cz+ez);
+      uv.push(u, t); dado.push(1-t);
+    }
+  }
+  for (let i=0;i<PASSOS;i++) for (let j=0;j<LADOS;j++){
+    const a=i*(LADOS+1)+j, b=a+1, c=a+LADOS+1, d=c+1;
+    idx.push(a,c,b, b,c,d);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- GOTA prestes a pingar: lágrima por revolução, pescoço fino
+       em cima e barriga pesada embaixo. Escala Y anima o quase-pingo. --- */
+function criaGota() {
+  const LAT=48, LON=40, pos=[], uv=[], dado=[], idx=[];
+  for (let i=0;i<=LAT;i++){
+    const v=i/LAT;                                 /* 0 pescoço, 1 fundo */
+    const y=-v*0.34;
+    const r=0.085*Math.sin(Math.PI*Math.pow(v,0.72))*(0.55+0.65*v)+0.004;
+    for (let j=0;j<=LON;j++){
+      const u=j/LON, th=u*Math.PI*2;
+      pos.push(Math.cos(th)*r, y, Math.sin(th)*r);
+      uv.push(u,v); dado.push(1-v);
+    }
+  }
+  for (let i=0;i<LAT;i++) for (let j=0;j<LON;j++){
+    const a=i*(LON+1)+j, b=a+1, c=a+LON+1, d=c+1;
+    idx.push(a,c,b, b,c,d);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- GOTINHAS da saia: línguas curtas de derretido ao redor da boca,
+       tamanhos e ângulos desiguais (nada de anel simétrico). --- */
+function criaLinguas() {
+  const pos=[], uv=[], dado=[], idx=[]; let base=0;
+  const linguas=[
+    [0.4,0.30,0.075],[1.15,0.18,0.055],[1.9,0.38,0.085],[2.7,0.15,0.05],
+    [3.35,0.27,0.07],[4.15,0.42,0.09],[4.9,0.17,0.052],[5.55,0.25,0.065]
+  ];
+  for (const [th, comp, larg] of linguas){
+    const LAT=26, LON=18;
+    for (let i=0;i<=LAT;i++){
+      const v=i/LAT;
+      const y=1.30-comp*v;
+      const rc=raioConeEm(Math.min(y,1.18))+0.05*(1-v);
+      const r=larg*Math.sin(Math.PI*(0.15+0.85*v))*(1-0.35*v)+0.003;
+      for (let j=0;j<=LON;j++){
+        const u=j/LON, ph=u*Math.PI*2;
+        const ex=Math.cos(th)*Math.cos(ph)*r*0.7-Math.sin(th)*Math.sin(ph)*r;
+        const ez=Math.sin(th)*Math.cos(ph)*r*0.7+Math.cos(th)*Math.sin(ph)*r;
+        pos.push(Math.cos(th)*rc+ex, y, Math.sin(th)*rc+ez);
+        uv.push(u,v); dado.push(1-v);
+      }
+    }
+    for (let i=0;i<LAT;i++) for (let j=0;j<LON;j++){
+      const a=base+i*(LON+1)+j, b=a+1, c=a+LON+1, d=c+1;
+      idx.push(a,c,b, b,c,d);
+    }
+    base+=(LAT+1)*(LON+1);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- PEDACINHOS de morango cravados na superfície da bola --- */
+function criaPedacos() {
+  const pos=[], uv=[], dado=[], idx=[]; let base=0;
+  const centros=[];
+  for (let k=0;k<26;k++){
+    const th=hashJS(k,3,7)*Math.PI*2, phi=0.35+hashJS(k,9,1)*1.85;
+    centros.push([th,phi,0.035+hashJS(k,5,2)*0.05]);
+  }
+  for (const [th,phi,tam] of centros){
+    const d=[Math.sin(phi)*Math.cos(th),Math.cos(phi),Math.sin(phi)*Math.sin(th)];
+    const r=1.02*(1+(fbmJS(d[0]*1.8+5,d[1]*1.8,d[2]*1.8)-0.5)*0.11);
+    const c=[d[0]*r, 1.62+d[1]*r*0.94, d[2]*r];
+    const LAT=12, LON=14;
+    for (let i=0;i<=LAT;i++){
+      const v=i/LAT, ph2=v*Math.PI;
+      for (let j=0;j<=LON;j++){
+        const u=j/LON, th2=u*Math.PI*2;
+        const lx=Math.sin(ph2)*Math.cos(th2)*tam;
+        const ly=Math.cos(ph2)*tam*0.55;           /* achatado contra a bola */
+        const lz=Math.sin(ph2)*Math.sin(th2)*tam;
+        pos.push(c[0]+lx+d[0]*0.01, c[1]+ly+d[1]*0.01, c[2]+lz+d[2]*0.01);
+        uv.push(u,v); dado.push(1);
+      }
+    }
+    for (let i=0;i<LAT;i++) for (let j=0;j<LON;j++){
+      const a=base+i*(LON+1)+j, b=a+1, cc=a+LON+1, dd=cc+1;
+      idx.push(a,cc,b, b,cc,dd);
+    }
+    base+=(LAT+1)*(LON+1);
+  }
+  return malha(pos, normaisSuaves(pos,idx), uv, dado, idx);
+}
+/* --- CHÃO: disco grande de mesa escura que recebe a sombra dura --- */
+function criaChao() {
+  const SEG=72, pos=[0,-1.56,0], uv=[0.5,0.5], dado=[0], idx=[];
+  for (let i=0;i<=SEG;i++){
+    const th=i/SEG*Math.PI*2;
+    pos.push(Math.cos(th)*16,-1.56,Math.sin(th)*16);
+    uv.push(0.5+Math.cos(th)*0.5, 0.5+Math.sin(th)*0.5); dado.push(0);
+  }
+  const nor=[]; for (let i=0;i<pos.length/3;i++) nor.push(0,1,0);
+  for (let i=1;i<=SEG;i++) idx.push(0,i+1,i);
+  return malha(pos, nor, uv, dado, idx);
+}
+const bola    = criaBola();
+const cone    = criaCone();
+const borda   = criaBorda();
+const linguas = criaLinguas();
+const pedacos = criaPedacos();
+const chao    = criaChao();
+/* Fio principal na frente-direita, fio secundário curto atrás-esquerda */
+const ANG_FIO = 0.72;
+const fio     = criaFio(ANG_FIO, 1.34, -0.62, 0.052, 0.0);
+const fio2    = criaFio(3.6, 1.30, 0.45, 0.038, 2.1);
+const gota    = criaGota();
+const gotaPos = [Math.cos(ANG_FIO)*(raioConeEm(-0.62)+0.045), -0.60,
+                 Math.sin(ANG_FIO)*(raioConeEm(-0.62)+0.045)];
+/* Fundo: quad de tela cheia desenhado primeiro, sem profundidade */
+const vaoFundo = gl.createVertexArray();
+gl.bindVertexArray(vaoFundo);
+const bufFundo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, bufFundo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+gl.bindVertexArray(null);
+/* ------------------------- câmera e interação ------------------------- */
+let azimute = 0.55, elevacao = 0.34, distancia = 7.0;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+let velocidadeAz = reduzMovimento ? 0 : 0.045;   /* órbita lenta automática */
+canvas.addEventListener("pointerdown", e => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!arrastando) return;
+  azimute   -= (e.clientX-ultimoX)*0.0055;
+  elevacao  += (e.clientY-ultimoY)*0.004;
+  elevacao = Math.max(-0.12, Math.min(1.05, elevacao));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+const solta = () => { arrastando = false; };
+canvas.addEventListener("pointerup", solta);
+canvas.addEventListener("pointercancel", solta);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  distancia = Math.max(4.2, Math.min(9.5, distancia + e.deltaY*0.004));
+}, { passive: false });
+function redimensiona() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(canvas.clientWidth*dpr), h = Math.floor(canvas.clientHeight*dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width=w; canvas.height=h; }
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener("resize", redimensiona);
+/* ------------------------- desenho ------------------------- */
+const MATERIAIS = {
+  /* tipo, albedo base, roughness base, SSS */
+  sorvete: [0, [0.90,0.45,0.48], 0.45, 0.85],
+  waffle:  [1, [0.72,0.47,0.25], 0.85, 0.06],
+  fio:     [2, [0.90,0.42,0.46], 0.14, 1.00],
+  chao:    [3, [0.22,0.14,0.09], 0.55, 0.00],
+  pedaco:  [4, [0.66,0.16,0.22], 0.34, 0.55]
+};
+let visivel = true;
+document.addEventListener("visibilitychange", () => { visivel = !document.hidden; });
+const inicio = performance.now();
+function desenha(agora) {
+  requestAnimationFrame(desenha);
+  if (!visivel) return;                            /* pausa em aba oculta */
+  redimensiona();
+  const t = reduzMovimento ? 0 : (agora-inicio)/1000;
+  if (!arrastando) azimute += velocidadeAz*0.016;
+  /* fundo */
+  gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+  gl.useProgram(progFundo.p);
+  gl.uniform1f(progFundo.u.uTempo, t);
+  gl.uniform2f(progFundo.u.uRes, canvas.width, canvas.height);
+  gl.bindVertexArray(vaoFundo);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  /* câmera orbitando o centro da casquinha */
+  const alvo = [0, 0.42, 0];
+  const olho = [
+    alvo[0] + distancia*Math.cos(elevacao)*Math.sin(azimute),
+    alvo[1] + distancia*Math.sin(elevacao),
+    alvo[2] + distancia*Math.cos(elevacao)*Math.cos(azimute)
+  ];
+  const proj = perspectiva(0.72, canvas.width/canvas.height, 0.1, 40);
+  const vista = olhaPara(olho, alvo, [0,1,0]);
+  const vp = multiplica(proj, vista);
+  /* luz principal dura, quente, vindo da janela esquerda-alta;
+     balança um fio com o tempo para o highlight andar na superfície */
+  const balanco = reduzMovimento ? 0 : Math.sin(t*0.35)*0.06;
+  const luzDir = norm3([-0.85+balanco, 0.95, 0.55]);
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(prog.p);
+  gl.uniform3fv(prog.u.uCam, olho);
+  gl.uniform3fv(prog.u.uLuzDir, luzDir);
+  gl.uniform3fv(prog.u.uLuzCor, [3.4, 2.9, 2.35]);
+  gl.uniform1f(prog.u.uTempo, t);
+  gl.uniform1f(prog.u.uExposicao, 1.12);
+  const peca = (malhaObj, mat, mod) => {
+    gl.uniform1i(prog.u.uTipo, mat[0]);
+    gl.uniform3fv(prog.u.uAlbedoBase, mat[1]);
+    gl.uniform1f(prog.u.uRoughBase, mat[2]);
+    gl.uniform1f(prog.u.uSSS, mat[3]);
+    gl.uniformMatrix4fv(prog.u.uModelo, false, mod || IDENT);
+    gl.uniformMatrix4fv(prog.u.uMVP, false, multiplica(vp, mod || IDENT));
+    gl.bindVertexArray(malhaObj.vao);
+    gl.drawElements(gl.TRIANGLES, malhaObj.n, gl.UNSIGNED_INT, 0);
+  };
+  peca(chao,    MATERIAIS.chao);
+  peca(cone,    MATERIAIS.waffle);
+  peca(borda,   MATERIAIS.waffle);
+  peca(bola,    MATERIAIS.sorvete);
+  peca(pedacos, MATERIAIS.pedaco);
+  peca(linguas, MATERIAIS.fio);
+  peca(fio2,    MATERIAIS.fio);
+  peca(fio,     MATERIAIS.fio);
+  /* gota quase pingando: estica devagar e volta, sem cair de verdade;
+     com reduced-motion ela fica congelada no meio do esticamento */
+  const estica = reduzMovimento ? 1.12
+    : 1.0 + 0.22*(0.5+0.5*Math.sin(t*0.9)) + 0.05*Math.sin(t*3.1);
+  peca(gota, MATERIAIS.fio,
+       modelo(gotaPos[0], gotaPos[1], gotaPos[2], 2-estica*0.55, estica, 2-estica*0.55, 0));
+  gl.bindVertexArray(null);
+}
+requestAnimationFrame(desenha);
+</script>
+</body>
+</html>

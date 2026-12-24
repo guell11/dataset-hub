@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Voo do Dragão — Vulcão</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#1b3a4b;font-family:Verdana,Geneva,sans-serif}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.hud{position:fixed;z-index:5;background:#14202b;color:#fff7e8;border:3px solid #ffb340;
+ border-radius:14px;padding:10px 14px;box-shadow:0 6px 0 rgba(0,0,0,.35)}
+#hudMain{top:12px;left:12px;min-width:210px}
+#hudMain h1{font-size:17px;letter-spacing:.4px;color:#ffd166;margin-bottom:4px}
+#hudMain .big{font-size:34px;font-weight:900;line-height:1;color:#fff}
+#hudMain .row{font-size:13px;margin-top:4px;color:#ffe3b3}
+#hudMain b{color:#7ef0c1}
+#hudHelp{left:12px;bottom:12px;font-size:12.5px;line-height:1.55;max-width:300px}
+#hudHelp b{color:#ffd166}
+#msg{top:16px;left:50%;transform:translateX(-50%);text-align:center;display:none;max-width:88vw}
+#msg h2{font-size:26px;color:#ffd166;margin-bottom:6px}
+#msg p{font-size:14px;margin-bottom:10px}
+button{font:inherit;font-weight:800;border:3px solid #14202b;border-radius:12px;cursor:pointer;
+ background:#ffb340;color:#14202b;padding:10px 18px;box-shadow:0 4px 0 rgba(0,0,0,.4)}
+button:active{transform:translateY(2px);box-shadow:0 2px 0 rgba(0,0,0,.4)}
+#touch{position:fixed;right:12px;bottom:12px;z-index:6;display:grid;gap:8px;
+ grid-template-columns:58px 58px 58px;grid-template-rows:58px 58px}
+#touch button{padding:0;font-size:22px;background:#ff5d3a;color:#fff;border-color:#14202b}
+#btnUp{grid-column:2;grid-row:1}#btnLeft{grid-column:1;grid-row:2}
+#btnDown{grid-column:2;grid-row:2}#btnRight{grid-column:3;grid-row:2}
+#btnBoost{position:fixed;right:12px;bottom:148px;z-index:6;width:78px;height:52px;
+ background:#2ec4b6;color:#06231f;font-size:13px}
+@media (max-width:640px){
+ #hudHelp{display:none}
+ #hudMain{min-width:168px;padding:8px 11px}
+ #hudMain .big{font-size:26px}
+ #hudMain h1{font-size:14px}
+ #msg{top:152px}
+}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud" id="hudMain">
+<h1>🐉 Voo do Dragão</h1>
+<div class="big"><span id="rings">0</span>/8 anéis</div>
+<div class="row">Tempo <b id="time">0.0s</b> · Velocidade <b id="speed">0</b></div>
+<div class="row">Vida <b id="hp">♥♥♥</b> · Anel a <b id="dist">—</b></div>
+</div>
+<div class="hud" id="hudHelp">
+<b>A</b> esquerda · <b>D</b> direita · <b>W/S</b> sobe/desce<br>
+<b>Espaço</b> bater asas · <b>Shift</b> turbo · <b>R</b> reiniciar<br>
+Atravesse os 8 anéis dourados. Não bata no vulcão!
+</div>
+<div class="hud" id="msg">
+<h2 id="msgTitle">Você venceu!</h2>
+<p id="msgText"></p>
+<button id="btnRestart" type="button">Voar de novo (R)</button>
+</div>
+<button id="btnBoost" type="button">TURBO</button>
+<div id="touch">
+<button id="btnUp" type="button">▲</button>
+<button id="btnLeft" type="button">◀</button>
+<button id="btnDown" type="button">▼</button>
+<button id="btnRight" type="button">▶</button>
+</div>
+<script>
+"use strict";
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl2", { antialias: true });
+if (!gl) {
+document.getElementById("msgTitle").textContent = "WebGL2 indisponível";
+document.getElementById("msgText").textContent = "Este jogo precisa de um navegador com WebGL2 ativo.";
+document.getElementById("msg").style.display = "block";
+throw new Error("WebGL2 indisponível");
+}
+const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const RING_TOTAL = 8;
+const TURN_RATE = 1.55;
+const PITCH_RATE = 1.25;
+const PITCH_MAX = 0.72;
+const SPEED_MIN = 13, SPEED_CRUISE = 26, SPEED_MAX = 52;
+const ACCEL = 16, DRAG = 0.55;
+const FLAP_LIFT = 15, GRAVITY_SINK = 5.5;
+const WORLD_R = 215, CEIL_Y = 118;
+const START_POS = [0, 52, 128], START_YAW = 0;
+let state = "playing";
+let pos, yaw, pitch, roll, speed, vy, hp, ringsGot, ringIdx, elapsed, flapPhase, hurtCool, shake;
+let camPos = [0, 58, 145], camYaw = START_YAW;
+const keys = Object.create(null);
+function forwardOf(y) { return [Math.sin(y), 0, -Math.cos(y)]; }
+function hash2(x, z) {
+let n = Math.imul(x | 0, 374761393) + Math.imul(z | 0, 668265263);
+n = Math.imul(n ^ (n >>> 13), 1274126177);
+return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+function vnoise(x, z) {
+const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi;
+const u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
+const a = hash2(xi, zi), b = hash2(xi + 1, zi), c = hash2(xi, zi + 1), d = hash2(xi + 1, zi + 1);
+return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, z, oct) {
+let s = 0, amp = 0.5, f = 1;
+for (let i = 0; i < oct; i++) { s += amp * vnoise(x * f, z * f); f *= 2.03; amp *= 0.5; }
+return s;
+}
+function smoothstep(a, b, x) {
+const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+return t * t * (3 - 2 * t);
+}
+function heightAt(x, z) {
+const d = Math.hypot(x, z);
+let h = 46 * Math.pow(Math.max(0, 1 - d / 118), 1.32);
+h -= 16 * Math.exp(-(d * d) / (13 * 13));
+const rough = fbm(x * 0.045 + 7, z * 0.045 - 3, 5) - 0.5;
+h += rough * 9 * smoothstep(10, 55, d) * (1 - smoothstep(105, 150, d));
+h += (fbm(x * 0.016 - 4, z * 0.016 + 9, 4) - 0.5) * 11 * smoothstep(85, 190, d);
+h += 2.2 * smoothstep(120, 215, d);
+return h;
+}
+function ident() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function mul(a, b) {
+const o = new Array(16);
+for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+ o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] +
+ a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+}
+return o;
+}
+function persp(fov, asp, near, far) {
+const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+return [f / asp,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0];
+}
+function lookAt(e, t, up) {
+let zx = e[0] - t[0], zy = e[1] - t[1], zz = e[2] - t[2];
+let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+return [xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+ -(xx*e[0]+xy*e[1]+xz*e[2]), -(yx*e[0]+yy*e[1]+yz*e[2]), -(zx*e[0]+zy*e[1]+zz*e[2]), 1];
+}
+function trans(x, y, z) { const m = ident(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function rotX(a) { const c = Math.cos(a), s = Math.sin(a); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
+function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
+function rotZ(a) { const c = Math.cos(a), s = Math.sin(a); return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]; }
+function scal(x, y, z) { return [x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]; }
+function model(x, y, z, rx, ry, rz, sx, sy, sz) {
+let m = trans(x, y, z);
+m = mul(m, rotY(ry)); m = mul(m, rotX(rx)); m = mul(m, rotZ(rz)); m = mul(m, scal(sx, sy, sz));
+return m;
+}
+const FRAG = `#version 300 es
+precision highp float;
+in vec3 vNor; in vec3 vCol; in vec3 vWorld; in float vEmi;
+uniform vec3 uCam; uniform float uTime; uniform vec3 uFogCol;
+out vec4 outCol;
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+void main(){
+vec3 N = normalize(vNor);
+vec3 L = normalize(vec3(-0.55, 0.75, 0.35));
+vec3 V = normalize(uCam - vWorld);
+float dif = max(dot(N, L), 0.0);
+float hemi = 0.5 + 0.5 * N.y;
+vec3 col = vCol * (0.34 + 0.85 * dif) + vCol * hemi * vec3(0.20, 0.26, 0.30);
+vec3 H = normalize(L + V);
+col += vec3(1.0, 0.85, 0.6) * pow(max(dot(N, H), 0.0), 42.0) * 0.28;
+if (vEmi > 1.5) {
+ col = vCol * 1.15;
+} else if (vEmi > 0.01) {
+ float pulse = 0.82 + 0.30 * sin(uTime * 2.6 + vWorld.x * 0.35 + vWorld.z * 0.28);
+ col += vCol * vEmi * 2.4 * pulse;
+}
+float dist = length(uCam - vWorld);
+float fog = 1.0 - exp(-dist * dist * 0.000028);
+if (vEmi <= 1.5) col = mix(col, uFogCol, clamp(fog, 0.0, 0.82));
+col = aces(col * 1.12);
+col = pow(col, vec3(0.82));
+outCol = vec4(col, 1.0);
+}`;
+const VERT_MAIN = `#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 aCol; layout(location=3) in float aEmi;
+uniform mat4 uMVP; uniform mat4 uModel;
+out vec3 vNor; out vec3 vCol; out vec3 vWorld; out float vEmi;
+void main(){
+vec4 w = uModel * vec4(aPos, 1.0);
+vWorld = w.xyz; vCol = aCol; vEmi = aEmi;
+vNor = mat3(uModel) * aNor;
+gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+const VERT_TREE2 = `#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNor;
+layout(location=2) in vec3 aCol; layout(location=3) in float aEmi;
+layout(location=4) in vec4 aInst;
+layout(location=5) in float aRot;
+uniform mat4 uVP;
+out vec3 vNor; out vec3 vCol; out vec3 vWorld; out float vEmi;
+void main(){
+float c = cos(aRot), s = sin(aRot);
+vec3 p = aPos * aInst.w;
+p = vec3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c) + aInst.xyz;
+vWorld = p; vCol = aCol; vEmi = aEmi;
+vNor = vec3(aNor.x * c + aNor.z * s, aNor.y, -aNor.x * s + aNor.z * c);
+gl_Position = uVP * vec4(p, 1.0);
+}`;
+const VERT_PART = `#version 300 es
+layout(location=0) in vec4 aSeed;
+uniform mat4 uVP; uniform float uTime; uniform float uPx;
+out float vFade;
+void main(){
+float life = fract(uTime * 0.14 * aSeed.z + aSeed.x * 7.31);
+float ang = aSeed.x * 6.2831 + life * 1.7;
+float rad = aSeed.y * (1.0 + life * 2.6);
+vec3 p = vec3(cos(ang) * rad, 32.8 + life * 34.0, sin(ang) * rad);
+p.x += sin(uTime * 0.7 + aSeed.x * 40.0) * life * 5.0;
+vFade = 1.0 - life;
+vec4 mv = uVP * vec4(p, 1.0);
+gl_Position = mv;
+float sz = aSeed.w * uPx * (120.0 / max(mv.w, 1.0));
+gl_PointSize = clamp(sz, 1.0, 4.0);
+}`;
+const FRAG_PART = `#version 300 es
+precision highp float;
+in float vFade; out vec4 outCol;
+void main(){
+vec2 q = gl_PointCoord - 0.5;
+if (dot(q, q) > 0.25) discard;
+vec3 col = mix(vec3(1.0, 0.25, 0.05), vec3(1.0, 0.78, 0.25), vFade);
+outCol = vec4(col * (0.6 + vFade), 1.0);
+}`;
+function makeProg(vs, fs) {
+function sh(type, src) {
+ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+ if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+ return s;
+}
+const p = gl.createProgram();
+gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(p);
+if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+return p;
+}
+const progMain = makeProg(VERT_MAIN, FRAG);
+const progTree = makeProg(VERT_TREE2, FRAG);
+const progPart = makeProg(VERT_PART, FRAG_PART);
+const U = {};
+for (const [name, prog] of [["main", progMain], ["tree", progTree], ["part", progPart]]) {
+U[name] = {};
+const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+for (let i = 0; i < n; i++) {
+ const info = gl.getActiveUniform(prog, i);
+ U[name][info.name] = gl.getUniformLocation(prog, info.name);
+}
+}
+function MeshBuilder() { this.data = []; }
+MeshBuilder.prototype.tri = function (a, b, c, col, emi) {
+const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+const l = Math.hypot(nx, ny, nz) || 1; nx/=l; ny/=l; nz/=l;
+for (const p of [a, b, c]) this.data.push(p[0],p[1],p[2], nx,ny,nz, col[0],col[1],col[2], emi||0);
+};
+MeshBuilder.prototype.quad = function (a, b, c, d, col, emi) {
+this.tri(a, b, c, col, emi); this.tri(a, c, d, col, emi);
+};
+MeshBuilder.prototype.vtx = function (p, n, col, emi) {
+this.data.push(p[0],p[1],p[2], n[0],n[1],n[2], col[0],col[1],col[2], emi||0);
+};
+function upload(builder) {
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(builder.data), gl.STATIC_DRAW);
+const stride = 10 * 4;
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 24);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 36);
+gl.bindVertexArray(null);
+return { vao, count: builder.data.length / 10 };
+}
+function beveledBox(col, emi) {
+const b = new MeshBuilder(), LAT = 16, LON = 22, EXP = 0.52;
+function pt(i, j) {
+ const th = (i / LAT) * Math.PI, ph = (j / LON) * Math.PI * 2;
+ const st = Math.sin(th), ct = Math.cos(th);
+ const sp = Math.sin(ph), cp = Math.cos(ph);
+ const f = (v) => Math.sign(v) * Math.pow(Math.abs(v), EXP);
+ const p = [f(st * cp), f(ct), f(st * sp)];
+ const n = [p[0], p[1], p[2]];
+ const l = Math.hypot(n[0], n[1], n[2]) || 1;
+ return { p, n: [n[0]/l, n[1]/l, n[2]/l] };
+}
+for (let i = 0; i < LAT; i++) for (let j = 0; j < LON; j++) {
+ const a = pt(i, j), c = pt(i + 1, j), d = pt(i + 1, j + 1), e = pt(i, j + 1);
+ b.vtx(a.p, a.n, col, emi); b.vtx(d.p, d.n, col, emi); b.vtx(c.p, c.n, col, emi);
+ b.vtx(a.p, a.n, col, emi); b.vtx(e.p, e.n, col, emi); b.vtx(d.p, d.n, col, emi);
+}
+return upload(b);
+}
+function taper(r0, r1, col, emi, seg) {
+const b = new MeshBuilder(); seg = seg || 12;
+for (let j = 0; j < seg; j++) {
+ const a0 = (j / seg) * Math.PI * 2, a1 = ((j + 1) / seg) * Math.PI * 2;
+ const p = (a, r, y) => [Math.cos(a) * r, y, Math.sin(a) * r];
+ const n = (a) => { const v = [Math.cos(a), (r0 - r1), Math.sin(a)];
+ const l = Math.hypot(v[0], v[1], v[2]) || 1;
+ return [v[0]/l, v[1]/l, v[2]/l]; };
+ const A = p(a0, r0, -0.5), B = p(a1, r0, -0.5), C = p(a1, r1, 0.5), D = p(a0, r1, 0.5);
+ b.vtx(A, n(a0), col, emi); b.vtx(C, n(a1), col, emi); b.vtx(B, n(a1), col, emi);
+ b.vtx(A, n(a0), col, emi); b.vtx(D, n(a0), col, emi); b.vtx(C, n(a1), col, emi);
+ if (r1 > 0.001) b.tri(D, [0, 0.5, 0], C, col, emi);
+ if (r0 > 0.001) b.tri(B, [0, -0.5, 0], A, col, emi);
+}
+return upload(b);
+}
+function wingMesh(col) {
+const b = new MeshBuilder(), U_SEG = 14, V_SEG = 6;
+function pt(u, v) {
+ const span = u * 7.2;
+ const chord = 3.4 * (1 - u * 0.72) * (1 - 0.35 * Math.pow(Math.sin(u * Math.PI * 2.5), 2) * v);
+ const x = span, z = -0.7 + v * chord;
+ const y = Math.sin(u * Math.PI * 0.85) * 1.15 - v * v * 0.55 - u * u * 0.8;
+ return [x, y, z];
+}
+for (let i = 0; i < U_SEG; i++) for (let j = 0; j < V_SEG; j++) {
+ const a = pt(i/U_SEG, j/V_SEG), c = pt((i+1)/U_SEG, j/V_SEG);
+ const d = pt((i+1)/U_SEG, (j+1)/V_SEG), e = pt(i/U_SEG, (j+1)/V_SEG);
+ const shade = 0.88 + 0.18 * (j / V_SEG);
+ const cc = [col[0]*shade, col[1]*shade, col[2]*shade];
+ const under = cc.map((v) => v * 0.66);
+ const dn = (q) => [q[0], q[1] - 0.07, q[2]];
+ b.quad(a, e, d, c, cc, 0.04);
+ b.quad(dn(c), dn(d), dn(e), dn(a), under, 0.02);
+}
+return upload(b);
+}
+function torusMesh(R, tube, col, emi) {
+const b = new MeshBuilder(), A = 30, B = 10;
+function pt(i, j) {
+ const u = (i / A) * Math.PI * 2, v = (j / B) * Math.PI * 2;
+ const cx = Math.cos(u) * R, cy = Math.sin(u) * R;
+ const p = [cx + Math.cos(u) * Math.cos(v) * tube,
+ cy + Math.sin(u) * Math.cos(v) * tube,
+ Math.sin(v) * tube];
+ const n = [p[0] - cx, p[1] - cy, p[2]];
+ const l = Math.hypot(n[0], n[1], n[2]) || 1;
+ return { p, n: [n[0]/l, n[1]/l, n[2]/l] };
+}
+for (let i = 0; i < A; i++) for (let j = 0; j < B; j++) {
+ const a = pt(i, j), c = pt(i + 1, j), d = pt(i + 1, j + 1), e = pt(i, j + 1);
+ b.vtx(a.p, a.n, col, emi); b.vtx(c.p, c.n, col, emi); b.vtx(d.p, d.n, col, emi);
+ b.vtx(a.p, a.n, col, emi); b.vtx(d.p, d.n, col, emi); b.vtx(e.p, e.n, col, emi);
+}
+return upload(b);
+}
+function discMesh(r, col, emi, seg) {
+const b = new MeshBuilder(); seg = seg || 28;
+for (let j = 0; j < seg; j++) {
+ const a0 = (j / seg) * Math.PI * 2, a1 = ((j + 1) / seg) * Math.PI * 2;
+ b.tri([0,0,0], [Math.cos(a1)*r, 0, Math.sin(a1)*r], [Math.cos(a0)*r, 0, Math.sin(a0)*r], col, emi);
+}
+return upload(b);
+}
+function buildTerrain() {
+const N = 150, SIZE = 470, b = new MeshBuilder();
+const grid = [];
+for (let iz = 0; iz <= N; iz++) {
+ grid.push([]);
+ for (let ix = 0; ix <= N; ix++) {
+ const x = (ix / N - 0.5) * SIZE, z = (iz / N - 0.5) * SIZE;
+ grid[iz].push([x, heightAt(x, z), z]);
+ }
+}
+function attr(p) {
+ const e = 1.6;
+ const hx = heightAt(p[0] + e, p[2]) - heightAt(p[0] - e, p[2]);
+ const hz = heightAt(p[0], p[2] + e) - heightAt(p[0], p[2] - e);
+ let n = [-hx / (2 * e), 1, -hz / (2 * e)];
+ const l = Math.hypot(n[0], n[1], n[2]); n = [n[0]/l, n[1]/l, n[2]/l];
+ const d = Math.hypot(p[0], p[2]), h = p[1];
+ const ang = Math.atan2(p[2], p[0]);
+ const grain = fbm(p[0] * 0.09, p[2] * 0.09, 4);
+ const streak = fbm(Math.cos(ang) * 2.6 + 5, Math.sin(ang) * 2.6 + d * 0.028, 4);
+ const lavaMask = smoothstep(0.62, 0.74, streak) *
+ smoothstep(9, 17, d) * (1 - smoothstep(78, 104, d)) *
+ smoothstep(0.35, 0.75, 1 - n[1] + 0.45);
+ let col;
+ if (d < 17) col = [0.16, 0.07, 0.06];
+ else if (h > 30) col = [0.30, 0.20, 0.19];
+ else if (h > 15) col = [0.42, 0.27, 0.20];
+ else if (h > 5) col = [0.35, 0.42, 0.20];
+ else col = [0.16, 0.52, 0.24];
+ const g = 0.82 + grain * 0.42;
+ col = [col[0]*g, col[1]*g, col[2]*g];
+ let emi = 0;
+ if (lavaMask > 0.02) {
+ const hot = [1.0, 0.32 + 0.3 * grain, 0.05];
+ col = [col[0] + (hot[0]-col[0]) * lavaMask,
+ col[1] + (hot[1]-col[1]) * lavaMask,
+ col[2] + (hot[2]-col[2]) * lavaMask];
+ emi = lavaMask * 1.15;
+ }
+ if (n[1] < 0.72 && d >= 17) {
+ const rock = [0.34, 0.28, 0.26], k = smoothstep(0.72, 0.45, n[1]) * 0.75;
+ col = col.map((v, i2) => v + (rock[i2] - v) * k);
+ }
+ return [p, n, col, emi];
+}
+const attrs = grid.map((row) => row.map(attr));
+for (let iz = 0; iz < N; iz++) for (let ix = 0; ix < N; ix++) {
+ const a = attrs[iz][ix], c = attrs[iz][ix+1], d2 = attrs[iz+1][ix+1], e2 = attrs[iz+1][ix];
+ for (const v of [a, e2, d2, a, d2, c]) b.vtx(v[0], v[1], v[2], v[3]);
+ }
+return upload(b);
+}
+function buildSky() {
+const b = new MeshBuilder(), LAT = 18, LON = 28, R = 620;
+function pt(i, j) {
+ const th = (i / LAT) * Math.PI, ph = (j / LON) * Math.PI * 2;
+ const y = Math.cos(th);
+ const p = [Math.sin(th) * Math.cos(ph) * R, y * R - 30, Math.sin(th) * Math.sin(ph) * R];
+ const t = smoothstep(-0.08, 0.75, y);
+ const horizon = [1.0, 0.52, 0.24], mid = [0.98, 0.72, 0.38], top = [0.10, 0.36, 0.58];
+ let col = t < 0.45
+ ? horizon.map((v, k) => v + (mid[k] - v) * (t / 0.45))
+ : mid.map((v, k) => v + (top[k] - v) * ((t - 0.45) / 0.55));
+ const sd = Math.max(0, Math.sin(th) * Math.cos(ph) * -0.55 + y * 0.75 +
+ Math.sin(th) * Math.sin(ph) * 0.35);
+ const sun = Math.pow(sd, 90) * 1.25 + Math.pow(sd, 7) * 0.30;
+ col = [col[0] + sun * 0.95, col[1] + sun * 0.64, col[2] + sun * 0.30];
+ return { p, col };
+}
+for (let i = 0; i < LAT; i++) for (let j = 0; j < LON; j++) {
+ const a = pt(i, j), c = pt(i + 1, j), d = pt(i + 1, j + 1), e = pt(i, j + 1);
+ for (const v of [a, d, c, a, e, d]) b.vtx(v.p, [0, 1, 0], v.col, 2.0);
+}
+return upload(b);
+}
+function buildTree() {
+const b = new MeshBuilder();
+function cyl(r0, r1, y0, y1, x0, x1, col, seg) {
+ for (let j = 0; j < seg; j++) {
+ const a0 = (j/seg)*Math.PI*2, a1 = ((j+1)/seg)*Math.PI*2;
+ const P = (a, r, y, x) => [x + Math.cos(a)*r, y, Math.sin(a)*r];
+ const Nv = (a) => [Math.cos(a), 0.25, Math.sin(a)];
+ const A = P(a0,r0,y0,x0), B = P(a1,r0,y0,x0), C = P(a1,r1,y1,x1), D = P(a0,r1,y1,x1);
+ b.vtx(A,Nv(a0),col,0); b.vtx(C,Nv(a1),col,0); b.vtx(B,Nv(a1),col,0);
+ b.vtx(A,Nv(a0),col,0); b.vtx(D,Nv(a0),col,0); b.vtx(C,Nv(a1),col,0);
+ }
+}
+function layer(r, y0, y1, col, seg, seed) {
+ for (let j = 0; j < seg; j++) {
+ const a0 = (j/seg)*Math.PI*2, a1 = ((j+1)/seg)*Math.PI*2;
+ const jit = (a, k) => 0.82 + hash2(Math.cos(a)*9 + seed, Math.sin(a)*9 + k) * 0.38;
+ const P = (a) => [Math.cos(a)*r*jit(a,1), y0 + (hash2(a*7, seed) - 0.5) * 0.35,
+ Math.sin(a)*r*jit(a,2)];
+ const Nv = (a) => { const v = [Math.cos(a)*0.85, 0.62, Math.sin(a)*0.85];
+ const l = Math.hypot(v[0],v[1],v[2]); return [v[0]/l, v[1]/l, v[2]/l]; };
+ const shade = 0.85 + hash2(j*3.1, seed) * 0.35;
+ const cc = col.map((v) => v * shade);
+ b.vtx(P(a1),Nv(a1),cc,0); b.vtx(P(a0),Nv(a0),cc,0);
+ b.vtx([0.12, y1, 0], [0,1,0], col.map((v) => v * 1.12), 0);
+ }
+}
+cyl(0.34, 0.26, 0, 1.1, 0, 0.06, [0.34, 0.19, 0.10], 8);
+cyl(0.26, 0.17, 1.1, 2.2, 0.06, 0.16, [0.38, 0.22, 0.11], 8);
+cyl(0.17, 0.09, 2.2, 3.4, 0.16, 0.12, [0.36, 0.20, 0.10], 7);
+layer(1.70, 1.15, 3.3, [0.06, 0.38, 0.18], 11, 3);
+layer(1.42, 2.15, 4.25, [0.08, 0.46, 0.20], 11, 7);
+layer(1.12, 3.15, 5.1, [0.09, 0.52, 0.22], 10, 11);
+layer(0.80, 4.15, 5.85, [0.12, 0.58, 0.25], 10, 17);
+layer(0.46, 5.05, 6.6, [0.15, 0.64, 0.28], 9, 23);
+return b;
+}
+function buildTreeInstances() {
+const tree = upload(buildTree());
+const inst = [], rots = [], positions = [];
+let seed = 12345;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+let guard = 0;
+while (inst.length / 4 < 340 && guard++ < 6000) {
+ const ang = rnd() * Math.PI * 2, rad = 106 + rnd() * 104;
+ const x = Math.cos(ang) * rad, z = Math.sin(ang) * rad;
+ const h = heightAt(x, z);
+ if (h > 13) continue;
+ const sc = 1.5 + rnd() * 1.7;
+ inst.push(x, h - 0.25, z, sc);
+ rots.push(rnd() * Math.PI * 2);
+ positions.push([x, h - 0.25, z, sc]);
+}
+gl.bindVertexArray(tree.vao);
+const b1 = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, b1);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(inst), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(4);
+gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 0, 0);
+gl.vertexAttribDivisor(4, 1);
+const b2 = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, b2);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(rots), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(5);
+gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 0, 0);
+gl.vertexAttribDivisor(5, 1);
+gl.bindVertexArray(null);
+tree.instances = inst.length / 4;
+tree.positions = positions;
+return tree;
+}
+function buildParticles() {
+const N = reduced ? 130 : 420, data = new Float32Array(N * 4);
+let seed = 987;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+for (let i = 0; i < N; i++) {
+ data[i*4] = rnd(); data[i*4+1] = 2 + rnd() * 9;
+ data[i*4+2] = 0.7 + rnd() * 0.9; data[i*4+3] = 2.2 + rnd() * 2.4;
+}
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+gl.bindVertexArray(null);
+return { vao, count: N };
+}
+const CRIMSON = [0.72, 0.13, 0.16], CRIMSON_D = [0.50, 0.08, 0.12];
+const BELLY = [0.98, 0.72, 0.34], WING_C = [0.95, 0.42, 0.14];
+const HORN = [0.96, 0.90, 0.74], EYE = [1.0, 0.85, 0.20];
+const bodyM = beveledBox(CRIMSON), bellyM = beveledBox(BELLY);
+const darkM = beveledBox(CRIMSON_D), hornM = taper(0.16, 0.01, HORN);
+const spikeM = taper(0.30, 0.02, [0.98, 0.55, 0.16]);
+const eyeM = beveledBox(EYE, 0.7);
+const wingM = wingMesh(WING_C);
+const tailM = taper(0.85, 0.10, CRIMSON, 0, 10);
+const legM = taper(0.34, 0.20, CRIMSON_D, 0, 9);
+const terrainM = buildTerrain();
+const skyM = buildSky();
+const treeM = buildTreeInstances();
+const partM = buildParticles();
+const lavaLakeM = discMesh(11, [1.0, 0.36, 0.05], 1.5, 36);
+const shadowM = discMesh(4.6, [0.05, 0.04, 0.03], 0, 24);
+const ringGoldM = torusMesh(6.4, 0.5, [1.0, 0.72, 0.12], 0.55);
+const ringTealM = torusMesh(6.4, 0.42, [0.10, 0.75, 0.72], 0.18);
+const cloudM = beveledBox([1.0, 0.94, 0.88], 0.10);
+function buildMountain() {
+const b = new MeshBuilder(), SEG = 26, RINGS_M = 7;
+function pt(j, i) {
+ const t = i / RINGS_M, a = (j / SEG) * Math.PI * 2;
+ const jit = 0.78 + hash2(Math.cos(a) * 5 + 31, Math.sin(a) * 5 + i * 2.7) * 0.5;
+ const r = Math.pow(1 - t, 1.12) * jit;
+ const base = [0.16, 0.30, 0.30], rock = [0.30, 0.33, 0.42], snow = [0.92, 0.95, 1.0];
+ let col = base.map((v, k) => v + (rock[k] - v) * smoothstep(0.15, 0.55, t));
+ col = col.map((v, k) => v + (snow[k] - v) * smoothstep(0.68, 0.88, t));
+ return { p: [Math.cos(a) * r, t - 0.5, Math.sin(a) * r], col };
+}
+for (let i = 0; i < RINGS_M; i++) for (let j = 0; j < SEG; j++) {
+ const a = pt(j, i), c = pt(j + 1, i), d = pt(j + 1, i + 1), e = pt(j, i + 1);
+ b.tri(a.p, d.p, c.p, a.col, 0); b.tri(a.p, e.p, d.p, a.col, 0);
+}
+return upload(b);
+}
+const mountainM = buildMountain();
+const groundM = discMesh(760, [0.13, 0.34, 0.20], 0, 48);
+const RINGS = [];
+for (let i = 0; i < RING_TOTAL; i++) {
+const a = Math.PI / 2 - 0.45 - (i / RING_TOTAL) * Math.PI * 2;
+const rad = 98 + Math.sin(i * 1.7) * 14;
+RINGS.push({ x: Math.cos(a) * rad, y: 50 + Math.sin(i * 2.1) * 9,
+z: Math.sin(a) * rad, ang: a });
+}
+const CLOUDS = [];
+for (let i = 0; i < 11; i++) {
+const a = i * 2.4, rad = 150 + (i % 4) * 45;
+CLOUDS.push([Math.cos(a) * rad, 86 + (i % 3) * 16, Math.sin(a) * rad, 13 + (i % 3) * 6]);
+}
+let VP = ident(), timeNow = 0;
+function drawMesh(mesh, m) {
+gl.uniformMatrix4fv(U.main.uModel, false, m);
+gl.uniformMatrix4fv(U.main.uMVP, false, mul(VP, m));
+gl.bindVertexArray(mesh.vao);
+gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+}
+function drawDragon() {
+const base = model(pos[0], pos[1], pos[2], pitch, -yaw, roll, 1, 1, 1);
+const part = (mesh, x, y, z, rx, ry, rz, sx, sy, sz) =>
+ drawMesh(mesh, mul(base, model(x, y, z, rx, ry, rz, sx, sy, sz)));
+const flap = Math.sin(flapPhase) * (keys["Space"] ? 0.85 : 0.38);
+part(bodyM, 0, 0, 0.4, 0, 0, 0, 1.55, 1.35, 3.1);
+part(bellyM, 0, -0.62, 0.2, 0, 0, 0, 1.15, 0.85, 2.7);
+part(bodyM, 0, 0.28, -2.6, -0.30, 0, 0, 1.05, 1.0, 1.7);
+part(bodyM, 0, 0.85, -4.15, 0, 0, 0, 1.05, 0.92, 1.35);
+part(darkM, 0, 0.62, -5.45, 0, 0, 0, 0.72, 0.55, 0.95);
+part(bellyM, 0, 0.28, -5.35, 0, 0, 0, 0.62, 0.30, 0.9);
+for (const s of [-1, 1]) {
+ part(hornM, s * 0.55, 1.75, -3.75, -0.85, 0, s * -0.35, 1, 2.1, 1);
+ part(eyeM, s * 0.78, 1.02, -4.75, 0, 0, 0, 0.20, 0.20, 0.20);
+ part(spikeM, s * 0.95, 0.72, -3.55, 0, 0, s * 1.85, 0.8, 1.15, 0.8);
+ part(legM, s * 1.15, -1.05, -1.55, 0.9, 0, s * 0.25, 1, 1.9, 1);
+ part(legM, s * 1.30, -1.0, 2.35, 1.15, 0, s * 0.3, 1.15, 2.2, 1.15);
+ for (let t = 0; t < 3; t++)
+ part(hornM, s * (1.15 + (t - 1) * 0.28), -1.72, -2.55, -1.35, 0, 0, 0.55, 0.8, 0.55);
+}
+for (let t = 0; t < 4; t++)
+ part(hornM, -0.36 + t * 0.24, 0.22, -5.95, Math.PI, 0, 0, 0.45, 0.55, 0.45);
+for (const s of [-1, 1])
+ part(eyeM, s * 0.30, 0.82, -6.25, 0, 0, 0, 0.13, 0.13, 0.13);
+part(spikeM, 0, 1.85, -4.05, -0.5, 0, 0, 0.28, 1.5, 0.9);
+for (let i = 0; i < 6; i++)
+ part(spikeM, 0, 1.35 - i * 0.10, -2.2 + i * 1.05, 0.45, 0, 0, 0.9, 1.25 - i * 0.1, 0.9);
+const sway = Math.sin(flapPhase * 0.6) * 0.16;
+part(tailM, 0, 0.05, 5.6, Math.PI / 2 + 0.06, sway, 0, 1.25, 5.4, 1.25);
+part(spikeM, Math.sin(sway) * -2.2, 0.35, 8.6, 0, 0, 0, 1.5, 2.0, 0.35);
+for (const s of [-1, 1]) {
+ const shoulder = mul(base, model(s * 1.25, 0.95, -0.9, 0, 0, s * flap, s, 1, 1));
+ drawMesh(wingM, shoulder);
+ for (let f = 0; f < 3; f++) {
+ const fm = mul(shoulder, model(3.1, 0.55 - f * 0.28, -0.55 + f * 1.15,
+ Math.PI / 2, 0, -Math.PI / 2 + f * 0.30, 0.55, 6.4, 0.55));
+ drawMesh(legM, fm);
+ }
+ part(spikeM, s * 1.35, 1.25, -1.55, -1.2, 0, s * 0.4, 0.7, 1.1, 0.7);
+}
+}
+function render() {
+const w = canvas.width, h = canvas.height;
+gl.viewport(0, 0, w, h);
+gl.clearColor(0.98, 0.62, 0.34, 1);
+gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+gl.enable(gl.DEPTH_TEST);
+gl.disable(gl.CULL_FACE);
+const asp = w / Math.max(1, h);
+const proj = persp(1.08, asp, 0.1, 1400);
+const fwd = forwardOf(camYaw);
+const look = [pos[0] + fwd[0] * 14, pos[1] + 2.2, pos[2] + fwd[2] * 14];
+const view = lookAt(camPos, look, [0, 1, 0]);
+VP = mul(proj, view);
+gl.useProgram(progMain);
+gl.uniform3fv(U.main.uCam, camPos);
+gl.uniform1f(U.main.uTime, timeNow);
+gl.uniform3fv(U.main.uFogCol, [0.94, 0.58, 0.36]);
+drawMesh(skyM, model(camPos[0], 0, camPos[2], 0, 0, 0, 1, 1, 1));
+gl.clear(gl.DEPTH_BUFFER_BIT);
+drawMesh(groundM, model(0, -1.2, 0, 0, 0, 0, 1, 1, 1));
+drawMesh(terrainM, ident());
+drawMesh(lavaLakeM, model(0, heightAt(0, 0) + 1.9, 0, 0, 0, 0, 1, 1, 1));
+for (let i = 0; i < 9; i++) {
+ const a = i * 0.72 + 0.4, rad = 330 + (i % 3) * 55;
+ drawMesh(mountainM, model(Math.cos(a) * rad, 26, Math.sin(a) * rad,
+ 0, a, 0, 95, 105 + (i % 4) * 26, 95));
+}
+for (const c of CLOUDS) {
+ drawMesh(cloudM, model(c[0], c[1], c[2], 0, c[0] * 0.01, 0, c[3], c[3] * 0.24, c[3] * 0.55));
+ drawMesh(cloudM, model(c[0] + c[3] * 0.55, c[1] + c[3] * 0.10, c[2] + c[3] * 0.18,
+ 0, c[0] * 0.02, 0, c[3] * 0.62, c[3] * 0.20, c[3] * 0.42));
+ drawMesh(cloudM, model(c[0] - c[3] * 0.58, c[1] - c[3] * 0.04, c[2] - c[3] * 0.12,
+ 0, -c[0] * 0.015, 0, c[3] * 0.52, c[3] * 0.17, c[3] * 0.38));
+}
+const gy = heightAt(pos[0], pos[2]);
+const shScale = Math.max(0.35, 1.25 - (pos[1] - gy) * 0.012);
+drawMesh(shadowM, model(pos[0], gy + 0.55, pos[2], 0, 0, 0, shScale, 1, shScale));
+for (let i = ringIdx; i < RING_TOTAL; i++) {
+ const r = RINGS[i], isNext = i === ringIdx;
+ const pulse = isNext ? 1 + Math.sin(timeNow * 4) * 0.07 : 1;
+ drawMesh(isNext ? ringGoldM : ringTealM,
+ model(r.x, r.y, r.z, 0, Math.PI - r.ang, 0, pulse, pulse, pulse));
+}
+drawDragon();
+gl.useProgram(progTree);
+gl.uniformMatrix4fv(U.tree.uVP, false, VP);
+gl.uniform3fv(U.tree.uCam, camPos);
+gl.uniform1f(U.tree.uTime, timeNow);
+gl.uniform3fv(U.tree.uFogCol, [0.94, 0.58, 0.36]);
+gl.bindVertexArray(treeM.vao);
+gl.drawArraysInstanced(gl.TRIANGLES, 0, treeM.count, treeM.instances);
+gl.useProgram(progPart);
+gl.uniformMatrix4fv(U.part.uVP, false, VP);
+gl.uniform1f(U.part.uTime, timeNow);
+gl.uniform1f(U.part.uPx, Math.min(2, window.devicePixelRatio || 1));
+gl.bindVertexArray(partM.vao);
+gl.drawArrays(gl.POINTS, 0, partM.count);
+gl.bindVertexArray(null);
+}
+const el = (id) => document.getElementById(id);
+function reset() {
+state = "playing";
+pos = START_POS.slice(); yaw = START_YAW; pitch = 0; roll = 0;
+speed = SPEED_CRUISE; vy = 0; hp = 3; ringsGot = 0; ringIdx = 0;
+elapsed = 0; flapPhase = 0; hurtCool = 0; shake = 0;
+camYaw = START_YAW;
+const f = forwardOf(yaw);
+camPos = [pos[0] - f[0] * 20.5, pos[1] + 7, pos[2] - f[2] * 20.5];
+el("msg").style.display = "none";
+updateHud();
+}
+function endGame(won, text) {
+state = won ? "won" : "lost";
+el("msgTitle").textContent = won ? "🏆 Você venceu!" : "💥 O dragão caiu";
+el("msgText").textContent = text;
+el("msg").style.display = "block";
+}
+function updateHud() {
+el("rings").textContent = ringsGot;
+el("time").textContent = elapsed.toFixed(1) + "s";
+el("speed").textContent = Math.round(speed * 3.6) + " km/h";
+el("hp").textContent = "♥".repeat(Math.max(0, hp)) + "♡".repeat(Math.max(0, 3 - hp));
+if (ringIdx < RING_TOTAL) {
+ const r = RINGS[ringIdx];
+ el("dist").textContent = Math.round(Math.hypot(r.x - pos[0], r.y - pos[1], r.z - pos[2])) + " m";
+} else el("dist").textContent = "—";
+}
+function hurt(why) {
+if (hurtCool > 0 || state !== "playing") return;
+hp--; hurtCool = 1.4; shake = reduced ? 0 : 0.7;
+speed = Math.max(SPEED_MIN, speed * 0.55);
+if (hp <= 0) endGame(false, why + " Aperte R ou o botão para tentar de novo.");
+}
+function step(dt) {
+if (state !== "playing") { flapPhase += dt * 3; return; }
+elapsed += dt;
+hurtCool = Math.max(0, hurtCool - dt);
+shake = Math.max(0, shake - dt * 1.8);
+const left = keys["KeyA"] || keys["ArrowLeft"];
+const right = keys["KeyD"] || keys["ArrowRight"];
+const up = keys["KeyW"] || keys["ArrowUp"];
+const down = keys["KeyS"] || keys["ArrowDown"];
+if (left) yaw -= TURN_RATE * dt;
+if (right) yaw += TURN_RATE * dt;
+const rollTarget = left ? 0.62 : right ? -0.62 : 0;
+roll += (rollTarget - roll) * Math.min(1, dt * 6);
+if (up) pitch += PITCH_RATE * dt;
+if (down) pitch -= PITCH_RATE * dt;
+if (!up && !down) pitch += (0 - pitch) * Math.min(1, dt * 1.6);
+pitch = Math.max(-PITCH_MAX, Math.min(PITCH_MAX, pitch));
+const boost = keys["ShiftLeft"] || keys["ShiftRight"] || keys["Boost"];
+const target = boost ? SPEED_MAX : SPEED_CRUISE;
+speed += Math.sign(target - speed) * Math.min(Math.abs(target - speed), ACCEL * dt);
+speed -= Math.sin(pitch) * 9 * dt;
+speed = Math.max(SPEED_MIN, Math.min(SPEED_MAX + 6, speed - (speed - target) * DRAG * dt * 0.2));
+const flapping = !!keys["Space"];
+flapPhase += dt * (flapping ? 15 : 6.5);
+vy += ((flapping ? FLAP_LIFT : 0) - GRAVITY_SINK * (1 - speed / (SPEED_MAX + 8)) - vy) *
+ Math.min(1, dt * 2.6);
+const f = forwardOf(yaw);
+const horiz = Math.cos(pitch) * speed;
+const prev = pos.slice();
+pos[0] += f[0] * horiz * dt;
+pos[2] += f[2] * horiz * dt;
+const climb = Math.max(-34, Math.min(34, Math.sin(pitch) * speed + vy));
+pos[1] += climb * dt;
+const dCenter = Math.hypot(pos[0], pos[2]);
+if (dCenter > WORLD_R) {
+ const back = Math.atan2(-pos[0], pos[2]);
+ let diff = back - yaw;
+ while (diff > Math.PI) diff -= Math.PI * 2;
+ while (diff < -Math.PI) diff += Math.PI * 2;
+ yaw += diff * Math.min(1, dt * 1.4);
+}
+pos[1] = Math.min(CEIL_Y, pos[1]);
+const ground = heightAt(pos[0], pos[2]);
+const inCrater = Math.hypot(pos[0], pos[2]) < 15;
+if (pos[1] < ground + 2.1) {
+ pos[1] = ground + 2.1;
+ pitch = Math.max(pitch, 0.28);
+ vy = Math.max(vy, 7);
+ hurt(inCrater ? "Você mergulhou na lava da cratera." :
+ "Você bateu na encosta do vulcão.");
+}
+for (const t of treeM.positions) {
+ const dx = pos[0] - t[0], dz = pos[2] - t[2], top = t[1] + 6.6 * t[3];
+ if (dx * dx + dz * dz < Math.pow(1.5 * t[3], 2) && pos[1] < top && pos[1] > t[1] - 2) {
+ pos[1] = top + 1.5; vy = Math.max(vy, 8); pitch = Math.max(pitch, 0.3);
+ hurt("Você bateu numa árvore da encosta.");
+ break;
+ }
+}
+if (ringIdx < RING_TOTAL) {
+ const r = RINGS[ringIdx];
+ const dist = Math.hypot(r.x - pos[0], r.y - pos[1], r.z - pos[2]);
+ const nx = Math.sin(r.ang), nz = -Math.cos(r.ang);
+ const dPrev = (prev[0] - r.x) * nx + (prev[2] - r.z) * nz;
+ const dNow = (pos[0] - r.x) * nx + (pos[2] - r.z) * nz;
+ let crossed = false;
+ if ((dPrev <= 0 && dNow > 0) || (dPrev >= 0 && dNow < 0)) {
+ const k = dPrev / (dPrev - dNow);
+ const cx = prev[0] + (pos[0] - prev[0]) * k;
+ const cy = prev[1] + (pos[1] - prev[1]) * k;
+ const cz = prev[2] + (pos[2] - prev[2]) * k;
+ crossed = Math.hypot(cx - r.x, cy - r.y, cz - r.z) < 6.1;
+ }
+ if (crossed || dist < 3.2) {
+ ringsGot++; ringIdx++;
+ if (ringIdx >= RING_TOTAL)
+ endGame(true, "Os 8 anéis em " + elapsed.toFixed(1) + "s com " + hp +
+ " de vida. O vulcão aprova. Aperte R para voar de novo.");
+ }
+}
+let dyaw = yaw - camYaw;
+while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+camYaw += dyaw * Math.min(1, dt * 3.2);
+const cf = forwardOf(camYaw);
+const want = [pos[0] - cf[0] * 20.5, pos[1] + 7 - Math.sin(pitch) * 4, pos[2] - cf[2] * 20.5];
+const k = Math.min(1, dt * 4.5);
+camPos = camPos.map((v, i) => v + (want[i] - v) * k);
+const camGround = heightAt(camPos[0], camPos[2]) + 2.5;
+if (camPos[1] < camGround) camPos[1] = camGround;
+if (shake > 0) {
+ camPos[1] += Math.sin(timeNow * 55) * shake * 0.35;
+ camPos[0] += Math.cos(timeNow * 47) * shake * 0.25;
+}
+updateHud();
+}
+window.addEventListener("keydown", (e) => {
+if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(e.code)) e.preventDefault();
+keys[e.code] = true;
+if (e.code === "KeyR") reset();
+});
+window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+function bindBtn(id, code) {
+const b = el(id);
+const on = (e) => { e.preventDefault(); keys[code] = true; };
+const off = (e) => { e.preventDefault(); keys[code] = false; };
+b.addEventListener("pointerdown", on);
+b.addEventListener("pointerup", off);
+b.addEventListener("pointerleave", off);
+b.addEventListener("pointercancel", off);
+}
+bindBtn("btnLeft", "KeyA"); bindBtn("btnRight", "KeyD");
+bindBtn("btnUp", "KeyW"); bindBtn("btnDown", "KeyS");
+bindBtn("btnBoost", "Boost");
+el("btnRestart").addEventListener("click", reset);
+function resize() {
+const dpr = Math.min(2, window.devicePixelRatio || 1);
+canvas.width = Math.round(window.innerWidth * dpr);
+canvas.height = Math.round(window.innerHeight * dpr);
+}
+window.addEventListener("resize", resize);
+resize();
+let last = performance.now(), paused = false;
+document.addEventListener("visibilitychange", () => {
+paused = document.hidden;
+last = performance.now();
+});
+function frame(now) {
+requestAnimationFrame(frame);
+if (paused) { last = now; return; }
+let dt = Math.min(0.05, (now - last) / 1000);
+last = now;
+timeNow += dt;
+step(dt);
+render();
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

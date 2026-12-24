@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dono do Quarteirão — estratégia de território</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#073b4c;color:#12303a}
+header{background:#073b4c;color:#fff8e7;padding:16px 28px 12px;display:flex;gap:24px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap}
+h1{margin:0;font-size:42px;line-height:.95;letter-spacing:-.02em;font-weight:900}
+h1 span{color:#ffd166}
+header p{margin:8px 0 0;max-width:720px;font-size:16px;line-height:1.45;color:#d8f3ee}
+.badge{background:#ffd166;color:#5b3a00;font-weight:800;border-radius:18px;padding:10px 16px;font-size:15px;white-space:nowrap;box-shadow:0 4px 0 #c98f1b}
+main{background:#f4e3b2;padding:14px 28px}
+canvas{display:block;width:100%;max-width:1040px;height:auto;margin:0 auto;border-radius:26px;box-shadow:0 10px 0 #d9bd7a;background:#f7ead0;cursor:pointer}
+canvas:focus-visible,button:focus-visible{outline:4px solid #ffd166;outline-offset:3px}
+footer{background:#fff8e7;padding:14px 28px 18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.chip{border-radius:16px;padding:9px 14px;font-weight:800;font-size:16px;color:#ffffff}
+.chip small{display:block;font-size:11px;letter-spacing:.08em;text-transform:uppercase;opacity:.9}
+#chipPlayer{background:#0e9594}#chipAi{background:#e94f6d}#chipFree{background:#8a6d3b}#chipLevel{background:#118ab2}
+#statusMsg{flex:1 1 260px;margin:0;font-size:17px;font-weight:700;color:#073b4c}
+button{border:0;border-radius:999px;padding:13px 22px;font:inherit;font-weight:900;font-size:16px;cursor:pointer;background:#073b4c;color:#fff8e7;box-shadow:0 4px 0 #04222c}
+button:hover{background:#0b556e}
+#btnRestart{background:#ffd166;color:#5b3a00;box-shadow:0 4px 0 #c98f1b}
+@media (max-width:640px){h1{font-size:32px}header,main,footer{padding-left:16px;padding-right:16px}}
+@media (prefers-reduced-motion: reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Dono do <span>Quarteirão</span></h1>
+    <p>Pega geral, parceiro: clica num quarteirão teu (verde-água) e depois num vizinho pra mandar metade da galera. A galera cresce sozinha — quem fechar <strong>36 dos 48</strong> leva o bairro. Setas + Enter também jogam.</p>
+  </div>
+  <div class="badge">meta: 36 quarteirões</div>
+</header>
+<main>
+  <canvas id="board" width="1120" height="560" tabindex="0" role="img" aria-label="Grade de 8 por 6 quarteirões. Você é verde-água à esquerda, o rival é coral à direita. Clique num quarteirão seu e depois num vizinho para atacar."></canvas>
+</main>
+<footer>
+  <div class="chip" id="chipPlayer"><small>Você</small><span id="scorePlayer">3</span> quarteirões</div>
+  <div class="chip" id="chipAi"><small>Rival</small><span id="scoreAi">3</span> quarteirões</div>
+  <div class="chip" id="chipFree"><small>Livres</small><span id="scoreFree">42</span></div>
+  <div class="chip" id="chipLevel"><small>Ritmo do rival</small><span id="levelLabel">nível 1</span></div>
+  <p id="statusMsg" aria-live="polite">Escolhe um quarteirão teu pra começar, vai.</p>
+  <button id="btnPause" type="button">Pausar</button>
+  <button id="btnRestart" type="button">Reiniciar</button>
+</footer>
+<script>
+"use strict";
+const COLS = 8, ROWS = 6, GOAL = 36, CAP = 14;
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+const scorePlayer = document.getElementById("scorePlayer");
+const scoreAi = document.getElementById("scoreAi");
+const scoreFree = document.getElementById("scoreFree");
+const levelLabel = document.getElementById("levelLabel");
+const statusMsg = document.getElementById("statusMsg");
+const btnPause = document.getElementById("btnPause");
+const btnRestart = document.getElementById("btnRestart");
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const TERRAINS = ["praia", "morro", "rua"];
+let cells = [], selected = -1, cursor = 17, playing = true, paused = false, winner = "";
+let elapsed = 0, aiTimer = 0, growthTimer = 0, lastTs = 0, flash = -1, flashUntil = 0;
+
+function idx(x, y) { return y * COLS + x; }
+function neighbors(i) {
+  const x = i % COLS, y = Math.floor(i / COLS), out = [];
+  if (x > 0) out.push(idx(x - 1, y));
+  if (x < COLS - 1) out.push(idx(x + 1, y));
+  if (y > 0) out.push(idx(x, y - 1));
+  if (y < ROWS - 1) out.push(idx(x, y + 1));
+  return out;
+}
+function setMessage(text) { statusMsg.textContent = text; }
+function countTerritory(owner) { return cells.filter(c => c.owner === owner).length; }
+function updateHud() {
+  scorePlayer.textContent = countTerritory(1);
+  scoreAi.textContent = countTerritory(2);
+  scoreFree.textContent = countTerritory(0);
+  levelLabel.textContent = "nível " + (1 + Math.floor(elapsed / 45000));
+}
+function resetGame() {
+  cells = [];
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    cells.push({ owner: 0, troops: 1 + ((x * 7 + y * 13) % 4), terrain: TERRAINS[(x + y * 2) % 3] });
+  }
+  cells[idx(0, 2)] = { owner: 1, troops: 7, terrain: "rua" };
+  cells[idx(0, 3)] = { owner: 1, troops: 6, terrain: "praia" };
+  cells[idx(1, 3)] = { owner: 1, troops: 5, terrain: "morro" };
+  cells[idx(7, 2)] = { owner: 2, troops: 7, terrain: "rua" };
+  cells[idx(7, 3)] = { owner: 2, troops: 6, terrain: "praia" };
+  cells[idx(6, 2)] = { owner: 2, troops: 5, terrain: "morro" };
+  selected = -1; cursor = idx(0, 2); playing = true; paused = false; winner = "";
+  elapsed = 0; aiTimer = 0; growthTimer = 0; flash = -1;
+  btnPause.textContent = "Pausar";
+  setMessage("Escolhe um quarteirão teu pra começar, vai.");
+  updateHud();
+}
+function checkEnd() {
+  const mine = countTerritory(1), theirs = countTerritory(2);
+  if (mine >= GOAL || theirs === 0) winner = "voce";
+  else if (theirs >= GOAL || mine === 0) winner = "rival";
+  if (winner) {
+    playing = false; selected = -1;
+    setMessage(winner === "voce" ? "É teu, parceiro! O bairro inteiro te conhece. Reinicia pra defender o título." : "O rival fechou o bairro dessa vez. Reinicia e pega de volta, sem moleza.");
+  }
+  updateHud();
+}
+function tryMove(from, to) {
+  const a = cells[from], b = cells[to];
+  if (a.troops < 2) { setMessage("Aí só tem um, parceiro. Espera crescer ou escolhe outro."); return false; }
+  const sent = Math.floor(a.troops / 2);
+  a.troops -= sent; flash = to; flashUntil = performance.now() + 450;
+  if (b.owner === a.owner) {
+    b.troops = Math.min(CAP, b.troops + sent);
+    if (a.owner === 1) setMessage("Reforço chegou: " + sent + " foram pro quarteirão vizinho.");
+  } else if (sent > b.troops) {
+    const wasRival = b.owner === 2;
+    b.owner = a.owner; b.troops = sent - b.troops;
+    if (a.owner === 1) setMessage(wasRival ? "Tomou do rival, bonito! Sobraram " + b.troops + " segurando o ponto." : "Quarteirão teu! Sobraram " + b.troops + " segurando o ponto.");
+    else setMessage("O rival tomou um quarteirão. Não deixa barato, não.");
+  } else if (sent === b.troops) {
+    b.owner = 0; b.troops = 1;
+    if (a.owner === 1) setMessage("Empate feio: o quarteirão ficou livre com 1. Volta com mais gente.");
+  } else {
+    b.troops -= sent;
+    if (a.owner === 1) setMessage("Não deu: faltou gente e o vizinho ficou com " + b.troops + ".");
+  }
+  checkEnd();
+  return true;
+}
+function aiTurn() {
+  let best = null, bestScore = -999;
+  cells.forEach((cell, i) => {
+    if (cell.owner !== 2 || cell.troops < 3) return;
+    neighbors(i).forEach(j => {
+      const target = cells[j];
+      if (target.owner === 2) return;
+      const sent = Math.floor(cell.troops / 2);
+      let score = sent - target.troops + Math.random() * 2;
+      if (target.owner === 1) score += 2.5;
+      if (score > bestScore) { bestScore = score; best = { from: i, to: j }; }
+    });
+  });
+  if (best) tryMove(best.from, best.to);
+}
+function handlePick(i) {
+  if (!playing || paused) return;
+  cursor = i;
+  if (selected === -1) {
+    if (cells[i].owner === 1) { selected = i; setMessage("Selecionado com " + cells[i].troops + ". Agora clica num vizinho pra mandar " + Math.floor(cells[i].troops / 2) + "."); }
+    else setMessage(cells[i].owner === 2 ? "Esse é do rival. Primeiro escolhe um teu, verde-água." : "Esse tá livre. Primeiro escolhe um teu pra atacar a partir dele.");
+    return;
+  }
+  if (i === selected) { selected = -1; setMessage("Seleção cancelada. Escolhe outro quarteirão teu."); return; }
+  if (neighbors(selected).includes(i)) {
+    const from = selected; selected = -1;
+    if (tryMove(from, i) && playing && cells[i].owner === 1) selected = i;
+  } else if (cells[i].owner === 1) {
+    selected = i; setMessage("Trocou a seleção: esse tem " + cells[i].troops + ". Clica num vizinho dele.");
+  } else setMessage("Longe demais, parceiro. Só dá pra ir pro quarteirão colado no selecionado.");
+}
+function cellFromEvent(event) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) * canvas.width / rect.width;
+  const y = (event.clientY - rect.top) * canvas.height / rect.height;
+  const gx = Math.floor(x / (canvas.width / COLS)), gy = Math.floor(y / (canvas.height / ROWS));
+  if (gx < 0 || gx >= COLS || gy < 0 || gy >= ROWS) return -1;
+  return idx(gx, gy);
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function drawIcon(terrain, x, y, ink) {
+  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineWidth = 3; ctx.lineCap = "round";
+  if (terrain === "praia") {
+    ctx.beginPath(); ctx.arc(x + 10, y + 8, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x, y + 20); ctx.quadraticCurveTo(x + 7, y + 13, x + 14, y + 20);
+    ctx.quadraticCurveTo(x + 21, y + 27, x + 28, y + 20); ctx.stroke();
+  } else if (terrain === "morro") {
+    ctx.beginPath(); ctx.moveTo(x, y + 24); ctx.quadraticCurveTo(x + 14, y - 2, x + 28, y + 24); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ffd166"; ctx.beginPath(); ctx.arc(x + 21, y + 5, 4, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.moveTo(x + 2, y + 13); ctx.lineTo(x + 14, y + 3); ctx.lineTo(x + 26, y + 13); ctx.closePath(); ctx.fill();
+    ctx.fillRect(x + 6, y + 13, 16, 11);
+    ctx.fillStyle = "#fff8e7"; ctx.fillRect(x + 12, y + 17, 5, 7);
+  }
+}
+function drawCell(cell, gx, gy, w, h, now) {
+  const x = gx * w + 6, y = gy * h + 6, cw = w - 12, ch = h - 12, i = idx(gx, gy);
+  const fill = cell.owner === 1 ? "#0e9594" : cell.owner === 2 ? "#e94f6d" : cell.terrain === "morro" ? "#b7d99a" : cell.terrain === "praia" ? "#ffe3a3" : "#f6d7b0";
+  const ink = cell.owner === 0 ? "#7a5a21" : "#ffffff";
+  ctx.fillStyle = "#d9bd7a"; roundRect(x, y + 4, cw, ch, 20); ctx.fill();
+  ctx.fillStyle = fill; roundRect(x, y, cw, ch, 20); ctx.fill();
+  if (i === flash && now < flashUntil) { ctx.strokeStyle = "#ffd166"; ctx.lineWidth = 6; roundRect(x + 3, y + 3, cw - 6, ch - 6, 17); ctx.stroke(); }
+  drawIcon(cell.terrain, x + 12, y + 10, ink);
+  ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "900 40px system-ui, sans-serif";
+  ctx.fillText(String(cell.troops), x + cw / 2 + 14, y + ch / 2 + 2);
+  ctx.font = "800 13px system-ui, sans-serif";
+  ctx.fillText(cell.owner === 1 ? "VOCÊ" : cell.owner === 2 ? "RIVAL" : cell.terrain.toUpperCase(), x + cw / 2, y + ch - 15);
+  if (selected !== -1 && neighbors(selected).includes(i)) {
+    ctx.fillStyle = "#073b4c"; ctx.beginPath(); ctx.arc(x + cw - 16, y + 16, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffd166"; ctx.font = "900 13px system-ui, sans-serif"; ctx.fillText("›", x + cw - 16, y + 16);
+  }
+  if (i === selected) {
+    const pulse = reducedMotion ? 0 : Math.sin(now / 180) * 2;
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 6; roundRect(x + 3 - pulse, y + 3 - pulse, cw - 6 + pulse * 2, ch - 6 + pulse * 2, 18); ctx.stroke();
+    ctx.strokeStyle = "#073b4c"; ctx.lineWidth = 2; roundRect(x + 8, y + 8, cw - 16, ch - 16, 14); ctx.stroke();
+  }
+  if (i === cursor && document.activeElement === canvas) {
+    ctx.strokeStyle = "#073b4c"; ctx.lineWidth = 3; ctx.setLineDash([8, 6]);
+    roundRect(x + 2, y + 2, cw - 4, ch - 4, 19); ctx.stroke(); ctx.setLineDash([]);
+  }
+}
+function drawBoard(now) {
+  ctx.fillStyle = "#f7ead0"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#e8cf96"; ctx.lineWidth = 10;
+  for (let k = -2; k < 16; k++) {
+    ctx.beginPath();
+    for (let px = 0; px <= canvas.width; px += 28) {
+      const py = k * 56 + Math.sin(px / 70) * 12;
+      if (px === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
+  const w = canvas.width / COLS, h = canvas.height / ROWS;
+  cells.forEach((cell, i) => drawCell(cell, i % COLS, Math.floor(i / COLS), w, h, now));
+  if (!playing) {
+    ctx.fillStyle = winner === "voce" ? "#0e9594" : "#e94f6d";
+    roundRect(canvas.width / 2 - 260, canvas.height / 2 - 58, 520, 116, 28); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = "900 40px system-ui, sans-serif";
+    ctx.fillText(winner === "voce" ? "O bairro é teu!" : "O rival levou essa", canvas.width / 2, canvas.height / 2 - 16);
+    ctx.font = "700 19px system-ui, sans-serif";
+    ctx.fillText("Clica em Reiniciar pra outra partida", canvas.width / 2, canvas.height / 2 + 28);
+  }
+}
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (document.hidden) { lastTs = ts; return; }
+  const dt = Math.min(100, lastTs ? ts - lastTs : 16);
+  lastTs = ts;
+  if (playing && !paused) {
+    elapsed += dt; aiTimer += dt; growthTimer += dt;
+    if (growthTimer >= 1600) {
+      growthTimer = 0;
+      cells.forEach(c => { if (c.owner !== 0) c.troops = Math.min(CAP, c.troops + 1); });
+      updateHud();
+    }
+    const aiInterval = Math.max(1150, 2150 - Math.floor(elapsed / 45000) * 250);
+    if (aiTimer >= aiInterval) { aiTimer = 0; aiTurn(); }
+  }
+  drawBoard(ts);
+}
+canvas.addEventListener("pointerdown", event => { const i = cellFromEvent(event); if (i >= 0) handlePick(i); });
+canvas.addEventListener("keydown", event => {
+  const x = cursor % COLS, y = Math.floor(cursor / COLS);
+  if (event.key === "ArrowLeft") cursor = idx(Math.max(0, x - 1), y);
+  else if (event.key === "ArrowRight") cursor = idx(Math.min(COLS - 1, x + 1), y);
+  else if (event.key === "ArrowUp") cursor = idx(x, Math.max(0, y - 1));
+  else if (event.key === "ArrowDown") cursor = idx(x, Math.min(ROWS - 1, y + 1));
+  else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); handlePick(cursor); return; }
+  else if (event.key === "r" || event.key === "R") { resetGame(); return; }
+  else return;
+  event.preventDefault();
+});
+btnRestart.addEventListener("click", resetGame);
+btnPause.addEventListener("click", () => {
+  if (!playing) return;
+  paused = !paused;
+  btnPause.textContent = paused ? "Continuar" : "Pausar";
+  setMessage(paused ? "Pausado. Respira, toma um mate e volta." : "Valendo de novo, parceiro.");
+});
+document.addEventListener("visibilitychange", () => { lastTs = 0; });
+window.addEventListener("resize", () => drawBoard(performance.now()));
+resetGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

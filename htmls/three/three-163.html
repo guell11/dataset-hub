@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fonte da Praça</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#e7f0e9;color:#21382e}
+  header{background:#21382e;color:#f5fff8;padding:12px 18px;display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;justify-content:space-between}
+  h1{font-size:20px;margin:0}   header p{margin:0;font-size:14px;color:#cfe6d6}
+  main{max-width:1040px;margin:0 auto;padding:14px}
+  canvas{display:block;width:100%;aspect-ratio:16/10;background:#bfe3f2;border:3px solid #21382e;border-radius:14px;touch-action:none;cursor:grab}
+    footer{max-width:1040px;margin:0 auto;padding:0 14px 18px}
+  #status{background:#ffffff;border:2px solid #21382e;border-radius:10px;padding:10px 14px;font-size:16px;min-height:46px}
+  .controles{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+  button{font:inherit;font-weight:700;font-size:15px;padding:12px 16px;border-radius:10px;border:2px solid #21382e;background:#ffd166;color:#21382e;cursor:pointer}
+  button[aria-pressed="true"]{background:#7fc8a9}
+  button:focus-visible{outline:3px solid #0b6e99;outline-offset:2px} .ajuda{font-size:14px;line-height:1.5;margin:12px 2px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>Fonte da Praça</h1>
+  <p>Arraste para orbitar</p>
+</header>
+<main>
+  <canvas id="cena" width="960" height="600" aria-label="Cena 3D de uma praça calma: fonte com jatos de água no centro, pombos no chão e voando, prédios coloridos ao fundo"></canvas>
+</main>
+<footer>
+  <div id="status" role="status">A fonte jorra e os pombos passeiam pela praça.</div>
+  <div class="controles">
+  <button id="btn-alimentar" type="button">Jogar milho</button>
+  <button id="btn-jato" type="button" aria-pressed="true">Jato forte</button>
+  <button id="btn-girar" type="button" aria-pressed="false">Girar câmera</button>
+  </div>
+  <p class="ajuda">Arraste ou use A/D para orbitar; jogue milho.</p>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", {antialias:true, alpha:false});
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let anguloCamera = 0.38, inclinacaoCamera = 0.34, distanciaCamera = 29, girarTecla = 0;
+let girandoAuto = false, jatoForte = true, alimentando = 0, ultimoTempo = 0;
+const predios = [
+  {x:-12.4, z:-11.5, largura:5.2, altura:8.2, profundidade:4, cor:[.91,0.62,0.47]},
+  {x:-6.3,  z:-12.2, largura:5.6, altura:10.4, profundidade:4, cor:[.96,0.85,0.62]},
+  {x:0,     z:-12.8, largura:6.0, altura:9.0, profundidade:4, cor:[.62,0.76,0.66]},
+  {x:6.3,   z:-12.2, largura:5.6, altura:11.2, profundidade:4, cor:[.58,0.71,0.85]},
+  {x:12.4,  z:-11.5, largura:5.2, altura:7.6, profundidade:4, cor:[.90,0.68,0.72]}
+];
+const pombos = [];
+for (let i=0;i<7;i++){
+  const a = i/7*Math.PI*2 + 0.4;
+  pombos.push({x:Math.cos(a)*5.6, z:Math.sin(a)*4.6+0.6, angulo:-a+1.2, fase:i*1.37, voando:false, altura:0});
+}
+for (let i=0;i<3;i++){
+  pombos.push({x:0, z:0, angulo:i*2.1, fase:i*2.3, voando:true, altura:5.4+i*0.7});
+}
+const ambiente = [];
+for (let i=0;i<90;i++) ambiente.push({x:(Math.random()-0.5)*26, y:0.6+Math.random()*6.5, z:(Math.random()-0.5)*18, fase:Math.random()*6.28});
+const particulas = [];
+for (let i=0;i<520;i++) particulas.push({x:0,y:0,z:0,vx:0,vy:0,vz:0,tipo:i%3});
+function compilarShader(tipo, fonte){
+  const shader = gl.createShader(tipo);
+  gl.shaderSource(shader, fonte); gl.compileShader(shader);
+  return shader;
+}
+function criarPrograma(fonteVertice, fonteFragmento){
+  const programa = gl.createProgram();
+  gl.attachShader(programa, compilarShader(gl.VERTEX_SHADER, fonteVertice));
+  gl.attachShader(programa, compilarShader(gl.FRAGMENT_SHADER, fonteFragmento));
+  gl.linkProgram(programa);
+  return programa;
+}
+const programa = criarPrograma(
+  "precision mediump float; attribute vec3 posicao; attribute vec3 normal;" +
+  "uniform mat4 uMvp; uniform mat4 uModelo; uniform float uTempo; uniform float uMaterial;" +
+  "varying vec3 vNormal; varying float vDist; varying vec3 vMundo;" +
+  "void main(){ vec3 pos = posicao;" +
+  " if(uMaterial>3.5) pos.x += sin(uTempo*2.3+pos.x*1.7+pos.z*2.1)*0.14*max(pos.y,0.0);" +
+  " vec4 mundo = uModelo * vec4(pos,1.0); vMundo = mundo.xyz;" +
+  " vec4 p = uMvp * vec4(pos,1.0); gl_Position = p;" +
+  " vNormal = mat3(uModelo) * normal; vDist = p.w; }",
+  "precision mediump float;" +
+  "uniform vec3 uCor; uniform float uAlpha; uniform float uTempo;" +
+  "uniform float uMaterial; uniform vec3 uCamera;" +
+  "varying vec3 vNormal; varying float vDist; varying vec3 vMundo;" +
+  "vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0); }" +
+  "void main(){ vec3 n = normalize(vNormal); vec3 cor;" +
+  " if(uMaterial>1.5 && uMaterial<2.5){" +
+  "   float t = smoothstep(-2.0,22.0,vMundo.y);" +
+  "   cor = mix(vec3(1.02,0.82,0.62), vec3(0.42,0.68,0.92), t);" +
+  "   float sol = exp(-length(vMundo.xy-vec2(-12.5,12.6))*0.16);" +
+  "   cor += vec3(1.0,0.72,0.38)*sol*0.85;" +
+  " } else if(uMaterial>0.5 && uMaterial<1.5){" +
+  "   vec3 vista = normalize(uCamera-vMundo);" +
+  "   float fresnel = pow(1.0-max(dot(vista,vec3(0.0,1.0,0.0)),0.0),2.0);" +
+  "   float onda = sin(vMundo.x*7.0+uTempo*2.4)*sin(vMundo.z*6.0-uTempo*1.9);" +
+  "   cor = mix(vec3(0.08,0.38,0.58), vec3(0.72,0.88,0.98),.25+0.65*fresnel);" +
+  "   cor += vec3(1.0,0.85,0.60)*smoothstep(0.75,1.0,onda)*0.22;" +
+  " } else {" +
+  "   vec3 base = uCor;" +
+  "   if(uMaterial>2.5 && uMaterial<3.5){" +
+  "     vec3 grama=vec3(0.26,0.52,0.30), rocha=vec3(0.55,0.52,0.50), topo=vec3(0.92,0.88,0.80);" +
+  "     base = mix(grama, rocha, smoothstep(0.82,0.55,n.y));" +
+  "     base = mix(base, topo, smoothstep(8.5,12.5,vMundo.y)*smoothstep(0.55,0.85,n.y));" +
+  "   }" +
+  "   if(uMaterial>3.5) base *= 0.82+0.36*fract(sin(vMundo.x*39.0+vMundo.z*57.0)*43758.5);" +
+  "   vec3 solDir = normalize(vec3(-0.68,0.36,0.46));" +
+  "   float difusa = max(dot(n,solDir),0.0);" +
+  "   vec3 ambiente = mix(vec3(0.42,0.36,0.28), vec3(0.55,0.68,0.85), n.y*0.5+0.5);" +
+  "   cor = base*(ambiente*0.55 + vec3(1.10,0.80,0.52)*difusa*1.15);" +
+  " }" +
+  " float nevoa = 1.0-exp(-max(vDist-24.0,0.0)*0.008);" +
+  " cor = mix(cor, vec3(0.86,0.82,0.74), nevoa*0.45);" +
+  " cor = aces(cor*1.04);" +
+  " gl_FragColor = vec4(pow(cor,vec3(0.94)),uAlpha); }"
+);
+const programaPontos = criarPrograma(
+  "attribute vec3 posicao; uniform mat4 uMvp; uniform float uTamanho;" +
+  "void main(){ vec4 p = uMvp * vec4(posicao,1.0); gl_Position = p;" +
+  " gl_PointSize = uTamanho / max(p.w,1.0); }",
+  "precision mediump float; uniform vec3 uCor;" +
+  "void main(){ vec2 d = gl_PointCoord - vec2(0.5);" +
+  " float r2 = dot(d,d); if(r2 > 0.25) discard;" +
+  " float brilho = 1.0 - r2*1.6;" +
+  " gl_FragColor = vec4(uCor*brilho,.92); }"
+);
+const locPosicao = gl.getAttribLocation(programa, "posicao");
+const locNormal = gl.getAttribLocation(programa, "normal");
+const locMvp = gl.getUniformLocation(programa, "uMvp");
+const locModelo = gl.getUniformLocation(programa, "uModelo");
+const locCor = gl.getUniformLocation(programa, "uCor");
+const locAlpha = gl.getUniformLocation(programa, "uAlpha");
+const locTempo = gl.getUniformLocation(programa, "uTempo");
+const locMaterial = gl.getUniformLocation(programa, "uMaterial");
+const locCamera = gl.getUniformLocation(programa, "uCamera");
+let tempoAtual = 0;
+function criarGeometria(posicoes, normais){
+  const geo = {quantidade:posicoes.length/3};
+  geo.bufferPosicao = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, geo.bufferPosicao);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posicoes), gl.STATIC_DRAW);
+  geo.bufferNormal = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, geo.bufferNormal);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normais), gl.STATIC_DRAW);
+  return geo;
+}
+function caixaGeo(){
+  const faces = [
+  [[0,0,1],[-.5,-.5,.5],[.5,-.5,.5],[.5,.5,.5],[-.5,.5,.5]],
+  [[0,0,-1],[.5,-.5,-.5],[-.5,-.5,-.5],[-.5,.5,-.5],[.5,.5,-.5]],
+  [[1,0,0],[.5,-.5,.5],[.5,-.5,-.5],[.5,.5,-.5],[.5,.5,.5]],
+  [[-1,0,0],[-.5,-.5,-.5],[-.5,-.5,.5],[-.5,.5,.5],[-.5,.5,-.5]],
+  [[0,1,0],[-.5,.5,.5],[.5,.5,.5],[.5,.5,-.5],[-.5,.5,-.5]],
+  [[0,-1,0],[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5]]
+  ];
+  const pos=[], nor=[];
+  for (const f of faces){
+  for (const idx of [1,2,3,1,3,4]){ pos.push(...f[idx]); nor.push(...f[0]); }
+  }
+  return criarGeometria(pos, nor);
+}
+function cilindroGeo(){
+  const pos=[], nor=[], seg=24;
+  for (let i=0;i<seg;i++){
+  const a=i/seg*Math.PI*2, b=(i+1)/seg*Math.PI*2;
+  const ca=Math.cos(a), sa=Math.sin(a), cb=Math.cos(b), sb=Math.sin(b);
+  pos.push(ca*.5,-.5,sa*.5, cb*.5,-.5,sb*.5, cb*.5,.5,sb*.5);
+  pos.push(ca*.5,-.5,sa*.5, cb*.5,.5,sb*.5, ca*.5,.5,sa*.5);
+  nor.push(ca,0,sa, cb,0,sb, cb,0,sb, ca,0,sa, cb,0,sb, ca,0,sa);
+  pos.push(0,.5,0, ca*.5,.5,sa*.5, cb*.5,.5,sb*.5);
+  nor.push(0,1,0, 0,1,0, 0,1,0);
+  pos.push(0,-.5,0, cb*.5,-.5,sb*.5, ca*.5,-.5,sa*.5);
+  nor.push(0,-1,0, 0,-1,0, 0,-1,0);
+  }
+  return criarGeometria(pos, nor);
+}
+function esferaGeo(){
+  const pos=[], nor=[], lat=12, lon=18;
+  function ponto(i,j){
+  const t=i/lat*Math.PI, p=j/lon*Math.PI*2;
+  return [Math.sin(t)*Math.cos(p)*.5, Math.cos(t)*.5, Math.sin(t)*Math.sin(p)*.5];
+  }
+  for (let i=0;i<lat;i++) for (let j=0;j<lon;j++){
+  const a=ponto(i,j), b=ponto(i,j+1), c=ponto(i+1,j+1), d=ponto(i+1,j);
+  for (const v of [a,d,c,a,c,b]){ pos.push(...v); nor.push(v[0]*2,v[1]*2,v[2]*2); }
+  }
+  return criarGeometria(pos, nor);
+}
+function coneGeo(){
+  const pos=[], nor=[], seg=16;
+  for (let i=0;i<seg;i++){
+  const a=i/seg*Math.PI*2, b=(i+1)/seg*Math.PI*2;
+  pos.push(Math.cos(a)*.5,-.5,Math.sin(a)*.5, Math.cos(b)*.5,-.5,Math.sin(b)*.5, 0,.5,0);
+  nor.push(Math.cos(a),0.5,Math.sin(a), Math.cos(b),0.5,Math.sin(b), 0,1,0);
+  pos.push(0,-.5,0, Math.cos(b)*.5,-.5,Math.sin(b)*.5, Math.cos(a)*.5,-.5,Math.sin(a)*.5);
+  nor.push(0,-1,0, 0,-1,0, 0,-1,0);
+  }
+  return criarGeometria(pos, nor);
+}
+function discoGeo(){
+  const pos=[], nor=[], seg=36;
+  for (let i=0;i<seg;i++){
+  const a=i/seg*Math.PI*2, b=(i+1)/seg*Math.PI*2;
+  pos.push(0,0,0, Math.cos(b)*.5,0,Math.sin(b)*.5, Math.cos(a)*.5,0,Math.sin(a)*.5);
+  nor.push(0,1,0, 0,1,0, 0,1,0);
+  }
+  return criarGeometria(pos, nor);
+}
+function hash2(x,z){ const v=Math.sin(x*127.1+z*311.7)*43758.5453; return v-Math.floor(v); }
+function ruido(x,z){
+  const xi=Math.floor(x), zi=Math.floor(z), xf=x-xi, zf=z-zi;
+  const u=xf*xf*(3-2*xf), v=zf*zf*(3-2*zf);
+  return hash2(xi,zi)*(1-u)*(1-v)+hash2(xi+1,zi)*u*(1-v)+hash2(xi,zi+1)*(1-u)*v+hash2(xi+1,zi+1)*u*v;
+}
+function fbm(x,z){ let soma=0, amp=0.55, f=1;
+  for(let i=0;i<5;i++){ soma+=amp*ruido(x*f,z*f); amp*=0.5; f*=2.1; } return soma; }
+function alturaTerreno(x,z){
+  const fundo=Math.max(0,Math.min(1,(-z-13)/15));
+  const lado=Math.max(0,Math.min(1,(Math.abs(x)-15)/14));
+  const crista=Math.pow(fbm(x*0.07+9,z*0.07),1.6)*8.5;
+  const frente=Math.max(0,Math.min(1,(-z-10)/8));
+  return fundo*fundo*(2.2+crista)+lado*lado*frente*(1.5+fbm(x*0.1,z*0.1+4)*5)-0.25;
+}
+function terrenoGeo(){
+  const pos=[], nor=[], nx=52, nz=20;
+  function ponto(i,j){ const x=-36+i/nx*72, z=-31+j/nz*19; return [x,alturaTerreno(x,z),z]; }
+  for(let i=0;i<nx;i++) for(let j=0;j<nz;j++){
+  const a=ponto(i,j), b=ponto(i+1,j), c=ponto(i+1,j+1), d=ponto(i,j+1);
+  for(const v of [a,c,b,a,d,c]){
+  pos.push(...v);
+  const e=0.6, hx=alturaTerreno(v[0]+e,v[2])-alturaTerreno(v[0]-e,v[2]);
+  const hz=alturaTerreno(v[0],v[2]+e)-alturaTerreno(v[0],v[2]-e);
+  const inv=1/Math.hypot(hx,2*e,hz); nor.push(-hx*inv,2*e*inv,-hz*inv);
+  }
+  }
+  return criarGeometria(pos,nor);
+}
+function gramaGeo(){
+  const pos=[], nor=[];
+  for(let i=0;i<750;i++){
+  const r1=hash2(i,3), r2=hash2(i,7), r3=hash2(i,11);
+  let x,z;
+  if(i%3===0){ x=(r1-0.5)*30; z=10.2+r2*2.6; if(Math.abs(x)<2.2) x+=4.5; }
+  else { x=(i%2?1:-1)*(13.8+r1*3.4); z=-7+r2*16; }
+  const h=0.22+r3*0.18, lean=(r2-0.5)*0.22, w=0.055;
+  pos.push(x-w,0.02,z, x+w,0.02,z, x+lean,h,z);
+  nor.push(0,1,0, 0,1,0, 0,1,0);
+  }
+  return criarGeometria(pos,nor);
+}
+const geoCaixa = caixaGeo(), geoCilindro = cilindroGeo(), geoEsfera = esferaGeo();
+const geoTerreno = terrenoGeo(), geoGrama = gramaGeo();
+const geoCone = coneGeo(), geoDisco = discoGeo();
+function identidade(){ return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a,b){
+  const r = new Array(16).fill(0);
+  for (let c=0;c<4;c++) for (let l=0;l<4;l++)
+  for (let k=0;k<4;k++) r[c*4+l] += a[k*4+l]*b[c*4+k];
+  return r;
+}
+function transladar(x,y,z){ const m=identidade(); m[12]=x; m[13]=y; m[14]=z; return m; }
+function escalar(x,y,z){ const m=identidade(); m[0]=x; m[5]=y; m[10]=z; return m; }
+function rotacionarX(a){ const m=identidade(), c=Math.cos(a), s=Math.sin(a);
+  m[5]=c; m[6]=s; m[9]=-s; m[10]=c; return m; }
+function rotacionarY(a){ const m=identidade(), c=Math.cos(a), s=Math.sin(a);
+  m[0]=c; m[2]=-s; m[8]=s; m[10]=c; return m; }
+function rotacionarZ(a){ const m=identidade(), c=Math.cos(a), s=Math.sin(a);
+  m[0]=c; m[1]=s; m[4]=-s; m[5]=c; return m; }
+function matrizModelo(x,y,z,rx,ry,rz,sx,sy,sz){
+  let m = transladar(x,y,z);
+  m = multiplicar(m, rotacionarY(ry||0));
+  m = multiplicar(m, rotacionarX(rx||0));
+  m = multiplicar(m, rotacionarZ(rz||0));
+  return multiplicar(m, escalar(sx,sy,sz));
+}
+function matrizPerspectiva(fov, aspecto, perto, longe){
+  const f = 1/Math.tan(fov/2), m = new Array(16).fill(0);
+  m[0]=f/aspecto; m[5]=f; m[10]=(longe+perto)/(perto-longe); m[11]=-1;
+  m[14]=2*longe*perto/(perto-longe);
+  return m;
+}
+function matrizCamera(){
+  let m = transladar(0,0,-distanciaCamera);
+  m = multiplicar(m, rotacionarX(inclinacaoCamera));
+  m = multiplicar(m, rotacionarY(anguloCamera));
+  return multiplicar(m, transladar(0,-1.9,0));
+}
+let matrizVista = identidade(), matrizProjecao = identidade();
+function desenhar(geo, cor, x,y,z, rx,ry,rz, sx,sy,sz, alpha, material){
+  const modelo = matrizModelo(x,y,z,rx,ry,rz,sx,sy,sz);
+  const mvp = multiplicar(matrizProjecao, multiplicar(matrizVista, modelo));
+  gl.uniformMatrix4fv(locMvp, false, mvp);
+  gl.uniformMatrix4fv(locModelo, false, modelo);
+  gl.uniform3fv(locCor, cor);
+  gl.uniform1f(locAlpha, alpha === undefined ? 1 : alpha);
+  gl.uniform1f(locMaterial, material || 0);
+  gl.uniform1f(locTempo, reduzMovimento ? 0 : tempoAtual);
+  gl.uniform3fv(locCamera, [-Math.sin(anguloCamera)*Math.cos(inclinacaoCamera)*distanciaCamera,
+  1.9+Math.sin(inclinacaoCamera)*distanciaCamera,
+  Math.cos(anguloCamera)*Math.cos(inclinacaoCamera)*distanciaCamera]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, geo.bufferPosicao);
+  gl.enableVertexAttribArray(locPosicao);
+  gl.vertexAttribPointer(locPosicao, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, geo.bufferNormal);
+  gl.enableVertexAttribArray(locNormal);
+  gl.vertexAttribPointer(locNormal, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, geo.quantidade);
+}
+function desenharPredio(p){
+  desenhar(geoCaixa, [.32,0.36,0.30], p.x+1.6,0.045,p.z+p.profundidade/2+1.5, 0,0.35,0, p.largura+2.4,0.05,3.2,.30);
+  desenhar(geoCaixa, p.cor, p.x,p.altura/2,p.z, 0,0,0, p.largura,p.altura,p.profundidade);
+  desenhar(geoCaixa, [.42,0.30,0.26], p.x,p.altura+0.22,p.z, 0,0,0, p.largura+0.5,0.45,p.profundidade+0.5);
+  const frente = p.z + p.profundidade/2 + 0.04;
+  const andares = Math.floor(p.altura/2.1);
+  for (let andar=0; andar<andares; andar++){
+  for (let col=-1; col<=1; col++){
+  const acesa = (andar+col+Math.round(p.x)) % 4 === 0;
+  const wx=p.x+col*p.largura/3.4, wy=1.9+andar*2.05;
+  desenhar(geoCaixa, [.98,0.96,0.90], wx,wy,frente, 0,0,0, 1.02,1.32,0.07);
+  desenhar(geoCaixa, acesa ? [1.0,0.85,0.45] : [.20,0.32,0.42], wx,wy,frente+0.04, 0,0,0,.85,1.15,0.08);
+  desenhar(geoCaixa, [.98,0.96,0.90], wx,wy,frente+0.09, 0,0,0,.07,1.15,0.04);
+  desenhar(geoCaixa, [.90,0.87,0.80], wx,wy-0.72,frente+0.08, 0,0,0, 1.15,0.12,0.18);
+  }
+  }
+  desenhar(geoCaixa, [.55,0.47,0.40], p.x,0.28,frente-0.02, 0,0,0, p.largura+0.15,0.56,0.10);
+  desenhar(geoCaixa, [.98,0.96,0.90], p.x,p.altura-0.18,frente-0.02, 0,0,0, p.largura+0.2,0.28,0.12);
+  desenhar(geoCaixa, [.62,0.36,0.28], p.x+p.largura*0.28,p.altura+0.85,p.z, 0,0,0,.55,0.9,0.55);
+  for (let andar=1; andar<andares; andar+=2){
+  desenhar(geoCaixa, [.92,0.89,0.82], p.x,1.28+andar*2.05,frente+0.34, 0,0,0, 1.7,0.14,0.72);
+  desenhar(geoCaixa, [.25,0.30,0.32], p.x,1.68+andar*2.05,frente+0.66, 0,0,0, 1.7,0.08,0.07);
+  for (let bala=-3;bala<=3;bala++)
+  desenhar(geoCaixa, [.25,0.30,0.32], p.x+bala*0.24,1.48+andar*2.05,frente+0.66, 0,0,0,.05,0.42,0.05);
+  }
+  desenhar(geoCaixa, [.78,0.30,0.28], p.x,1.92,frente+0.42,.42,0,0, 1.9,0.10,0.95);
+  desenhar(geoCaixa, [.30,0.22,0.18], p.x,0.85,frente, 0,0,0, 1.1,1.7,0.1);
+}
+function desenharArvore(x,z,escala,tempo){
+  desenhar(geoDisco, [.30,0.36,0.28], x+1.7*escala,0.055,z+0.7*escala, 0,0.5,0, 6.4*escala,1,2.6*escala,.38);
+  desenhar(geoDisco, [.52,0.40,0.28], x,0.06,z, 0,0,0, 2.0*escala,1,2.0*escala);
+  desenhar(geoCilindro, [.42,0.30,0.20], x,0.95*escala,z, 0,0,0.05,.52*escala,1.9*escala,0.52*escala);
+  desenhar(geoCilindro, [.36,0.25,0.17], x,0.22*escala,z, 0,0,0,.85*escala,0.45*escala,0.85*escala);
+  for (const galho of [[-0.55,2.05,0.55],[.55,2.2,-.5],[.1,2.45,0.25],[-0.25,2.3,-.85]]){
+  desenhar(geoCilindro, [.40,0.28,0.19], x+galho[0]*escala,galho[1]*escala,z,
+  0,0,galho[2],.20*escala,1.35*escala,0.20*escala);
+  }
+  const copas=[[0,3.15,0,2.7,2.35,2.7,[.27,0.55,0.32]],[-0.95,2.7,0.25,1.8,1.6,1.8,[.33,0.62,0.35]],
+  [.95,2.85,-.2,1.9,1.7,1.9,[.24,0.50,0.30]],[.35,3.85,0.3,1.7,1.5,1.7,[.40,0.68,0.38]],
+  [-0.45,3.6,-.45,1.45,1.3,1.45,[.36,0.64,0.36]],[.75,3.35,0.65,1.3,1.15,1.3,[.44,0.70,0.40]]];
+  const balanco = reduzMovimento ? 0 : Math.sin(tempo*1.25+x)*0.07*escala;
+  for (const c of copas)
+  desenhar(geoEsfera, c[6], x+c[0]*escala+balanco*(c[1]/3),c[1]*escala,z+c[2]*escala, 0,0,0, c[3]*escala,c[4]*escala,c[5]*escala);
+  for (let i=0;i<8;i++){
+  const a=i*0.83+escala, r=0.78*escala;
+  desenhar(geoEsfera, i%2?[.95,0.55,0.62]:[1.0,0.82,0.35],
+  x+Math.cos(a)*r,0.16,z+Math.sin(a)*r, 0,0,0,.20,0.16,0.20);
+  }
+}
+function desenharRocha(x,z,escala,giro){
+  desenhar(geoDisco, [.45,0.47,0.38], x+0.35*escala,0.05,z+0.2*escala, 0,0,0, 1.7*escala,1,1.2*escala);
+  desenhar(geoEsfera, [.58,0.60,0.62], x,0.30*escala,z,.2,giro,0.12, 1.25*escala,0.72*escala,0.95*escala);
+  desenhar(geoEsfera, [.68,0.70,0.71], x+0.38*escala,0.48*escala,z+0.12, -0.15,giro+0.7,0.2,.72*escala,0.55*escala,0.62*escala);
+}
+function desenharNuvem(x,y,z,escala){
+  const branco=[.99,0.99,1.0], sombra=[.86,0.91,0.97];
+  desenhar(geoEsfera, sombra, x,y-0.28*escala,z, 0,0,0, 4.6*escala,1.25*escala,1.7*escala);
+  desenhar(geoEsfera, branco, x-1.25*escala,y,z, 0,0,0, 2.5*escala,1.55*escala,1.8*escala);
+  desenhar(geoEsfera, branco, x+0.15*escala,y+0.42*escala,z, 0,0,0, 3.0*escala,1.95*escala,2.0*escala);
+  desenhar(geoEsfera, branco, x+1.45*escala,y+0.05*escala,z, 0,0,0, 2.3*escala,1.4*escala,1.7*escala);
+}
+function desenharPoste(x,z){
+  desenhar(geoCilindro, [.22,0.30,0.30], x,0.22,z, 0,0,0,.42,0.44,0.42);
+  desenhar(geoCilindro, [.22,0.30,0.30], x,1.75,z, 0,0,0,.15,3.1,0.15);
+  desenhar(geoEsfera, [1.0,0.90,0.58], x,3.48,z, 0,0,0,.58,0.58,0.58);
+}
+function desenharCanteiro(x,z,ry){
+  desenhar(geoCaixa, [.62,0.48,0.34], x,0.16,z, 0,ry,0, 3.6,0.32,1.25);
+  for (let i=-3;i<=3;i++){
+  const lx=x+Math.cos(ry)*i*0.46, lz=z-Math.sin(ry)*i*0.46;
+  desenhar(geoEsfera, [.30,0.58,0.34], lx,0.48,lz, 0,0,0,.62,0.52,0.62);
+  desenhar(geoEsfera, i%2?[.96,0.48,0.58]:[1.0,0.80,0.32], lx+0.16,0.72,lz+0.1, 0,0,0,.20,0.18,0.20);
+  }
+}
+function desenharFonte(tempo){
+  const pedra=[.78,0.80,0.82], pedraEscura=[.58,0.64,0.68], agua=[.25,0.65,0.85];
+  desenhar(geoCilindro, pedraEscura, 0,0.18,0, 0,0,0, 7.6,0.36,7.6);
+  desenhar(geoCilindro, pedra, 0,0.62,0, 0,0,0, 6.9,0.95,6.9);
+    const ondula = reduzMovimento ? 0 : Math.sin(tempo*1.6)*0.02;
+  desenhar(geoDisco, agua, 0,1.11+ondula,0, 0,0,0, 6.5,1,6.5, 1, 1);
+  desenhar(geoCilindro, pedra, 0,1.7,0, 0,0,0,.75,1.7,0.75);
+  desenhar(geoCilindro, pedraEscura, 0,2.62,0, 0,0,0, 3.1,0.32,3.1);
+  desenhar(geoDisco, agua, 0,2.80,0, 0,0,0, 2.7,1,2.7, 1, 1);
+  desenhar(geoCilindro, pedra, 0,3.05,0, 0,0,0,.42,0.7,0.42);
+  desenhar(geoEsfera, pedraEscura, 0,3.52,0, 0,0,0,.62,0.62,0.62);
+  for (const raio of [2.2,3.6,5.0]){
+  const pulso = reduzMovimento ? 0 : Math.sin(tempo*2.2-raio)*0.12;
+  desenhar(geoCilindro, [.62,0.86,0.96], 0,1.09,0, 0,0,0, raio+pulso,0.035,raio+pulso,.85, 1);
+  }
+  for (let i=0;i<12;i++){
+  const a=i/12*Math.PI*2;
+  desenhar(geoCilindro, pedraEscura, Math.cos(a)*3.42,0.62,Math.sin(a)*3.42, 0,0,0,.34,1.05,0.34);
+  desenhar(geoEsfera, [.95,0.99,1.0], Math.cos(a)*2.35,1.14,Math.sin(a)*2.35, 0,0,0,.30,0.16,0.30);
+  desenhar(geoEsfera, pedra, Math.cos(a)*1.52,2.72,Math.sin(a)*1.52, 0,0,0,.34,0.30,0.34);
+  }
+  for (let i=0;i<6;i++){
+  const a=i/6*Math.PI*2;
+  desenhar(geoCilindro, pedraEscura, Math.cos(a)*0.42,1.72,Math.sin(a)*0.42, 0,0,0,.16,1.55,0.16);
+  }
+}
+function desenharPombo(p, tempo){
+  let x=p.x, y=0.46, z=p.z, rumo=p.angulo, bater=0;
+  if (p.voando){
+  const a = tempo*0.22 + p.fase;
+  x = Math.cos(a)*8.2; z = Math.sin(a)*6.4 - 0.5;
+  y = p.altura + Math.sin(tempo*1.4+p.fase)*0.25;
+  rumo = -a;
+  bater = reduzMovimento ? 0.25 : Math.sin(tempo*9+p.fase)*0.75;
+  }
+  const cinza=[.62,0.66,0.72], cinzaEscuro=[.45,0.50,0.58];
+  const cos=Math.cos(rumo), sen=Math.sin(rumo);
+  function local(dx,dy,dz){ return [x+dx*cos+dz*sen, y+dy, z-dx*sen+dz*cos]; }
+  let q = local(0,0,0);
+  desenhar(geoEsfera, cinza, q[0],q[1],q[2], -0.18,rumo,0,.68,0.60,1.02);
+  const bicada = (!p.voando && !reduzMovimento) ? Math.max(0,Math.sin(tempo*2.4+p.fase))*0.14 : 0;
+  q = local(0,0.40-bicada,0.48+bicada*0.7);
+  desenhar(geoEsfera, [.36,0.55,0.58], q[0],q[1],q[2], 0,rumo,0,.44,0.44,0.44);
+  q = local(0,0.37-bicada,0.78+bicada*0.7);
+  desenhar(geoCone, [.95,0.55,0.20], q[0],q[1],q[2], Math.PI/2,rumo,0,.13,0.30,0.13);
+  q = local(0,0.14,-.62);
+  desenhar(geoCaixa, cinzaEscuro, q[0],q[1],q[2], -0.35,rumo,0,.46,0.08,0.56);
+  for (const lado of [-1,1]){
+  q = local(lado*0.42,0.14,-.02);
+  desenhar(geoCaixa, cinzaEscuro, q[0],q[1],q[2], 0,rumo,lado*(0.38+bater),.72,0.08,0.80);
+  }
+  if (!p.voando){
+  desenhar(geoDisco, [.55,0.52,0.42], x,0.035,z, 0,0,0,.85,1,0.85);
+  }
+}
+function reiniciarParticula(p, aleatorio){
+  const forca = jatoForte ? 1 : 0.55;
+  if (p.tipo === 0){
+  p.x=(Math.random()-0.5)*0.18; p.y=3.75; p.z=(Math.random()-0.5)*0.18;
+  p.vx=(Math.random()-0.5)*0.5; p.vz=(Math.random()-0.5)*0.5;
+  p.vy=(3.4+Math.random()*0.9)*forca;
+  } else {
+  const a = Math.random()*Math.PI*2;
+  p.x=Math.cos(a)*1.25; p.y=2.82; p.z=Math.sin(a)*1.25;
+  const saida=(1.15+Math.random()*0.45)*forca;
+  p.vx=Math.cos(a)*saida; p.vz=Math.sin(a)*saida;
+  p.vy=(0.7+Math.random()*0.5)*forca;
+  }
+  if (aleatorio){
+  const t=Math.random()*0.75;
+  p.x+=p.vx*t; p.z+=p.vz*t; p.y+=p.vy*t-4.9*t*t; p.vy-=9.8*t;
+  }
+}
+function atualizarParticulas(dt){
+  for (const p of particulas){
+  p.vy -= 9.8*dt;
+  p.x += p.vx*dt; p.y += p.vy*dt; p.z += p.vz*dt;
+  const chaoAgua = (p.x*p.x+p.z*p.z < 2.0) ? 2.78 : 1.08;
+  if (p.y < chaoAgua && p.vy < 0) reiniciarParticula(p,false);
+  }
+}
+const bufferPontos = gl.createBuffer();
+function desenharParticulas(){
+  gl.useProgram(programaPontos);
+  const dados = new Float32Array(particulas.length*3);
+  particulas.forEach(function(p,i){ dados[i*3]=p.x; dados[i*3+1]=p.y; dados[i*3+2]=p.z; });
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferPontos);
+  gl.bufferData(gl.ARRAY_BUFFER, dados, gl.DYNAMIC_DRAW);
+  const loc = gl.getAttribLocation(programaPontos, "posicao");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  const mvp = multiplicar(matrizProjecao, matrizVista);
+  gl.uniformMatrix4fv(gl.getUniformLocation(programaPontos,"uMvp"), false, mvp);
+  gl.uniform1f(gl.getUniformLocation(programaPontos,"uTamanho"), canvas.height*0.22);
+  gl.uniform3fv(gl.getUniformLocation(programaPontos,"uCor"), [.62,0.86,1.0]);
+  gl.drawArrays(gl.POINTS, 0, particulas.length);
+  const tempoAmb = performance.now()/1000;
+  const dadosAmb = new Float32Array(ambiente.length*3);
+  ambiente.forEach(function(a,i){
+  dadosAmb[i*3]=a.x+(reduzMovimento?0:Math.sin(tempoAmb*0.35+a.fase)*0.7);
+  dadosAmb[i*3+1]=a.y+(reduzMovimento?0:Math.sin(tempoAmb*0.6+a.fase*2)*0.25);
+  dadosAmb[i*3+2]=a.z;
+  });
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferPontos);
+  gl.bufferData(gl.ARRAY_BUFFER, dadosAmb, gl.DYNAMIC_DRAW);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  gl.uniform1f(gl.getUniformLocation(programaPontos,"uTamanho"), canvas.height*0.12);
+  gl.uniform3fv(gl.getUniformLocation(programaPontos,"uCor"), [1.0,0.92,0.62]);
+  gl.drawArrays(gl.POINTS, 0, ambiente.length);
+  gl.disableVertexAttribArray(loc);
+  gl.useProgram(programa);
+}
+function desenharCena(tempo){
+  tempoAtual = tempo;
+  gl.viewport(0,0,canvas.width,canvas.height);
+  gl.clearColor(0.72,0.88,0.95,1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  matrizVista = matrizCamera();
+  matrizProjecao = matrizPerspectiva(0.74, canvas.width/canvas.height,.1, 90);
+  desenhar(geoCaixa, [.45,0.68,0.42], 0,-.32,-4, 0,0,0, 170,0.3,110);
+  desenhar(geoCaixa, [.87,0.79,0.65], 0,-.10,1.5, 0,0,0, 34,0.22,24);
+  desenhar(geoDisco, [.80,0.71,0.56], 0,0.025,0, 0,0,0, 17.5,1,17.5);
+  desenhar(geoDisco, [.90,0.82,0.68], 0,0.045,0, 0,0,0, 13.5,1,13.5);
+  desenhar(geoCaixa, [1,1,1], 0,10,-32, 0,0,0, 230,44,0.5, 1, 2);
+  desenhar(geoTerreno, [1,1,1], 0,0,0, 0,0,0, 1,1,1, 1, 3);
+  desenharNuvem(-11.5,15.2,-25,1.0); desenharNuvem(3.5,16.4,-27,1.2); desenharNuvem(14.5,14.6,-25,0.9);
+  desenhar(geoCaixa, [.93,0.85,0.70], 0,0.035,6.8, 0,0,0, 3.0,0.07,9.5);
+  desenhar(geoCaixa, [.93,0.85,0.70], 0,0.03,-6.4, 0,0,0, 3.0,0.07,7.0);
+  desenhar(geoCaixa, [.93,0.85,0.70], -8.6,0.03,0, 0,0,0, 7.5,0.07,2.4);
+  desenhar(geoCaixa, [.93,0.85,0.70], 8.6,0.03,0, 0,0,0, 7.5,0.07,2.4);
+  desenhar(geoDisco, [.32,0.38,0.30], 2.6,0.04,1.2, 0,0.45,0, 13.5,1,7.6,.34);
+  for (const p of predios) desenharPredio(p);
+  desenharArvore(-8.6,-3.4,1.05,tempo); desenharArvore(8.6,-3.4,1.05,tempo);
+  desenharArvore(-10.5,3.8,0.85,tempo); desenharArvore(10.5,3.8,0.85,tempo);
+  for (const lado of [-1,1]){
+  const x=lado*6.2, z=5.2, ry=-lado*0.5;
+  desenhar(geoCaixa, [.55,0.38,0.24], x,0.52,z, 0,ry,0, 2.4,0.16,0.65);
+  desenhar(geoCaixa, [.55,0.38,0.24], x-Math.sin(ry)*0.0,0.95,z+0.34, -0.18,ry,0, 2.4,0.55,0.12);
+  desenhar(geoCaixa, [.25,0.28,0.30], x-0.9,0.25,z, 0,ry,0,.14,0.5,0.55);
+  desenhar(geoCaixa, [.25,0.28,0.30], x+0.9,0.25,z, 0,ry,0,.14,0.5,0.55);
+  }
+  desenharRocha(-5.9,-4.9,0.9,0.4); desenharRocha(6.1,-5.0,1.05,1.7);
+  desenharRocha(-7.4,6.4,0.75,2.5); desenharRocha(7.6,6.2,0.85,0.9);
+  desenharPoste(-4.9,6.9); desenharPoste(4.9,6.9);
+  desenharCanteiro(-8.8,7.6,0.18); desenharCanteiro(8.8,7.6,-.18);
+  desenhar(geoCaixa, [.40,.64,.38], -15.4,0.02,0.5, 0,0,0, 4.6,0.10,19);
+  desenhar(geoCaixa, [.40,.64,.38], 15.4,0.02,0.5, 0,0,0, 4.6,0.10,19);
+  desenhar(geoCaixa, [.40,.64,.38], 0,0.02,11.7, 0,0,0, 31,0.10,3.4);
+  desenhar(geoGrama, [.34,0.62,0.34], 0,0,0, 0,0,0, 1,1,1, 1, 4);
+  desenharFonte(tempo);
+  if (alimentando > 0){
+  for (let i=0;i<14;i++){
+  const a=i*2.4, r=0.25+(i%5)*0.16;
+  desenhar(geoEsfera, [.98,0.78,0.25], 4.3+Math.cos(a)*r,0.09,3.9+Math.sin(a)*r, 0,0,0,.14,0.10,0.14);
+  }
+  }
+  for (const p of pombos) desenharPombo(p, tempo);
+  desenharParticulas();
+}
+function dizer(texto){ document.getElementById("status").textContent = texto; }
+function atualizar(dt, tempo){
+  if (girandoAuto && !reduzMovimento) anguloCamera += dt*0.18;
+  anguloCamera += girarTecla*dt*0.9;
+  atualizarParticulas(reduzMovimento ? dt*0.35 : dt);
+  if (alimentando > 0){
+  alimentando -= dt;
+  pombos.forEach(function(p,i){
+  if (p.voando) return;
+  const a=i/7*Math.PI*2;
+  const alvoX=4.3+Math.cos(a)*1.05, alvoZ=3.9+Math.sin(a)*0.85;
+  p.x += (alvoX-p.x)*Math.min(1,dt*1.4);
+  p.z += (alvoZ-p.z)*Math.min(1,dt*1.4);
+  p.angulo = Math.atan2(alvoX-p.x, alvoZ-p.z);
+  });
+  if (alimentando <= 0) dizer("O milho acabou; os pombos voltam a passear.");
+  }
+}
+function redimensionar(){
+  const largura = canvas.clientWidth || 960;
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+  canvas.width = Math.round(largura*dpr);
+  canvas.height = Math.round(largura*0.625*dpr);
+}
+function loop(agora){
+  requestAnimationFrame(loop);
+  if (document.hidden){ ultimoTempo = agora; return; }
+  const dt = Math.min(0.04, (agora-ultimoTempo)/1000 || 0.016);
+  ultimoTempo = agora;
+  atualizar(dt, agora/1000);
+  desenharCena(agora/1000);
+}
+let arrastando=false, ultimoX=0, ultimoY=0;
+canvas.addEventListener("pointerdown", function(ev){
+  arrastando=true; ultimoX=ev.clientX; ultimoY=ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", function(ev){
+  if (!arrastando) return;
+  anguloCamera += (ev.clientX-ultimoX)*0.006;
+  inclinacaoCamera = Math.max(0.12, Math.min(0.85, inclinacaoCamera+(ev.clientY-ultimoY)*0.004));
+  ultimoX=ev.clientX; ultimoY=ev.clientY;
+});
+canvas.addEventListener("pointerup", function(){ arrastando=false; });
+canvas.addEventListener("pointercancel", function(){ arrastando=false; });
+document.getElementById("btn-alimentar").addEventListener("click", function(){
+  alimentando = 7;
+  dizer("Milho no chão! Os pombos se juntam para comer.");
+});
+document.getElementById("btn-jato").addEventListener("click", function(){
+  jatoForte = !jatoForte;
+  this.textContent = jatoForte ? "Jato forte" : "Jato fraco";
+  this.setAttribute("aria-pressed", String(jatoForte));
+  dizer(jatoForte ? "Jato forte na fonte." : "Jato fraco, fonte quietinha.");
+});
+document.getElementById("btn-girar").addEventListener("click", function(){
+  girandoAuto = !girandoAuto;
+  this.setAttribute("aria-pressed", String(girandoAuto));
+  dizer(girandoAuto ? "A câmera gira ao redor da fonte." : "Câmera parada. Arraste para orbitar.");
+});
+window.addEventListener("keydown", function(ev){
+  if (ev.code==="KeyA"||ev.code==="ArrowLeft") girarTecla=1;
+  if (ev.code==="KeyD"||ev.code==="ArrowRight") girarTecla=-1;
+});
+window.addEventListener("keyup", function(ev){
+  if (["KeyA","KeyD","ArrowLeft","ArrowRight"].includes(ev.code)) girarTecla=0;
+});
+window.addEventListener("resize", redimensionar);
+gl.enable(gl.DEPTH_TEST);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+gl.useProgram(programa);
+for (const p of particulas) reiniciarParticula(p,true);
+redimensionar();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

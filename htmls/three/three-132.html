@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lançamento do foguete — WebGL puro</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: grid; grid-template-rows: auto 1fr auto;
+    height: 100dvh; background: #14213d; color: #f4f7fb;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px;
+    padding: 14px 20px; background: #14213d;
+  }
+  header h1 { font-size: 1.25rem; letter-spacing: .01em; }
+  #fase { font-size: .95rem; color: #ffd166; font-weight: 600; }
+  main { position: relative; min-height: 0; background: #bfe0f2; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding: 12px 20px; background: #14213d;
+  }
+  button {
+    font: inherit; font-weight: 600; color: #14213d; background: #ffd166;
+    border: 0; border-radius: 10px; padding: 9px 18px; cursor: pointer;
+  }
+  button:hover { background: #ffca4d; }
+  button:focus-visible, canvas:focus-visible { outline: 3px solid #ffffff; outline-offset: 2px; }
+  .dica { font-size: .9rem; color: #c9d6ea; }
+  @media (max-width: 560px) {
+    header { padding: 10px 14px; }
+    header h1 { font-size: 1.05rem; }
+    footer { padding: 10px 14px; }
+    .dica { flex-basis: 100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Lançamento do foguete</h1>
+  <p id="fase" role="status">Contagem regressiva</p>
+</header>
+<main>
+  <canvas id="cena" tabindex="0" aria-label="Cena 3D em WebGL: foguete branco e vermelho decolando de uma plataforma com fumaça. Arraste para girar a câmera."></canvas>
+</main>
+<footer>
+  <button id="btnReiniciar" type="button">Reiniciar lançamento</button>
+  <button id="btnPausar" type="button">Pausar</button>
+  <span class="dica">Arraste para orbitar · role para aproximar · loop de 12 segundos</span>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const faseEl = document.getElementById("fase");
+const btnReiniciar = document.getElementById("btnReiniciar");
+const btnPausar = document.getElementById("btnPausar");
+const gl = canvas.getContext("webgl", { antialias: true });
+const CICLO = 12;
+const MAX_FUMACA = 460;
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let tempoCiclo = reduzMovimento ? 0 : 0;
+let pausado = reduzMovimento;
+let azimute = 0.55;
+let elevacao = 0.30;
+let distancia = 25;
+let arrastando = false;
+let ultimoX = 0;
+let ultimoY = 0;
+let ultimoInstante = performance.now();
+let faseTexto = "";
+let baseAtual = -999;
+let tremorAtual = 0;
+const fumaca = [];
+
+const vertSolido = `
+attribute vec3 posicao;
+attribute vec3 normal;
+uniform mat4 matrizMVP;
+uniform mat3 matrizNormal;
+varying vec3 vNormal;
+void main() {
+  vNormal = normalize(matrizNormal * normal);
+  gl_Position = matrizMVP * vec4(posicao, 1.0);
+}`;
+const fragSolido = `
+precision mediump float;
+uniform vec3 cor;
+uniform float alfa;
+uniform float brilho;
+varying vec3 vNormal;
+void main() {
+  vec3 luz = normalize(vec3(0.55, 0.85, 0.45));
+  float difusa = max(dot(normalize(vNormal), luz), 0.0);
+  vec3 resultado = cor * (0.52 + 0.58 * difusa + brilho);
+  gl_FragColor = vec4(resultado, alfa);
+}`;
+const vertParticula = `
+attribute vec3 posicao;
+attribute float tamanho;
+attribute float alfaP;
+uniform mat4 matrizVP;
+uniform mat4 matrizV;
+varying float vAlfa;
+void main() {
+  vec4 mv = matrizV * vec4(posicao, 1.0);
+  gl_PointSize = clamp(tamanho * 430.0 / max(-mv.z, 1.0), 2.0, 130.0);
+  vAlfa = alfaP;
+  gl_Position = matrizVP * vec4(posicao, 1.0);
+}`;
+const fragParticula = `
+precision mediump float;
+varying float vAlfa;
+void main() {
+  vec2 d = gl_PointCoord - vec2(0.5);
+  float r = length(d) * 2.0;
+  float a = smoothstep(1.0, 0.25, r) * vAlfa;
+  if (a < 0.01) discard;
+  gl_FragColor = vec4(vec3(0.86, 0.88, 0.90), a);
+}`;
+
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  return s;
+}
+function programa(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compilar(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compilar(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  return p;
+}
+const progSolido = programa(vertSolido, fragSolido);
+const progParticula = programa(vertParticula, fragParticula);
+const locSolido = {
+  posicao: gl.getAttribLocation(progSolido, "posicao"),
+  normal: gl.getAttribLocation(progSolido, "normal"),
+  mvp: gl.getUniformLocation(progSolido, "matrizMVP"),
+  normalMat: gl.getUniformLocation(progSolido, "matrizNormal"),
+  cor: gl.getUniformLocation(progSolido, "cor"),
+  alfa: gl.getUniformLocation(progSolido, "alfa"),
+  brilho: gl.getUniformLocation(progSolido, "brilho")
+};
+const locParticula = {
+  posicao: gl.getAttribLocation(progParticula, "posicao"),
+  tamanho: gl.getAttribLocation(progParticula, "tamanho"),
+  alfaP: gl.getAttribLocation(progParticula, "alfaP"),
+  vp: gl.getUniformLocation(progParticula, "matrizVP"),
+  vista: gl.getUniformLocation(progParticula, "matrizV")
+};
+
+// ---------- matrizes 4x4 (coluna-major) ----------
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++)
+    for (let k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+function translacao(x, y, z) { const m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function escala(x, y, z) { const m = identidade(); m[0] = x; m[5] = y; m[10] = z; return m; }
+function rotacaoX(a) { const c = Math.cos(a), s = Math.sin(a); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; }
+function rotacaoY(a) { const c = Math.cos(a), s = Math.sin(a); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; }
+function rotacaoZ(a) { const c = Math.cos(a), s = Math.sin(a); return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]; }
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto,0,0,0, 0,f,0,0, 0,0,(longe + perto) * nf,-1, 0,0,2 * longe * perto * nf,0];
+}
+function olharPara(olho, alvo) {
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const cruz = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+  const z = norm(sub(olho, alvo)), x = norm(cruz([0, 1, 0], z)), y = cruz(z, x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -(x[0]*olho[0]+x[1]*olho[1]+x[2]*olho[2]),
+    -(y[0]*olho[0]+y[1]*olho[1]+y[2]*olho[2]),
+    -(z[0]*olho[0]+z[1]*olho[1]+z[2]*olho[2]), 1];
+}
+function modelo(x, y, z, rx, ry, rz, sx, sy, sz) {
+  let m = translacao(x, y, z);
+  m = multiplicar(m, rotacaoY(ry));
+  m = multiplicar(m, rotacaoX(rx));
+  m = multiplicar(m, rotacaoZ(rz));
+  return multiplicar(m, escala(sx, sy, sz));
+}
+
+// ---------- geometrias ----------
+function geoCaixa() {
+  const faces = [
+    [[0,0,1],[-.5,-.5,.5],[.5,-.5,.5],[.5,.5,.5],[-.5,.5,.5]],
+    [[0,0,-1],[.5,-.5,-.5],[-.5,-.5,-.5],[-.5,.5,-.5],[.5,.5,-.5]],
+    [[1,0,0],[.5,-.5,.5],[.5,-.5,-.5],[.5,.5,-.5],[.5,.5,.5]],
+    [[-1,0,0],[-.5,-.5,-.5],[-.5,-.5,.5],[-.5,.5,.5],[-.5,.5,-.5]],
+    [[0,1,0],[-.5,.5,.5],[.5,.5,.5],[.5,.5,-.5],[-.5,.5,-.5]],
+    [[0,-1,0],[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5]]
+  ];
+  const pos = [], nor = [], idx = [];
+  faces.forEach((f, i) => {
+    for (let v = 1; v <= 4; v++) { pos.push(...f[v]); nor.push(...f[0]); }
+    const b = i * 4; idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  });
+  return { pos, nor, idx };
+}
+function geoCilindro(raioTopo, raioBase, seg) {
+  const pos = [], nor = [], idx = [];
+  for (let i = 0; i <= seg; i++) {
+    const a = i / seg * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+    const incl = Math.atan2(raioBase - raioTopo, 1);
+    pos.push(c * raioBase, -0.5, s * raioBase, c * raioTopo, 0.5, s * raioTopo);
+    nor.push(c * Math.cos(incl), Math.sin(incl), s * Math.cos(incl),
+             c * Math.cos(incl), Math.sin(incl), s * Math.cos(incl));
+  }
+  for (let i = 0; i < seg; i++) {
+    const b = i * 2; idx.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+  }
+  // tampas
+  const centroBase = pos.length / 3; pos.push(0, -0.5, 0); nor.push(0, -1, 0);
+  const centroTopo = pos.length / 3; pos.push(0, 0.5, 0); nor.push(0, 1, 0);
+  for (let i = 0; i < seg; i++) {
+    idx.push(centroBase, i * 2 + 2, i * 2);
+    idx.push(centroTopo, i * 2 + 1, i * 2 + 3);
+  }
+  return { pos, nor, idx };
+}
+function geoEsfera(seg, aneis) {
+  const pos = [], nor = [], idx = [];
+  for (let a = 0; a <= aneis; a++) {
+    const phi = a / aneis * Math.PI;
+    for (let i = 0; i <= seg; i++) {
+      const t = i / seg * Math.PI * 2;
+      const x = Math.sin(phi) * Math.cos(t), y = Math.cos(phi), z = Math.sin(phi) * Math.sin(t);
+      pos.push(x * 0.5, y * 0.5, z * 0.5); nor.push(x, y, z);
+    }
+  }
+  for (let a = 0; a < aneis; a++) for (let i = 0; i < seg; i++) {
+    const b = a * (seg + 1) + i;
+    idx.push(b, b + seg + 1, b + 1, b + 1, b + seg + 1, b + seg + 2);
+  }
+  return { pos, nor, idx };
+}
+function criarMalha(geo) {
+  const buf = (dados, alvo) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(alvo, b);
+    gl.bufferData(alvo, dados, gl.STATIC_DRAW);
+    return b;
+  };
+  return {
+    pos: buf(new Float32Array(geo.pos), gl.ARRAY_BUFFER),
+    nor: buf(new Float32Array(geo.nor), gl.ARRAY_BUFFER),
+    idx: buf(new Uint16Array(geo.idx), gl.ELEMENT_ARRAY_BUFFER),
+    total: geo.idx.length
+  };
+}
+const malhaCaixa = criarMalha(geoCaixa());
+const malhaCilindro = criarMalha(geoCilindro(0.5, 0.5, 28));
+const malhaCone = criarMalha(geoCilindro(0.001, 0.5, 28));
+const malhaEsfera = criarMalha(geoEsfera(20, 14));
+const bufferFumaca = gl.createBuffer();
+
+let matrizVP = identidade();
+let matrizVista = identidade();
+function desenhar(malha, cor, matrizModelo, alfa, brilho) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.pos);
+  gl.enableVertexAttribArray(locSolido.posicao);
+  gl.vertexAttribPointer(locSolido.posicao, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, malha.nor);
+  gl.enableVertexAttribArray(locSolido.normal);
+  gl.vertexAttribPointer(locSolido.normal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, malha.idx);
+  gl.uniformMatrix4fv(locSolido.mvp, false, multiplicar(matrizVP, matrizModelo));
+  const m = matrizModelo;
+  gl.uniformMatrix3fv(locSolido.normalMat, false,
+    [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]]);
+  gl.uniform3fv(locSolido.cor, cor);
+  gl.uniform1f(locSolido.alfa, alfa === undefined ? 1 : alfa);
+  gl.uniform1f(locSolido.brilho, brilho || 0);
+  gl.drawElements(gl.TRIANGLES, malha.total, gl.UNSIGNED_SHORT, 0);
+}
+const hex = h => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
+
+// ---------- fumaça ----------
+function soltarFumaca(x, y, z, forca, tamanho) {
+  if (fumaca.length >= MAX_FUMACA) fumaca.shift();
+  const ang = Math.random() * Math.PI * 2;
+  const vel = (0.6 + Math.random() * 1.6) * forca;
+  fumaca.push({
+    x: x + (Math.random() - 0.5) * 0.8, y, z: z + (Math.random() - 0.5) * 0.8,
+    vx: Math.cos(ang) * vel, vy: 0.25 + Math.random() * 0.7, vz: Math.sin(ang) * vel,
+    idade: 0, vida: 2.4 + Math.random() * 2.2,
+    tamanho: tamanho * (0.7 + Math.random() * 0.7)
+  });
+}
+function atualizarFumaca(dt, alturaFoguete) {
+  const t = tempoCiclo;
+  let taxa = 0;
+  if (t < 2) taxa = 7;                       // vaporzinho da contagem
+  else if (t < 5.5) taxa = 105;               // ignição e decolagem
+  else if (t < 8) taxa = 55;                  // rastro subindo
+  let soltar = taxa * dt;
+  while (soltar > 0) {
+    if (Math.random() < soltar) {
+      if (t >= 2.8 && Math.random() < 0.45)
+        soltarFumaca(0, 1.1 + alturaFoguete, 0, 0.35, 1.5);
+      else
+        soltarFumaca(0, 0.85, 0, t < 2 ? 0.35 : 2.1, t < 2 ? 0.8 : 1.55);
+    }
+    soltar -= 1;
+  }
+  for (let i = fumaca.length - 1; i >= 0; i--) {
+    const p = fumaca[i];
+    p.idade += dt;
+    if (p.idade >= p.vida) { fumaca.splice(i, 1); continue; }
+    p.vx *= 1 - 0.55 * dt; p.vz *= 1 - 0.55 * dt;
+    p.vy += 0.35 * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    if (p.y < 0.55) p.y = 0.55;
+  }
+}
+function desenharFumaca() {
+  if (!fumaca.length) return;
+  const dados = new Float32Array(fumaca.length * 5);
+  fumaca.forEach((p, i) => {
+    const fracao = p.idade / p.vida;
+    const alfa = Math.min(fracao * 5, 1) * (1 - fracao) * 0.17;
+    dados.set([p.x, p.y, p.z, p.tamanho * (1 + fracao * 1.9), alfa], i * 5);
+  });
+  gl.useProgram(progParticula);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufferFumaca);
+  gl.bufferData(gl.ARRAY_BUFFER, dados, gl.DYNAMIC_DRAW);
+  const passo = 5 * 4;
+  gl.enableVertexAttribArray(locParticula.posicao);
+  gl.vertexAttribPointer(locParticula.posicao, 3, gl.FLOAT, false, passo, 0);
+  gl.enableVertexAttribArray(locParticula.tamanho);
+  gl.vertexAttribPointer(locParticula.tamanho, 1, gl.FLOAT, false, passo, 12);
+  gl.enableVertexAttribArray(locParticula.alfaP);
+  gl.vertexAttribPointer(locParticula.alfaP, 1, gl.FLOAT, false, passo, 16);
+  gl.uniformMatrix4fv(locParticula.vp, false, matrizVP);
+  gl.uniformMatrix4fv(locParticula.vista, false, matrizVista);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.drawArrays(gl.POINTS, 0, fumaca.length);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+  gl.disableVertexAttribArray(locParticula.tamanho);
+  gl.disableVertexAttribArray(locParticula.alfaP);
+}
+
+// ---------- cena ----------
+function alturaEm(t) {
+  if (t < 2.8) return 0;
+  if (t < 8) { const f = (t - 2.8) / 5.2; return 30 * f * f; }
+  return 999; // já foi; volta no próximo ciclo
+}
+function textoFase(t) {
+  if (pausado) return "Pausado — aperte Continuar";
+  if (t < 2) return "Contagem regressiva — T-" + Math.max(1, Math.ceil(2 - t)) + "s";
+  if (t < 2.8) return "Ignição!";
+  if (t < 8) return "Decolou — subindo";
+  if (t < 10) return "Foguete a caminho";
+  return "Novo foguete na plataforma";
+}
+function desenharCena() {
+  const largura = canvas.width, altura = canvas.height;
+  gl.viewport(0, 0, largura, altura);
+  gl.clearColor(0.62, 0.80, 0.92, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  const aspecto = largura / altura;
+  const dist = aspecto < 1 ? distancia * 1.45 : distancia;
+  const olho = [
+    Math.sin(azimute) * Math.cos(elevacao) * dist,
+    4.4 + Math.sin(elevacao) * dist,
+    Math.cos(azimute) * Math.cos(elevacao) * dist
+  ];
+  matrizVista = olharPara(olho, [0, 4.4, 0]);
+  matrizVP = multiplicar(perspectiva(0.74, aspecto, 0.1, 160), matrizVista);
+  gl.useProgram(progSolido);
+
+  // chão, pista e morros
+  desenhar(malhaCaixa, hex("#5da65f"), modelo(0, -0.3, 0, 0, 0, 0, 90, 0.6, 60));
+  desenhar(malhaCaixa, hex("#8b95a1"), modelo(2, 0.03, 7.6, 0, 0, 0, 19, 0.08, 2.7));
+  desenhar(malhaCone, hex("#4c8a52"), modelo(-15, 1.4, -15, 0, 0, 0, 14, 3.8, 9));
+  desenhar(malhaCone, hex("#548f57"), modelo(13.5, 1.05, -16, 0, 0, 0, 11, 3.0, 7.5));
+  // sol e nuvens
+  desenhar(malhaEsfera, hex("#ffd166"), modelo(-14, 11.8, -24, 0, 0, 0, 3.2, 3.2, 3.2));
+  [[10, 10.8, -22], [-7.5, 12.6, -26]].forEach(n => {
+    desenhar(malhaEsfera, hex("#ffffff"), modelo(n[0], n[1], n[2], 0, 0, 0, 5.4, 1.7, 2.6));
+    desenhar(malhaEsfera, hex("#ffffff"), modelo(n[0] + 1.8, n[1] + 0.55, n[2], 0, 0, 0, 3.4, 1.5, 2.2));
+  });
+  // plataforma e suporte
+  desenhar(malhaCaixa, hex("#6e7885"), modelo(0, 0.35, 0, 0, 0, 0, 8.4, 0.7, 8.4));
+  desenhar(malhaCaixa, hex("#59636f"), modelo(0, 0.82, 0, 0, 0, 0, 3.2, 0.3, 3.2));
+  [[-3.4, -3.4], [3.4, -3.4], [-3.4, 3.4], [3.4, 3.4]].forEach(p =>
+    desenhar(malhaCaixa, hex("#ffd166"), modelo(p[0], 0.78, p[1], 0, 0, 0, 0.5, 0.22, 0.5)));
+  // torre de lançamento
+  const corTorre = hex("#c94f42");
+  desenhar(malhaCaixa, corTorre, modelo(-3.1, 4.9, -0.9, 0, 0, 0, 0.34, 9.8, 0.34));
+  desenhar(malhaCaixa, corTorre, modelo(-3.1, 4.9, 0.9, 0, 0, 0, 0.34, 9.8, 0.34));
+  for (let i = 0; i < 5; i++)
+    desenhar(malhaCaixa, corTorre, modelo(-3.1, 1.4 + i * 1.9, 0, 0, 0, 0, 0.26, 0.26, 2.1));
+  desenhar(malhaCaixa, corTorre, modelo(-3.1, 10.05, 0, 0, 0, 0, 0.9, 0.4, 2.3));
+  desenhar(malhaCaixa, hex("#59636f"), modelo(-1.7, 7.6, 0, 0, 0, 0, 2.7, 0.3, 0.5));
+
+  // foguete
+  const t = tempoCiclo;
+  const sobe = alturaEm(t);
+  if (sobe < 100) {
+    const tremor = (t >= 2 && t < 3.4) ? Math.sin(performance.now() * 0.09) * 0.035 : 0;
+    const base = 1.0 + sobe;
+    baseAtual = base; tremorAtual = tremor;
+    const branco = hex("#f7f9fc"), vermelho = hex("#d64541");
+    desenhar(malhaCilindro, branco, modelo(tremor, base + 2.6, 0, 0, 0, 0, 1.75, 4.7, 1.75));
+    desenhar(malhaCilindro, vermelho, modelo(tremor, base + 1.05, 0, 0, 0, 0, 1.8, 0.55, 1.8));
+    desenhar(malhaCone, vermelho, modelo(tremor, base + 5.8, 0, 0, 0, 0, 1.75, 1.75, 1.75));
+    desenhar(malhaCilindro, hex("#1d3557"),
+      modelo(tremor, base + 3.9, 0.86, Math.PI / 2, 0, 0, 0.66, 0.18, 0.66));
+    desenhar(malhaCone, hex("#3a4350"), modelo(tremor, base + 0.05, 0, Math.PI, 0, 0, 0.95, 0.65, 0.95));
+    for (let i = 0; i < 3; i++) {
+      const a = i / 3 * Math.PI * 2 + 1.15;
+      desenhar(malhaCaixa, vermelho, modelo(
+        tremor + Math.sin(a) * 1.12, base + 0.75, Math.cos(a) * 1.12,
+        0, a, 0, 0.14, 1.65, 0.95));
+    }
+  }
+  desenharFumaca();
+  // chama por cima da fumaça, para o laranja não sumir no branco
+  if (baseAtual > -100 && t >= 2 && t < 8) {
+    const cresce = Math.min((t - 2) / 0.8, 1);
+    const comp = 2.5 * cresce * (0.9 + Math.sin(performance.now() * 0.045) * 0.14);
+    gl.useProgram(progSolido);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    desenhar(malhaCone, hex("#ff6a00"), modelo(tremorAtual, baseAtual - comp / 2 - 0.2, 0, Math.PI, 0, 0, 1.3, comp, 1.3), 0.92, 0.55);
+    desenhar(malhaCone, hex("#ffc400"), modelo(tremorAtual, baseAtual - comp / 2.6 - 0.2, 0, Math.PI, 0, 0, 0.75, comp * 0.72, 0.75), 0.95, 0.55);
+    gl.disable(gl.BLEND);
+  }
+  baseAtual = -999;
+}
+
+// ---------- loop e interação ----------
+function ajustarTamanho() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = canvas.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.round(r.width * dpr));
+  canvas.height = Math.max(1, Math.round(r.height * dpr));
+}
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  const dt = Math.max(0, Math.min((agora - ultimoInstante) / 1000, 0.05));
+  ultimoInstante = agora;
+  if (document.hidden) return;
+  if (!pausado) {
+    tempoCiclo = (tempoCiclo + dt) % CICLO;
+    atualizarFumaca(dt, Math.min(alturaEm(tempoCiclo), 30));
+  }
+  const texto = textoFase(tempoCiclo);
+  if (texto !== faseTexto) { faseTexto = texto; faseEl.textContent = texto; }
+  desenharCena();
+}
+canvas.addEventListener("pointerdown", e => {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!arrastando) return;
+  azimute -= (e.clientX - ultimoX) * 0.006;
+  elevacao = Math.max(0.06, Math.min(1.15, elevacao + (e.clientY - ultimoY) * 0.005));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  distancia = Math.max(16, Math.min(38, distancia + Math.sign(e.deltaY) * 1.6));
+}, { passive: false });
+btnReiniciar.addEventListener("click", () => {
+  tempoCiclo = 0; fumaca.length = 0;
+  if (pausado) { pausado = false; btnPausar.textContent = "Pausar"; }
+});
+btnPausar.addEventListener("click", () => {
+  pausado = !pausado;
+  btnPausar.textContent = pausado ? "Continuar" : "Pausar";
+});
+if (reduzMovimento) btnPausar.textContent = "Continuar";
+window.addEventListener("resize", ajustarTamanho);
+ajustarTamanho();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

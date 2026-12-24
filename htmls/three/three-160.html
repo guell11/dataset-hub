@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rover em Marte</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #2e1a12; color: #f7e8d8; display: flex; flex-direction: column; min-height: 100vh; }
+  header { background: #3a1f16; padding: 12px 18px; display: flex; flex-wrap: wrap; gap: 6px 24px; align-items: baseline; }
+  h1 { font-size: 22px; margin: 0; }
+  header p { margin: 0; color: #e8c9a8; font-size: 15px; }
+  main { flex: 1; display: flex; }
+  canvas { flex: 1; width: 100%; min-height: 420px; display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  footer { background: #3a1f16; padding: 12px 18px; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+  #estado { font-size: 16px; font-weight: 600; flex: 1; min-width: 220px; }
+  .ajuda { font-size: 14px; color: #e8c9a8; flex-basis: 100%; }
+  button { font: inherit; font-size: 15px; font-weight: 700; padding: 9px 18px; border: 0; border-radius: 10px; background: #e07a3f; color: #2e1503; cursor: pointer; }
+  button.secundario { background: #5a3423; color: #f7e8d8; }
+  button:focus-visible, canvas:focus-visible { outline: 3px solid #ffd9a0; outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rover em Marte</h1>
+  <p>Terreno vermelho, rochas e poeira no vento. Sem firula.</p>
+</header>
+<main>
+  <canvas id="tela" tabindex="0" aria-label="Cena 3D de um rover sobre o terreno vermelho de Marte; arraste para orbitar a câmera"></canvas>
+</main>
+<footer>
+  <span id="estado">Parado no terreno vermelho. Arrasta pra orbitar, tchê.</span>
+  <button id="btn-andar" type="button">Andar</button>
+  <button id="btn-poeira" class="secundario" type="button">Poeira: ligada</button>
+  <button id="btn-camera" class="secundario" type="button">Câmera</button>
+  <span class="ajuda">Arrastar orbita · rodinha do mouse aproxima · setas orbitam · Andar gira as seis rodas e faz o chão correr pra trás.</span>
+</footer>
+<script>
+"use strict";
+const tela = document.getElementById("tela");
+const gl = tela.getContext("webgl");
+const reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let azimute = -0.62, elevacao = 0.36, distancia = 11, indiceVista = 0;
+let andando = false, poeiraLigada = true;
+let anguloRoda = 0, deslocamento = 0, tempo = 0, ultimo = 0;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+const VISTAS = [
+  { azimute: -0.62, elevacao: 0.36, distancia: 11 },
+  { azimute: 0.85, elevacao: 0.24, distancia: 10.5 },
+  { azimute: -2.35, elevacao: 0.62, distancia: 16 }
+];
+const PEDRAS = [
+  { x: -7.5, z: -3.4, r: 0.85, cor: "#7a4a38" },
+  { x: 6.8, z: -4.2, r: 1.15, cor: "#6e4030" },
+  { x: 10.5, z: 2.8, r: 0.65, cor: "#85523c" },
+  { x: -11, z: 3.2, r: 0.95, cor: "#74452f" },
+  { x: 2.5, z: -6.5, r: 0.55, cor: "#7a4a38" }
+];
+const MANCHAS = [
+  { x: -5, z: 1.9, r: 1.1 }, { x: 3.5, z: -2.1, r: 1.4 }, { x: 9, z: 0.6, r: 0.9 },
+  { x: -10, z: -1.4, r: 1.3 }, { x: 0.5, z: 3.4, r: 1.0 }, { x: 13, z: -3.2, r: 1.2 }
+];
+const poeira = new Float32Array(90 * 3);
+for (let i = 0; i < 90; i++) {
+  poeira[i * 3] = -14 + Math.random() * 28;
+  poeira[i * 3 + 1] = 0.2 + Math.random() * 2.6;
+  poeira[i * 3 + 2] = -7 + Math.random() * 12;
+}
+
+function corRGB(hex) {
+  return [parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255];
+}
+function novaMalha() { return { pos: [], nor: [], cor: [] }; }
+function triangulo(m, a, b, c, cor) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const len = Math.hypot(nx, ny, nz) || 1;
+  nx /= len; ny /= len; nz /= len;
+  const rgb = corRGB(cor);
+  for (const p of [a, b, c]) { m.pos.push(p[0], p[1], p[2]); m.nor.push(nx, ny, nz); m.cor.push(rgb[0], rgb[1], rgb[2]); }
+}
+function quad(m, a, b, c, d, cor) { triangulo(m, a, b, c, cor); triangulo(m, a, c, d, cor); }
+function caixa(larg, alt, prof, cor) {
+  const m = novaMalha(), x = larg / 2, y = alt / 2, z = prof / 2;
+  quad(m, [-x, -y, z], [x, -y, z], [x, y, z], [-x, y, z], cor);
+  quad(m, [x, -y, -z], [-x, -y, -z], [-x, y, -z], [x, y, -z], cor);
+  quad(m, [x, -y, z], [x, -y, -z], [x, y, -z], [x, y, z], cor);
+  quad(m, [-x, -y, -z], [-x, -y, z], [-x, y, z], [-x, y, -z], cor);
+  quad(m, [-x, y, z], [x, y, z], [x, y, -z], [-x, y, -z], cor);
+  quad(m, [-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z], cor);
+  return m;
+}
+function cilindro(raio, alt, segmentos, cor) {
+  const m = novaMalha(), y = alt / 2;
+  for (let i = 0; i < segmentos; i++) {
+    const a1 = i / segmentos * Math.PI * 2, a2 = (i + 1) / segmentos * Math.PI * 2;
+    const p1 = [Math.cos(a1) * raio, -y, Math.sin(a1) * raio];
+    const p2 = [Math.cos(a2) * raio, -y, Math.sin(a2) * raio];
+    const p3 = [Math.cos(a2) * raio, y, Math.sin(a2) * raio];
+    const p4 = [Math.cos(a1) * raio, y, Math.sin(a1) * raio];
+    quad(m, p1, p2, p3, p4, cor);
+    triangulo(m, [0, y, 0], p3, p4, cor);
+    triangulo(m, [0, -y, 0], p1, p2, cor);
+  }
+  return m;
+}
+function cone(raio, alt, segmentos, cor) {
+  const m = novaMalha();
+  for (let i = 0; i < segmentos; i++) {
+    const a1 = i / segmentos * Math.PI * 2, a2 = (i + 1) / segmentos * Math.PI * 2;
+    const p1 = [Math.cos(a1) * raio, 0, Math.sin(a1) * raio];
+    const p2 = [Math.cos(a2) * raio, 0, Math.sin(a2) * raio];
+    triangulo(m, p1, p2, [0, alt, 0], cor);
+    triangulo(m, [0, 0, 0], p2, p1, cor);
+  }
+  return m;
+}
+function rocha(raio, cor, semente) {
+  const m = novaMalha(), aneis = 5, lados = 7;
+  function ponto(i, j) {
+    const phi = i / aneis * Math.PI, teta = j / lados * Math.PI * 2;
+    const r = raio * (0.82 + 0.28 * Math.abs(Math.sin(semente + i * 2.3 + j * 1.7)));
+    return [Math.sin(phi) * Math.cos(teta) * r, Math.cos(phi) * r * 0.78, Math.sin(phi) * Math.sin(teta) * r];
+  }
+  for (let i = 0; i < aneis; i++) {
+    for (let j = 0; j < lados; j++) {
+      quad(m, ponto(i, j), ponto(i, j + 1), ponto(i + 1, j + 1), ponto(i + 1, j), cor);
+    }
+  }
+  return m;
+}
+function alturaTerreno(x, z) {
+  const perto = Math.min(1, Math.max(0, (Math.abs(z) - 3) / 6));
+  return perto * (Math.sin(x * 0.35) * Math.cos(z * 0.3) * 0.55 + Math.sin(x * 0.12 + z * 0.2) * 0.4);
+}
+function terreno() {
+  const m = novaMalha();
+  const tons = ["#b5522f", "#ae4e2c", "#ba5833", "#a84a2a"];
+  for (let x = -30; x < 30; x += 3) {
+    for (let z = -22; z < 16; z += 3) {
+      const cor = tons[Math.abs(Math.round(Math.sin(x * 12.9 + z * 78.2) * 10)) % 4];
+      const a = [x, alturaTerreno(x, z), z], b = [x + 3, alturaTerreno(x + 3, z), z];
+      const c = [x + 3, alturaTerreno(x + 3, z + 3), z + 3], d = [x, alturaTerreno(x, z + 3), z + 3];
+      triangulo(m, a, c, b, cor);
+      triangulo(m, a, d, c, cor);
+    }
+  }
+  return m;
+}
+function identidade() { return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let col = 0; col < 4; col++) {
+    for (let lin = 0; lin < 4; lin++) {
+      for (let k = 0; k < 4; k++) r[col * 4 + lin] += a[k * 4 + lin] * b[col * 4 + k];
+    }
+  }
+  return r;
+}
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto, 0, 0, 0, 0, f, 0, 0, 0, 0, (longe + perto) * nf, -1, 0, 0, 2 * longe * perto * nf, 0];
+}
+function transladar(x, y, z) { const m = identidade(); m[12] = x; m[13] = y; m[14] = z; return m; }
+function escalar(x, y, z) { const m = identidade(); m[0] = x; m[5] = y; m[10] = z; return m; }
+function rotX(a) { const c = Math.cos(a), s = Math.sin(a); return [1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]; }
+function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]; }
+function rotZ(a) { const c = Math.cos(a), s = Math.sin(a); return [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+function modelo(x, y, z, rx, ry, rz, s) {
+  let m = transladar(x, y, z);
+  m = multiplicar(m, rotY(ry || 0));
+  m = multiplicar(m, rotX(rx || 0));
+  m = multiplicar(m, rotZ(rz || 0));
+  if (s) m = multiplicar(m, escalar(s, s, s));
+  return m;
+}
+
+const fonteVert = `
+precision mediump float;
+attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aCor;
+uniform mat4 uMVP; uniform mat4 uModelo; uniform float uPonto;
+varying vec3 vCor; varying vec3 vNormal; varying float vDist;
+void main() {
+  vec4 p = uMVP * vec4(aPos, 1.0);
+  gl_Position = p;
+  gl_PointSize = uPonto > 0.5 ? clamp(120.0 / max(p.w, 1.0), 2.0, 8.0) : 1.0;
+  vCor = aCor;
+  vNormal = mat3(uModelo) * aNormal;
+  vDist = p.w;
+}`;
+const fonteFrag = `
+precision mediump float;
+uniform float uPonto;
+varying vec3 vCor; varying vec3 vNormal; varying float vDist;
+void main() {
+  if (uPonto > 0.5) {
+    vec2 d = gl_PointCoord - vec2(0.5);
+    if (dot(d, d) > 0.25) discard;
+    gl_FragColor = vec4(vCor, 0.55);
+    return;
+  }
+  vec3 n = normalize(vNormal);
+  vec3 sol = normalize(vec3(-0.45, 0.85, 0.35));
+  float difusa = max(dot(n, sol), 0.0);
+  vec3 cor = vCor * (0.52 + 0.62 * difusa);
+  float nevoa = smoothstep(20.0, 46.0, vDist);
+  cor = mix(cor, vec3(0.949, 0.694, 0.514), nevoa);
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte); gl.compileShader(s);
+  return s;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, fonteVert));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, fonteFrag));
+gl.linkProgram(programa);
+gl.useProgram(programa);
+const locPos = gl.getAttribLocation(programa, "aPos");
+const locNormal = gl.getAttribLocation(programa, "aNormal");
+const locCor = gl.getAttribLocation(programa, "aCor");
+const locMVP = gl.getUniformLocation(programa, "uMVP");
+const locModelo = gl.getUniformLocation(programa, "uModelo");
+const locPonto = gl.getUniformLocation(programa, "uPonto");
+
+function criarBuffer(malha) {
+  function buf(dados) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+    return b;
+  }
+  return { pos: buf(malha.pos), nor: buf(malha.nor), cor: buf(malha.cor), total: malha.pos.length / 3 };
+}
+const malhaTerreno = criarBuffer(terreno());
+const malhaColina = criarBuffer(cone(1, 1, 9, "#b96a44"));
+const malhaCorpo = criarBuffer(caixa(2.7, 0.85, 1.65, "#d8cfc0"));
+const malhaConves = criarBuffer(caixa(2.2, 0.22, 1.35, "#b5522f"));
+const malhaPainel = criarBuffer(caixa(1.7, 0.07, 1.15, "#274156"));
+const malhaRoda = criarBuffer(cilindro(0.44, 0.34, 14, "#33261f"));
+const malhaCubo = criarBuffer(cilindro(0.17, 0.38, 10, "#c9bda6"));
+const malhaPerna = criarBuffer(caixa(0.14, 0.95, 0.14, "#8d8578"));
+const malhaMastro = criarBuffer(cilindro(0.09, 1.35, 8, "#8d8578"));
+const malhaCabeca = criarBuffer(caixa(0.62, 0.34, 0.42, "#d8cfc0"));
+const malhaOlho = criarBuffer(cilindro(0.085, 0.1, 10, "#1d2733"));
+const malhaAntena = criarBuffer(cone(0.55, 0.3, 14, "#e8e0d0"));
+const malhaBraco = criarBuffer(caixa(1.15, 0.13, 0.13, "#8d8578"));
+const malhaMancha = criarBuffer(cilindro(1, 0.05, 12, "#9c4626"));
+const malhasPedra = PEDRAS.map(function (p, i) { return criarBuffer(rocha(p.r, p.cor, i * 3.7 + 1)); });
+const bufPoeiraPos = gl.createBuffer();
+const bufPoeiraNor = gl.createBuffer();
+const bufPoeiraCor = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, bufPoeiraNor);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(90 * 3).fill(0).map(function (_, i) { return i % 3 === 1 ? 1 : 0; }), gl.STATIC_DRAW);
+const coresPoeira = new Float32Array(90 * 3);
+for (let i = 0; i < 90; i++) { coresPoeira.set([0.96, 0.78, 0.60], i * 3); }
+gl.bindBuffer(gl.ARRAY_BUFFER, bufPoeiraCor);
+gl.bufferData(gl.ARRAY_BUFFER, coresPoeira, gl.STATIC_DRAW);
+
+let projecao = identidade(), visao = identidade();
+function redimensionar() {
+  const r = tela.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  tela.width = Math.round(r.width * dpr);
+  tela.height = Math.round(r.height * dpr);
+  gl.viewport(0, 0, tela.width, tela.height);
+}
+function ligarAtributos(buf) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.pos);
+  gl.enableVertexAttribArray(locPos); gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.nor);
+  gl.enableVertexAttribArray(locNormal); gl.vertexAttribPointer(locNormal, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.cor);
+  gl.enableVertexAttribArray(locCor); gl.vertexAttribPointer(locCor, 3, gl.FLOAT, false, 0, 0);
+}
+function desenharMalha(buf, matModelo) {
+  ligarAtributos(buf);
+  gl.uniformMatrix4fv(locModelo, false, matModelo);
+  gl.uniformMatrix4fv(locMVP, false, multiplicar(projecao, multiplicar(visao, matModelo)));
+  gl.uniform1f(locPonto, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, buf.total);
+}
+function enrolar(x) { return ((x - deslocamento + 18) % 36 + 36) % 36 - 18; }
+function desenhar() {
+  const aspecto = tela.width / Math.max(tela.height, 1);
+  const distEfetiva = distancia * (aspecto < 1 ? 1.5 : 1);
+  projecao = perspectiva(0.82, aspecto, 0.1, 120);
+  visao = multiplicar(transladar(0, -1.15, -distEfetiva),
+    multiplicar(rotX(elevacao), rotY(azimute)));
+  gl.clearColor(0.949, 0.694, 0.514, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  desenharMalha(malhaTerreno, identidade());
+  desenharMalha(malhaColina, multiplicar(transladar(-15, 0, -17), escalar(11, 3.4, 6)));
+  desenharMalha(malhaColina, multiplicar(transladar(2, 0, -20), escalar(14, 4.2, 7)));
+  desenharMalha(malhaColina, multiplicar(transladar(17, 0, -16), escalar(10, 3, 6)));
+  for (const mancha of MANCHAS) {
+    desenharMalha(malhaMancha, multiplicar(transladar(enrolar(mancha.x), 0.03, mancha.z), escalar(mancha.r * 0.75, 1, mancha.r * 0.75)));
+  }
+  PEDRAS.forEach(function (p, i) {
+    desenharMalha(malhasPedra[i], modelo(enrolar(p.x), p.r * 0.55, p.z, 0, i * 1.3, 0));
+  });
+  const balanco = andando && !reduzido ? Math.sin(tempo * 9) * 0.03 : 0;
+  const base = transladar(0, balanco, 0);
+  function peca(buf, mat) { desenharMalha(buf, multiplicar(base, mat)); }
+  peca(malhaCorpo, modelo(0, 1.18, 0, 0, 0, 0));
+  peca(malhaConves, modelo(-0.1, 1.72, 0, 0, 0, 0));
+  peca(malhaPainel, modelo(-0.55, 1.95, 0, 0, 0, 0.16));
+  for (const wx of [-1.05, 0, 1.05]) {
+    for (const wz of [-0.98, 0.98]) {
+      peca(malhaPerna, modelo(wx * 0.82, 0.82, wz * 0.88, wz > 0 ? 0.35 : -0.35, 0, wx * -0.22));
+      peca(malhaRoda, modelo(wx, 0.44, wz, Math.PI / 2, 0, 0));
+      const giro = multiplicar(transladar(wx, 0.44, wz),
+        multiplicar(rotZ(-anguloRoda), rotX(Math.PI / 2)));
+      desenharMalha(malhaCubo, multiplicar(base, giro));
+    }
+  }
+  peca(malhaMastro, modelo(1.0, 2.35, 0, 0, 0, 0));
+  peca(malhaCabeca, modelo(1.05, 3.12, 0, 0, 0, 0));
+  peca(malhaOlho, modelo(1.38, 3.16, -0.12, 0, 0, Math.PI / 2));
+  peca(malhaOlho, modelo(1.38, 3.16, 0.12, 0, 0, Math.PI / 2));
+  peca(malhaAntena, modelo(-1.15, 2.05, -0.35, 0.9, 0, -0.5));
+  peca(malhaBraco, modelo(1.55, 0.72, 0.45, 0, -0.3, -0.55));
+  if (poeiraLigada) {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufPoeiraPos);
+    gl.bufferData(gl.ARRAY_BUFFER, poeira, gl.DYNAMIC_DRAW);
+    ligarAtributos({ pos: bufPoeiraPos, nor: bufPoeiraNor, cor: bufPoeiraCor });
+    gl.uniformMatrix4fv(locModelo, false, identidade());
+    gl.uniformMatrix4fv(locMVP, false, multiplicar(projecao, visao));
+    gl.uniform1f(locPonto, 1);
+    gl.drawArrays(gl.POINTS, 0, 90);
+    gl.disable(gl.BLEND);
+  }
+}
+function atualizar(dt) {
+  tempo += dt;
+  if (andando) { anguloRoda += dt * 4.4; deslocamento += dt * 2.4; }
+  const vento = (reduzido ? 0.25 : 0.7) + (andando ? 1.6 : 0);
+  for (let i = 0; i < 90; i++) {
+    poeira[i * 3] -= vento * dt * (0.6 + (i % 5) * 0.14);
+    poeira[i * 3 + 1] += Math.sin(tempo * 1.4 + i) * dt * 0.12;
+    if (poeira[i * 3] < -15) poeira[i * 3] = 15;
+    if (poeira[i * 3 + 1] < 0.12) poeira[i * 3 + 1] = 0.12;
+    if (poeira[i * 3 + 1] > 3) poeira[i * 3 + 1] = 3;
+  }
+}
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  if (document.hidden) { ultimo = agora; return; }
+  const dt = Math.min((agora - ultimo) / 1000 || 0, 0.05);
+  ultimo = agora;
+  atualizar(dt);
+  desenhar();
+}
+function dizer(texto) { document.getElementById("estado").textContent = texto; }
+tela.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  tela.setPointerCapture(e.pointerId);
+});
+tela.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  azimute += (e.clientX - ultimoX) * 0.008;
+  elevacao = Math.min(Math.max(elevacao + (e.clientY - ultimoY) * 0.006, 0.08), 1.15);
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+tela.addEventListener("pointerup", function () { arrastando = false; });
+tela.addEventListener("wheel", function (e) {
+  distancia = Math.min(Math.max(distancia + Math.sign(e.deltaY) * 1.1, 8), 20);
+  e.preventDefault();
+}, { passive: false });
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft") { azimute -= 0.12; e.preventDefault(); }
+  else if (e.key === "ArrowRight") { azimute += 0.12; e.preventDefault(); }
+  else if (e.key === "ArrowUp") { elevacao = Math.min(elevacao + 0.08, 1.15); e.preventDefault(); }
+  else if (e.key === "ArrowDown") { elevacao = Math.max(elevacao - 0.08, 0.08); e.preventDefault(); }
+});
+document.getElementById("btn-andar").addEventListener("click", function () {
+  andando = !andando;
+  this.textContent = andando ? "Parar" : "Andar";
+  dizer(andando ? "Andando. Rodas girando, poeira subindo." : "Parado de novo. Bah, que silêncio.");
+});
+document.getElementById("btn-poeira").addEventListener("click", function () {
+  poeiraLigada = !poeiraLigada;
+  this.textContent = poeiraLigada ? "Poeira: ligada" : "Poeira: desligada";
+  dizer(poeiraLigada ? "Poeira de volta no vento." : "Ar limpo. Dá pra ver longe.");
+});
+document.getElementById("btn-camera").addEventListener("click", function () {
+  indiceVista = (indiceVista + 1) % VISTAS.length;
+  azimute = VISTAS[indiceVista].azimute;
+  elevacao = VISTAS[indiceVista].elevacao;
+  distancia = VISTAS[indiceVista].distancia;
+  dizer("Vista " + (indiceVista + 1) + " de 3. Arrasta pra ajustar.");
+});
+window.addEventListener("resize", redimensionar);
+redimensionar();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

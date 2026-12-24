@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Colar de pérolas sobre veludo — hiper-realismo WebGL</title>
+<style>
+  /* Cena limpa: veludo é o fundo, pérola é a protagonista. Painéis sólidos. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #0d0508; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #f3e7d7; }
+  #palco { position: fixed; inset: 0; display: block; width: 100%; height: 100%;
+           cursor: grab; touch-action: none; }
+  #palco.arrastando { cursor: grabbing; }
+  .painel { position: fixed; z-index: 3; background: #170a10; border: 1px solid #6d4a2f;
+            box-shadow: 0 10px 34px rgba(0,0,0,.62); }
+  #cabecalho { top: 18px; left: 18px; max-width: 340px; padding: 16px 18px 14px; }
+  #cabecalho .olho { font-family: Verdana, Geneva, sans-serif; font-size: 10px;
+                     letter-spacing: .32em; text-transform: uppercase; color: #c99a5b; }
+  #cabecalho h1 { font-size: 27px; font-weight: normal; line-height: 1.12; margin: 7px 0 8px; }
+  #cabecalho p { font-size: 13.5px; line-height: 1.55; color: #d9c6ae; }
+  #cabecalho .ficha { margin-top: 11px; padding-top: 10px; border-top: 1px solid #3c222c;
+                      font-family: Verdana, Geneva, sans-serif; font-size: 10.5px;
+                      line-height: 1.9; letter-spacing: .04em; color: #b99f83; }
+  #cabecalho .ficha b { color: #ecd9ba; font-weight: normal; }
+  #controles { left: 18px; bottom: 18px; padding: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+  #controles button { font-family: Verdana, Geneva, sans-serif; font-size: 11px;
+                      letter-spacing: .06em; color: #f0dfc4; background: #2a121c;
+                      border: 1px solid #7a5636; padding: 9px 13px; cursor: pointer; }
+  #controles button:hover { background: #3a1a28; }
+  #controles button:focus-visible { outline: 2px solid #e8bd7d; outline-offset: 2px; }
+  #controles button[aria-pressed="true"] { background: #6d4a2f; color: #fff4e0; }
+  #dica { right: 18px; bottom: 18px; padding: 10px 14px;
+          font-family: Verdana, Geneva, sans-serif; font-size: 10.5px;
+          letter-spacing: .05em; color: #cbb28f; }
+  #erro { position: fixed; inset: 0; z-index: 9; display: none; place-items: center;
+          background: #170a10; color: #f3e7d7; padding: 28px; text-align: center;
+          font-size: 16px; line-height: 1.6; }
+  @media (max-width: 640px) {
+    #cabecalho { max-width: calc(100vw - 36px); padding: 12px 14px; }
+    #cabecalho h1 { font-size: 21px; }
+    #cabecalho p, #cabecalho .ficha { display: none; }
+    #dica { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    /* Sem órbita automática nem deriva de luz: a cena nasce parada. */
+    #controles button { transition: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="palco" aria-label="Colar de pérolas com nós de seda sobre veludo bordô escuro, em três dimensões"></canvas>
+
+<header class="painel" id="cabecalho">
+  <div class="olho">Joalheria · estudo de luz</div>
+  <h1>Colar de pérolas<br>sobre veludo</h1>
+  <p>Trinta e nove pérolas graduadas, amarradas uma a uma com nós de seda,
+     pousadas num veludo bordô quase preto. O brilho nacarado muda de cor
+     conforme o ângulo — rosa, verde e azul de filme fino, não tinta.</p>
+  <div class="ficha">
+    MATERIAL <b>nácar iridescente, F0 0,045</b><br>
+    FUNDO <b>veludo com sheen e pelo</b><br>
+    LUZ <b>softbox quente + recorte frio</b>
+  </div>
+</header>
+
+<nav class="painel" id="controles" aria-label="Controles da cena">
+  <button id="btn-orbita" type="button" aria-pressed="true">Pausar órbita</button>
+  <button id="btn-luz" type="button" aria-pressed="false">Luz fria de vitrine</button>
+  <button id="btn-feixe" type="button" aria-pressed="false">Fechar no fecho</button>
+  <button id="btn-reset" type="button">Reenquadrar</button>
+</nav>
+
+<div class="painel" id="dica">arraste para orbitar · roda ou pinça para aproximar · setas também giram</div>
+<div id="erro"><p>Este estudo precisa de WebGL para acender as pérolas.<br>
+  Tente um navegador com aceleração gráfica ligada.</p></div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Colar de pérolas sobre veludo escuro — WebGL puro, offline, sem libs.
+   PBR próprio: GGX + Smith + Fresnel de Schlick, filme fino nacarado,
+   ambiente procedural com cards (softboxes com borda), ACES, sombra de
+   contato analítica dura por pérola e sheen retrorrefletivo no veludo.
+   Nada de plástico: roughness/tint variam, micro-relevo quebra o highlight.
+   ===================================================================== */
+
+const canvas = document.getElementById("palco");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false }) ||
+           canvas.getContext("experimental-webgl");
+if (!gl) { document.getElementById("erro").style.display = "grid"; throw new Error("sem webgl"); }
+
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------------- shaders ---------------- */
+const VS = `
+attribute vec3 aPos;
+attribute vec3 aNor;
+attribute vec2 aUv;
+uniform mat4 uMVP;
+uniform mat4 uModelo;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUv;
+void main() {
+  vec4 mundo = uModelo * vec4(aPos, 1.0);
+  vMundo = mundo.xyz;
+  vNormal = normalize(mat3(uModelo[0].xyz, uModelo[1].xyz, uModelo[2].xyz) * aNor);
+  vUv = aUv;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+
+const FS = `
+precision highp float;
+varying vec3 vMundo;
+varying vec3 vNormal;
+varying vec2 vUv;
+
+uniform vec3  uOlho;        /* posição da câmara */
+uniform vec3  uLuzDir;      /* direção PARA a luz principal */
+uniform vec3  uLuzCor;      /* cor/intensidade da luz principal */
+uniform vec3  uRecorteDir;  /* luz fria de recorte, atrás */
+uniform float uTempo;
+uniform int   uModo;        /* 0 veludo, 1 pérola, 2 nó de seda, 3 ouro */
+uniform vec3  uTint;        /* tint individual da pérola / do material */
+uniform float uSemente;     /* semente por pérola: espessura do filme, imperfeição */
+uniform vec4  uPerolas[44]; /* xz = centro, z = raio, w = altura do centro */
+
+/* ---------- ruído procedural (sem textura externa) ---------- */
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float ruido(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+             mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { v += a * ruido(p); p = p * 2.03 + vec2(17.3, 9.1); a *= 0.5; }
+  return v;
+}
+
+/* ---------- ambiente procedural com cards ----------
+   Softboxes retangulares com borda: é a borda do card refletida na
+   pérola que separa nácar de bolinha de plástico. */
+float card(vec3 d, vec3 centro, vec3 eixoU, vec3 eixoV, vec2 metade, float suavidade) {
+  float denom = dot(d, centro);
+  if (denom <= 0.05) return 0.0;
+  vec3 p = d / denom - centro;
+  vec2 q = vec2(dot(p, eixoU), dot(p, eixoV));
+  vec2 borda = smoothstep(metade, metade * (1.0 - suavidade), abs(q));
+  return borda.x * borda.y;
+}
+vec3 ambiente(vec3 d) {
+  /* sala escura: teto levemente quente, chão quase preto */
+  vec3 cor = mix(vec3(0.012, 0.006, 0.010), vec3(0.055, 0.040, 0.038),
+                 smoothstep(-0.7, 0.9, d.y));
+  /* softbox principal, alto à esquerda — retângulo alongado */
+  cor += uLuzCor * 2.6 * card(d, normalize(vec3(-0.55, 0.85, 0.35)),
+                               normalize(vec3(0.84, 0.0, 0.54)),
+                               normalize(vec3(-0.46, 0.62, 0.64)),
+                               vec2(0.85, 0.34), 0.35);
+  /* faixa fina e fria à direita: fio de luz que desenha o contorno */
+  cor += vec3(0.55, 0.68, 0.95) * 1.5 * card(d, normalize(vec3(0.95, 0.28, -0.25)),
+                               normalize(vec3(0.0, 1.0, 0.0)),
+                               normalize(vec3(0.26, 0.0, 0.97)),
+                               vec2(0.10, 0.85), 0.5);
+  /* card baixo e fraco à frente: levanta a parte de baixo da pérola */
+  cor += vec3(0.9, 0.72, 0.55) * 0.35 * card(d, normalize(vec3(0.15, -0.35, 0.92)),
+                               normalize(vec3(1.0, 0.0, 0.0)),
+                               normalize(vec3(0.0, 0.94, 0.34)),
+                               vec2(1.1, 0.30), 0.7);
+  return cor;
+}
+
+/* ---------- PBR: GGX, Smith, Schlick ---------- */
+float distribuicaoGGX(float nDotH, float rugosidade) {
+  float a = rugosidade * rugosidade;
+  float a2 = a * a;
+  float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * d * d);
+}
+float geometriaSmith(float nDotV, float nDotL, float rugosidade) {
+  float k = rugosidade * rugosidade * 0.5;
+  float gv = nDotV / (nDotV * (1.0 - k) + k);
+  float gl2 = nDotL / (nDotL * (1.0 - k) + k);
+  return gv * gl2;
+}
+vec3 fresnelSchlick(float cosT, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+
+/* ---------- filme fino do nácar ----------
+   Interferência em camada de aragonita: a fase depende do ângulo e da
+   espessura (que varia por pérola e por mancha). Paleta cosseno suave:
+   rosa -> verde -> azul, sempre pastel, nunca arco-íris de brinquedo. */
+vec3 iridescencia(float cosT, float espessuraNm) {
+  float caminho = 2.0 * 1.56 * espessuraNm * sqrt(max(0.0, 1.0 - (1.0 - cosT * cosT) / 2.43));
+  vec3 fase = caminho / vec3(650.0, 530.0, 460.0);
+  vec3 cor = 0.5 + 0.5 * cos(6.2831853 * (fase + vec3(0.00, 0.10, 0.22)));
+  return mix(vec3(0.92), cor, 0.72);
+}
+
+/* ACES fílmico (aproximação de Narkowicz) + gama */
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = normalize(uOlho - vMundo);
+  vec3 L = normalize(uLuzDir);
+  vec3 H = normalize(L + V);
+  float nDotV = max(dot(N, V), 0.0);
+  float nDotL = max(dot(N, L), 0.0);
+  float nDotH = max(dot(N, H), 0.0);
+  vec3 cor = vec3(0.0);
+
+  if (uModo == 0) {
+    /* ================= VELUDO =================
+       Bordô quase preto, pelo direcional, sheen que acende no rasante
+       e retrorreflexão quando a luz vem de trás do tecido. */
+    vec2 p = vMundo.xz;
+    /* direção do pelo gira devagar com manchas grandes (mão passada) */
+    float giro = (fbm(p * 0.55) - 0.5) * 2.4;
+    mat2 rot = mat2(cos(giro), -sin(giro), sin(giro), cos(giro));
+    vec2 peloUv = rot * p;
+    float pelo = ruido(vec2(peloUv.x * 340.0, peloUv.y * 46.0));
+    float pelo2 = ruido(vec2(peloUv.x * 720.0 + 31.0, peloUv.y * 110.0));
+    float mancha = fbm(p * 1.7 + 4.0);
+    /* micro-normal do pelo: quebra a luz em fiozinhos, não em plástico */
+    vec3 Np = normalize(N + vec3(pelo - 0.5, 0.0, pelo2 - 0.5) * 0.22);
+
+    vec3 albedo = mix(vec3(0.045, 0.008, 0.016), vec3(0.105, 0.020, 0.034), mancha);
+    albedo *= 0.82 + 0.36 * pelo;
+
+    /* difusa macia com wrap: veludo não tem terminador duro */
+    float wrap = pow(clamp((dot(Np, L) + 0.65) / 1.65, 0.0, 1.0), 1.6);
+    cor += albedo * uLuzCor * wrap * 1.15;
+
+    /* sheen de veludo (Ashikhmin simplificado): anel de luz no rasante */
+    float rasante = pow(1.0 - max(dot(Np, V), 0.0), 3.0);
+    float retro = pow(max(dot(V, -L), 0.0), 2.0);
+    vec3 sheenCor = vec3(0.42, 0.10, 0.16);
+    cor += sheenCor * rasante * (0.10 + 0.55 * retro + 0.35 * wrap) * uLuzCor;
+    /* recorte frio desenha as dobras ao fundo */
+    float rec = pow(clamp((dot(Np, normalize(uRecorteDir)) + 0.5) / 1.5, 0.0, 1.0), 2.0);
+    cor += vec3(0.10, 0.13, 0.22) * rec * rasante * 0.8;
+
+    /* fiapos e poeira mínima: pontinhos raros que pegam luz */
+    float fiapo = step(0.9985, hash(floor(p * 260.0)));
+    cor += vec3(0.35, 0.28, 0.22) * fiapo * wrap;
+
+    /* ---- sombra de contato dura de cada pérola ----
+       Núcleo escuro e definido colado na base (deslocado contra a luz)
+       + halo curto. Sem isto a pérola flutua; com isto ela pousa. */
+    float sombra = 1.0;
+    vec2 desloc = -normalize(uLuzDir.xz + vec2(0.0001)) * 0.55;
+    for (int i = 0; i < 44; i++) {
+      vec4 pe = uPerolas[i];
+      if (pe.z <= 0.001) continue;
+      vec2 centro = pe.xy + desloc * pe.z;
+      float d = length((p - centro) / vec2(1.0, 0.82));
+      float nucleo = smoothstep(pe.z * 1.06, pe.z * 0.78, d);
+      float halo = smoothstep(pe.z * 1.85, pe.z * 0.95, d);
+      sombra *= 1.0 - 0.62 * nucleo - 0.20 * halo * (1.0 - nucleo);
+    }
+    cor *= sombra;
+
+    /* vinheta de distância: o tecido some no escuro, sem borda de palco */
+    float dist = length(p);
+    cor *= mix(1.0, 0.06, smoothstep(4.6, 10.5, dist));
+  }
+  else if (uModo == 1) {
+    /* ================= PÉROLA =================
+       Nácar: corpo creme translúcido + filme fino iridescente +
+       reflexo de card com borda. Roughness varia com micro-relevo. */
+    /* micro-relevo de crescimento: anéis finíssimos e ondulação */
+    float anel = sin(vUv.y * 140.0 + fbm(vUv * vec2(6.0, 3.0) + uSemente) * 5.0);
+    float ondula = fbm(vUv * vec2(9.0, 6.0) + uSemente * 7.0);
+    vec3 tangente = normalize(cross(vec3(0.0, 1.0, 0.0), N) + vec3(0.001));
+    vec3 bitang = cross(N, tangente);
+    vec3 Np = normalize(N + (tangente * (ondula - 0.5) + bitang * anel * 0.12) * 0.055);
+    float ndv = max(dot(Np, V), 0.0);
+    float ndl = max(dot(Np, L), 0.0);
+    float ndh = max(dot(Np, H), 0.0);
+
+    float rugosidade = clamp(0.16 + 0.20 * ondula + 0.05 * anel, 0.10, 0.42);
+    float espessura = 340.0 + 260.0 * fract(uSemente * 0.618) + 90.0 * (ondula - 0.5);
+    vec3 irid = iridescencia(ndv, espessura);
+    float fres = pow(1.0 - ndv, 3.0);
+
+    /* corpo: difusa com wrap forte (luz entra e espalha no nácar) */
+    float wrap = pow(clamp((dot(Np, L) + 0.72) / 1.72, 0.0, 1.0), 1.35);
+    vec3 corpo = uTint * mix(vec3(1.0), irid, 0.28 + 0.30 * fres);
+    cor += corpo * uLuzCor * wrap * 0.62;
+
+    /* translucidez: contra a luz a pérola acende por dentro, quente */
+    float atraves = pow(max(dot(V, -L), 0.0), 3.0) * pow(1.0 - ndv, 1.5);
+    cor += vec3(1.0, 0.78, 0.62) * atraves * uLuzCor * 0.55;
+
+    /* especular direto GGX, apertado mas não espelho */
+    vec3 f0 = mix(vec3(0.045), irid * 0.16, 0.65);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
+    float D = distribuicaoGGX(ndh, rugosidade);
+    float G = geometriaSmith(ndv, ndl, rugosidade);
+    cor += (D * G * F / max(4.0 * ndv * ndl, 0.001)) * uLuzCor * ndl;
+
+    /* reflexo do ambiente: cards com borda, tingidos pelo filme fino.
+       É aqui que mora o "lustre" — borda de softbox, não bolha branca. */
+    vec3 R = reflect(-V, Np);
+    R.y = abs(R.y) * 0.92 + 0.08;
+    vec3 refl = ambiente(R);
+    vec3 fAmb = fresnelSchlick(ndv, f0);
+    cor += refl * fAmb * mix(vec3(1.0), irid, 0.55) * 2.1;
+
+    /* recorte frio atrás: fio azulado no contorno superior */
+    vec3 L2 = normalize(uRecorteDir);
+    vec3 H2 = normalize(L2 + V);
+    float esp2 = distribuicaoGGX(max(dot(Np, H2), 0.0), 0.22) *
+                 max(dot(Np, L2), 0.0);
+    cor += vec3(0.45, 0.60, 0.95) * esp2 * 0.10 * (0.35 + fres);
+
+    /* oclusão embaixo: a barriga da pérola escurece junto ao veludo */
+    float ao = mix(0.42, 1.0, smoothstep(-0.85, 0.25, N.y));
+    cor *= ao;
+  }
+  else if (uModo == 2) {
+    /* ================= NÓ DE SEDA =================
+       Fio torcido entre as pérolas: sheen anisotrópico simplificado,
+       listras de torção ao longo do nó, cor de seda envelhecida. */
+    float torcao = 0.5 + 0.5 * sin((vUv.x * 26.0 + vUv.y * 7.0) * 6.2831);
+    vec3 albedo = uTint * (0.72 + 0.38 * torcao);
+    float wrap = pow(clamp((nDotL + 0.55) / 1.55, 0.0, 1.0), 1.4);
+    cor += albedo * uLuzCor * wrap * 0.8;
+    vec3 R = reflect(-V, N);
+    float sheen = pow(1.0 - nDotV, 2.5);
+    cor += ambiente(R) * (0.05 + 0.30 * sheen) * vec3(1.0, 0.9, 0.78);
+    float D = distribuicaoGGX(nDotH, 0.38);
+    cor += D * nDotL * uLuzCor * 0.045;
+    cor *= mix(0.5, 1.0, smoothstep(-0.8, 0.3, N.y));
+  }
+  else {
+    /* ================= OURO DO FECHO =================
+       Metal de verdade: F0 dourado, sem difusa, roughness riscada. */
+    float risco = fbm(vec2(vUv.x * 90.0, vUv.y * 7.0));
+    float rugosidade = clamp(0.20 + 0.22 * risco, 0.14, 0.45);
+    vec3 f0 = vec3(1.0, 0.71, 0.29);
+    vec3 R = reflect(-V, N);
+    cor += ambiente(R) * fresnelSchlick(nDotV, f0) * 1.9;
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), f0);
+    float D = distribuicaoGGX(nDotH, rugosidade);
+    float G = geometriaSmith(nDotV, nDotL, rugosidade);
+    cor += (D * G * F / max(4.0 * nDotV * nDotL, 0.001)) * uLuzCor * nDotL;
+    cor *= mix(0.55, 1.0, smoothstep(-0.9, 0.2, N.y));
+  }
+
+  /* exposição, ACES e gama — contraste real, highlight sem estourar */
+  cor *= 1.18;
+  cor = aces(cor);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  gl_FragColor = vec4(cor, 1.0);
+}`;
+
+/* ---------------- compilação ---------------- */
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo);
+  gl.shaderSource(s, fonte);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+  throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const loc = {};
+["aPos", "aNor", "aUv"].forEach(n => loc[n] = gl.getAttribLocation(prog, n));
+["uMVP", "uModelo", "uOlho", "uLuzDir", "uLuzCor", "uRecorteDir", "uTempo",
+ "uModo", "uTint", "uSemente", "uPerolas[0]"].forEach(n => loc[n] = gl.getUniformLocation(prog, n));
+
+/* ---------------- matrizes mínimas ---------------- */
+function identidade() { return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]; }
+function multiplicar(a, b) {
+  const r = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let l = 0; l < 4; l++)
+    for (let k = 0; k < 4; k++) r[c * 4 + l] += a[k * 4 + l] * b[c * 4 + k];
+  return r;
+}
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), nf = 1 / (perto - longe);
+  return [f / aspecto,0,0,0, 0,f,0,0, 0,0,(longe + perto) * nf,-1, 0,0,2 * longe * perto * nf,0];
+}
+function olharDe(olho, alvo, cima) {
+  const z = normalizar(sub(olho, alvo));
+  const x = normalizar(cruzar(cima, z));
+  const y = cruzar(z, x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+          -dot(x, olho), -dot(y, olho), -dot(z, olho), 1];
+}
+function compor(px, py, pz, rx, ry, rz, sx, sy, sz) {
+  const cx = Math.cos(rx), sxr = Math.sin(rx);
+  const cy = Math.cos(ry), syr = Math.sin(ry);
+  const cz = Math.cos(rz), szr = Math.sin(rz);
+  const m = [
+    cy * cz,            cx * szr + sxr * syr * cz,  sxr * szr - cx * syr * cz, 0,
+    -cy * szr,          cx * cz - sxr * syr * szr,  sxr * cz + cx * syr * szr, 0,
+    syr,                -sxr * cy,                  cx * cy,                   0,
+    0, 0, 0, 1
+  ];
+  /* escala entra nas colunas, translação na última */
+  m[0] *= sx; m[1] *= sx; m[2] *= sx;
+  m[4] *= sy; m[5] *= sy; m[6] *= sy;
+  m[8] *= sz; m[9] *= sz; m[10] *= sz;
+  m[12] = px; m[13] = py; m[14] = pz;
+  return m;
+}
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cruzar(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function normalizar(a) {
+  const l = Math.hypot(a[0], a[1], a[2]) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+}
+
+/* ---------------- geometrias ---------------- */
+function enviarBuffer(dados, tamanho, atributo) {
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(atributo);
+  gl.vertexAttribPointer(atributo, tamanho, gl.FLOAT, false, 0, 0);
+  return buf;
+}
+function criarMalha(pos, nor, uv, idx) {
+  return { pos, nor, uv, idx, qtd: idx.length,
+           bufIdx: (() => { const b = gl.createBuffer();
+             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+             return b; })(),
+           bufPos: enviarBuffer(pos, 3, loc.aPos),
+           bufNor: enviarBuffer(nor, 3, loc.aNor),
+           bufUv:  enviarBuffer(uv, 2, loc.aUv) };
+}
+gl.getExtension("OES_element_index_uint");
+
+function esfera(segU, segV) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= segV; j++) {
+    const phi = j / segV * Math.PI;
+    for (let i = 0; i <= segU; i++) {
+      const teta = i / segU * Math.PI * 2;
+      const x = Math.sin(phi) * Math.cos(teta);
+      const y = Math.cos(phi);
+      const z = Math.sin(phi) * Math.sin(teta);
+      pos.push(x, y, z); nor.push(x, y, z); uv.push(i / segU, j / segV);
+    }
+  }
+  for (let j = 0; j < segV; j++) for (let i = 0; i < segU; i++) {
+    const a = j * (segU + 1) + i, b = a + segU + 1;
+    idx.push(a, a + 1, b, b, a + 1, b + 1); /* winding p/ fora */
+  }
+  return criarMalha(pos, nor, uv, idx);
+}
+
+function toro(segU, segV, raioTubo) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= segV; j++) {
+    const phi = j / segV * Math.PI * 2;
+    for (let i = 0; i <= segU; i++) {
+      const teta = i / segU * Math.PI * 2;
+      const cx = Math.cos(teta), sz = Math.sin(teta);
+      const x = cx * (1 + raioTubo * Math.cos(phi));
+      const y = raioTubo * Math.sin(phi);
+      const z = sz * (1 + raioTubo * Math.cos(phi));
+      pos.push(x, y, z);
+      nor.push(cx * Math.cos(phi), Math.sin(phi), sz * Math.cos(phi));
+      uv.push(i / segU, j / segV);
+    }
+  }
+  for (let j = 0; j < segV; j++) for (let i = 0; i < segU; i++) {
+    const a = j * (segU + 1) + i, b = a + segU + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  return criarMalha(pos, nor, uv, idx);
+}
+
+function cilindro(seg, afunila) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= 1; j++) {
+    const y = j - 0.5, r = j === 0 ? 1 : afunila;
+    for (let i = 0; i <= seg; i++) {
+      const t = i / seg * Math.PI * 2;
+      pos.push(Math.cos(t) * r, y, Math.sin(t) * r);
+      nor.push(Math.cos(t), (1 - afunila) * 0.6, Math.sin(t));
+      uv.push(i / seg, j);
+    }
+  }
+  for (let i = 0; i < seg; i++) {
+    const a = i, b = i + seg + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  /* tampa de cima */
+  const centro = pos.length / 3;
+  pos.push(0, 0.5, 0); nor.push(0, 1, 0); uv.push(0.5, 1);
+  for (let i = 0; i < seg; i++) idx.push(centro, seg + 1 + i + 1, seg + 1 + i);
+  return criarMalha(pos, nor, uv, idx);
+}
+
+/* Altura do veludo: dobras suaves, achatadas onde o colar pousa para a
+   pérola assentar sem atravessar nem flutuar. Mesma função posiciona
+   pérolas, nós e fecho. */
+function alturaVeludo(x, z) {
+  let h = 0.16 * Math.sin(x * 0.85 + 1.3) * Math.cos(z * 0.7 - 0.6)
+        + 0.10 * Math.sin((x * 0.62 + z * 1.05) * 1.55)
+        + 0.05 * Math.sin(x * 2.3 - z * 1.7);
+  /* crista de dobra diagonal ao fundo, como tecido puxado */
+  const crista = Math.exp(-Math.pow((z + 2.9 - x * 0.22) * 1.15, 2));
+  h += 0.34 * crista;
+  const crista2 = Math.exp(-Math.pow((x - 3.6 + z * 0.3) * 1.3, 2));
+  h += 0.22 * crista2;
+  /* miolo calmo sob o colar */
+  const dElipse = Math.hypot(x / 3.1, z / 2.35);
+  const calma = 0.18 + 0.82 * Math.min(1, Math.max(0, (dElipse - 0.72) / 0.75));
+  return h * calma - 0.05;
+}
+
+function planoVeludo(tamanho, seg) {
+  const pos = [], nor = [], uv = [], idx = [];
+  for (let j = 0; j <= seg; j++) {
+    for (let i = 0; i <= seg; i++) {
+      const x = (i / seg - 0.5) * tamanho;
+      const z = (j / seg - 0.5) * tamanho;
+      const h = alturaVeludo(x, z);
+      const e = 0.06;
+      const hx = alturaVeludo(x + e, z) - alturaVeludo(x - e, z);
+      const hz = alturaVeludo(x, z + e) - alturaVeludo(x, z - e);
+      const n = normalizar([-hx / (2 * e), 1, -hz / (2 * e)]);
+      pos.push(x, h, z); nor.push(n[0], n[1], n[2]); uv.push(i / seg, j / seg);
+    }
+  }
+  for (let j = 0; j < seg; j++) for (let i = 0; i < seg; i++) {
+    const a = j * (seg + 1) + i, b = a + seg + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  return criarMalha(pos, nor, uv, idx);
+}
+
+/* ---------------- o colar ----------------
+   Elipse pousada, levemente girada, pérolas graduadas (maiores na
+   frente), vão atrás para o fecho de ouro. Nós de seda entre todas. */
+const TOTAL_PEROLAS = 39;
+const perolas = [];
+const nos = [];
+(function montarColar() {
+  const rx = 2.55, rz = 1.82, giroColar = -0.16;
+  const cg = Math.cos(giroColar), sg = Math.sin(giroColar);
+  /* arco útil: deixa vão de ~0,62 rad atrás (topo, longe da câmara) */
+  const inicio = -Math.PI / 2 + 0.34;
+  const fim = Math.PI * 1.5 - 0.34;
+  let anterior = null;
+  for (let i = 0; i < TOTAL_PEROLAS; i++) {
+    const t = i / (TOTAL_PEROLAS - 1);
+    const ang = inicio + (fim - inicio) * t;
+    /* frente do colar = parte baixa da elipse (z positivo, perto) */
+    const frente = Math.max(0, Math.sin(ang));
+    const raio = 0.118 + 0.085 * Math.pow(frente, 1.25) +
+                 0.006 * Math.sin(i * 12.9898) ; /* variação de joalheria real */
+    let x = Math.cos(ang) * rx;
+    let z = Math.sin(ang) * rz;
+    const xr = x * cg - z * sg;
+    const zr = x * sg + z * cg;
+    x = xr; z = zr + 0.12;
+    const y = alturaVeludo(x, z) + raio * 0.80; /* afunda no pelo */
+    /* tint por pérola: creme, rosé e prateado se alternam de leve */
+    const sorte = (Math.sin(i * 78.233) * 43758.5453) % 1;
+    const tint = sorte > 0.72 ? [0.93, 0.88, 0.90]      /* prateada */
+               : sorte > 0.38 ? [0.97, 0.90, 0.84]      /* rosé */
+                              : [0.98, 0.94, 0.86];     /* creme clássica */
+    const oval = 0.95 + 0.05 * Math.abs(Math.sin(i * 3.7));
+    perolas.push({ x, y, z, raio, tint, semente: i * 0.731 + 0.17,
+                   giro: i * 1.618, oval });
+    if (anterior) {
+      /* nó de seda no meio do vão, um pouco mais baixo que os centros */
+      const mx = (x + anterior.x) / 2, mz = (z + anterior.z) / 2;
+      const rNo = Math.min(raio, anterior.raio) * 0.40;
+      nos.push({ x: mx, z: mz, y: alturaVeludo(mx, mz) + rNo * 1.35,
+                 raio: rNo, ang: Math.atan2(z - anterior.z, x - anterior.x) });
+    }
+    anterior = { x, z, raio };
+  }
+})();
+
+/* fecho de ouro no vão de trás: duas ponteiras cônicas, argola e barra */
+const primeira = perolas[0], ultima = perolas[perolas.length - 1];
+const fecho = {
+  x: (primeira.x + ultima.x) / 2,
+  z: (primeira.z + ultima.z) / 2 - 0.10,
+};
+fecho.y = alturaVeludo(fecho.x, fecho.z) + 0.14;
+
+const malhaEsfera = esfera(56, 40);
+const malhaNo = esfera(28, 20);
+const malhaVeludo = planoVeludo(22, 190);
+const malhaArgola = toro(48, 20, 0.30);
+const malhaPonteira = cilindro(36, 0.45);
+const malhaBarra = cilindro(24, 0.92);
+
+/* posições para a sombra de contato no shader do veludo */
+const dadosSombra = new Float32Array(44 * 4);
+perolas.forEach((p, i) => {
+  dadosSombra[i * 4] = p.x;
+  dadosSombra[i * 4 + 1] = p.z;
+  dadosSombra[i * 4 + 2] = p.raio;
+  dadosSombra[i * 4 + 3] = p.y;
+});
+
+/* ---------------- câmara e interação ---------------- */
+const vistaPadrao = { azimute: 0.32, altura: 0.86, distancia: 7.4, alvo: [0, 0.05, 0.1] };
+const vistaFecho  = { azimute: 3.05, altura: 0.62, distancia: 4.6, alvo: [fecho.x, 0.15, fecho.z + 0.5] };
+let vista = { ...vistaPadrao, alvo: [...vistaPadrao.alvo] };
+let destino = null;               /* transição suave entre enquadramentos */
+let orbitando = !reduzMovimento;
+let luzFria = false;
+let arrastando = false, ultimoX = 0, ultimoY = 0, pincaDist = 0;
+const ponteiros = new Map();
+
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  destino = null;
+  canvas.classList.add("arrastando");
+});
+canvas.addEventListener("pointermove", e => {
+  if (!ponteiros.has(e.pointerId)) return;
+  ponteiros.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ponteiros.size === 2) {
+    const [a, b] = [...ponteiros.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pincaDist > 0) vista.distancia = limitar(vista.distancia * pincaDist / d, 3.4, 12);
+    pincaDist = d;
+    return;
+  }
+  if (!arrastando) return;
+  vista.azimute -= (e.clientX - ultimoX) * 0.0052;
+  vista.altura = limitar(vista.altura + (e.clientY - ultimoY) * 0.0042, 0.18, 1.35);
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+function soltar(e) {
+  ponteiros.delete(e.pointerId);
+  if (ponteiros.size < 2) pincaDist = 0;
+  if (ponteiros.size === 0) { arrastando = false; canvas.classList.remove("arrastando"); }
+}
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  destino = null;
+  vista.distancia = limitar(vista.distancia * (1 + Math.sign(e.deltaY) * 0.08), 3.4, 12);
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  const passo = 0.09;
+  if (e.key === "ArrowLeft")  { vista.azimute += passo; destino = null; }
+  if (e.key === "ArrowRight") { vista.azimute -= passo; destino = null; }
+  if (e.key === "ArrowUp")    { vista.altura = limitar(vista.altura + 0.05, 0.18, 1.35); destino = null; }
+  if (e.key === "ArrowDown")  { vista.altura = limitar(vista.altura - 0.05, 0.18, 1.35); destino = null; }
+});
+function limitar(v, min, max) { return Math.min(max, Math.max(min, v)); }
+
+/* botões do HUD */
+const btnOrbita = document.getElementById("btn-orbita");
+const btnLuz = document.getElementById("btn-luz");
+const btnFeixe = document.getElementById("btn-feixe");
+function refletirOrbita() {
+  btnOrbita.textContent = orbitando ? "Pausar órbita" : "Retomar órbita";
+  btnOrbita.setAttribute("aria-pressed", String(orbitando));
+}
+btnOrbita.addEventListener("click", () => { orbitando = !orbitando; refletirOrbita(); });
+btnLuz.addEventListener("click", () => {
+  luzFria = !luzFria;
+  btnLuz.textContent = luzFria ? "Luz quente de ateliê" : "Luz fria de vitrine";
+  btnLuz.setAttribute("aria-pressed", String(luzFria));
+});
+btnFeixe.addEventListener("click", () => {
+  const indo = btnFeixe.getAttribute("aria-pressed") !== "true";
+  btnFeixe.setAttribute("aria-pressed", String(indo));
+  btnFeixe.textContent = indo ? "Voltar ao colar inteiro" : "Fechar no fecho";
+  destino = indo ? { ...vistaFecho, alvo: [...vistaFecho.alvo] }
+                 : { ...vistaPadrao, alvo: [...vistaPadrao.alvo] };
+});
+document.getElementById("btn-reset").addEventListener("click", () => {
+  btnFeixe.setAttribute("aria-pressed", "false");
+  btnFeixe.textContent = "Fechar no fecho";
+  destino = { ...vistaPadrao, alvo: [...vistaPadrao.alvo] };
+});
+refletirOrbita();
+
+/* ---------------- desenho ---------------- */
+function desenharMalha(malha, modelo, projecaoVista, modo, tint, semente) {
+  gl.uniformMatrix4fv(loc.uModelo, false, modelo);
+  gl.uniformMatrix4fv(loc.uMVP, false, multiplicar(projecaoVista, modelo));
+  gl.uniform1i(loc.uModo, modo);
+  gl.uniform3fv(loc.uTint, tint);
+  gl.uniform1f(loc.uSemente, semente);
+  enviarBufferExistente(malha.bufPos, 3, loc.aPos);
+  enviarBufferExistente(malha.bufNor, 3, loc.aNor);
+  enviarBufferExistente(malha.bufUv, 2, loc.aUv);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, malha.bufIdx);
+  gl.drawElements(gl.TRIANGLES, malha.qtd, gl.UNSIGNED_INT, 0);
+}
+function enviarBufferExistente(buf, tamanho, atributo) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(atributo);
+  gl.vertexAttribPointer(atributo, tamanho, gl.FLOAT, false, 0, 0);
+}
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(canvas.clientWidth * dpr);
+  const h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+
+gl.enable(gl.DEPTH_TEST);
+gl.enable(gl.CULL_FACE);
+gl.cullFace(gl.BACK);
+
+let tempoAnterior = performance.now();
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  const dt = Math.min((agora - tempoAnterior) / 1000, 0.05);
+  tempoAnterior = agora;
+  const t = agora / 1000;
+  redimensionar();
+
+  if (destino) {
+    const k = reduzMovimento ? 1 : 1 - Math.pow(0.0018, dt);
+    vista.azimute += (destino.azimute - vista.azimute) * k;
+    vista.altura += (destino.altura - vista.altura) * k;
+    vista.distancia += (destino.distancia - vista.distancia) * k;
+    for (let i = 0; i < 3; i++) vista.alvo[i] += (destino.alvo[i] - vista.alvo[i]) * k;
+    if (Math.abs(destino.distancia - vista.distancia) < 0.01) destino = null;
+  } else if (orbitando && !arrastando) {
+    vista.azimute += dt * 0.055; /* órbita lenta de vitrine */
+  }
+
+  const olho = [
+    vista.alvo[0] + vista.distancia * Math.cos(vista.altura) * Math.sin(vista.azimute),
+    vista.alvo[1] + vista.distancia * Math.sin(vista.altura),
+    vista.alvo[2] + vista.distancia * Math.cos(vista.altura) * Math.cos(vista.azimute)
+  ];
+  const proj = perspectiva(0.72, canvas.width / canvas.height, 0.1, 60);
+  const pv = multiplicar(proj, olharDe(olho, vista.alvo, [0, 1, 0]));
+
+  /* luz principal deriva de leve (parada se reduced-motion) e troca de
+     temperatura no botão: ateliê quente x vitrine fria */
+  const deriva = reduzMovimento ? 0 : Math.sin(t * 0.13) * 0.10;
+  const luzDir = normalizar([-0.55 + deriva, 0.85, 0.38]);
+  const luzCor = luzFria ? [1.55, 1.75, 2.15] : [2.35, 1.95, 1.55];
+
+  gl.clearColor(0.030, 0.012, 0.018, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniform3fv(loc.uOlho, olho);
+  gl.uniform3fv(loc.uLuzDir, luzDir);
+  gl.uniform3fv(loc.uLuzCor, luzCor);
+  gl.uniform3fv(loc.uRecorteDir, normalizar([0.75, 0.35, -0.85]));
+  gl.uniform1f(loc.uTempo, t);
+  gl.uniform4fv(loc["uPerolas[0]"], dadosSombra);
+
+  /* veludo primeiro: recebe a sombra de contato de todas as pérolas */
+  desenharMalha(malhaVeludo, identidade(), pv, 0, [1, 1, 1], 0);
+
+  /* nós de seda, escondidos entre as pérolas mas visíveis no vão */
+  for (const no of nos) {
+    const m = compor(no.x, no.y, no.z, 0, -no.ang, Math.PI / 2,
+                     no.raio * 1.5, no.raio, no.raio);
+    desenharMalha(malhaNo, m, pv, 2, [0.62, 0.54, 0.44], no.x * 3.1);
+  }
+
+  /* pérolas graduadas, cada uma com tint, oval e semente próprios */
+  for (const p of perolas) {
+    const m = compor(p.x, p.y, p.z, p.giro * 0.3, p.giro, 0,
+                     p.raio, p.raio * p.oval, p.raio);
+    desenharMalha(malhaEsfera, m, pv, 1, p.tint, p.semente);
+  }
+
+  /* fecho de ouro: ponteiras nas pontas do fio, argola e barra */
+  const dirA = Math.atan2(fecho.z - primeira.z, fecho.x - primeira.x);
+  const dirB = Math.atan2(fecho.z - ultima.z, fecho.x - ultima.x);
+  desenharMalha(malhaPonteira,
+    compor(primeira.x + Math.cos(dirA) * 0.16, fecho.y - 0.02,
+           primeira.z + Math.sin(dirA) * 0.16, 0, -dirA, Math.PI / 2,
+           0.085, 0.20, 0.085), pv, 3, [1, 1, 1], 1.7);
+  desenharMalha(malhaPonteira,
+    compor(ultima.x + Math.cos(dirB) * 0.16, fecho.y - 0.02,
+           ultima.z + Math.sin(dirB) * 0.16, 0, -dirB, Math.PI / 2,
+           0.085, 0.20, 0.085), pv, 3, [1, 1, 1], 2.9);
+  desenharMalha(malhaArgola,
+    compor(fecho.x - 0.10, fecho.y + 0.02, fecho.z, Math.PI / 2.4, 0.4, 0,
+           0.17, 0.17, 0.17), pv, 3, [1, 1, 1], 4.1);
+  desenharMalha(malhaBarra,
+    compor(fecho.x + 0.16, fecho.y + 0.01, fecho.z + 0.03, 0, 0.5, Math.PI / 2,
+           0.045, 0.34, 0.045), pv, 3, [1, 1, 1], 5.3);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

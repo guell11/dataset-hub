@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Estação Aurora — módulos girando</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;background:#0a1830;color:#eef4ff;min-height:100vh;display:flex;flex-direction:column}
+header{background:#10244a;padding:14px 20px;display:flex;flex-wrap:wrap;gap:6px 28px;align-items:baseline;justify-content:space-between}
+h1{font-size:1.35rem;margin:0}
+header p{margin:0;color:#b9cdf2;font-size:.98rem}
+main{flex:1;display:flex;align-items:center;justify-content:center;padding:14px}
+canvas{display:block;width:min(980px,100%,112vh);aspect-ratio:16/10;border-radius:18px;box-shadow:0 16px 40px rgba(0,0,0,.45);touch-action:none;background:#0b1e3a;cursor:grab}
+canvas:active{cursor:grabbing}
+footer{background:#10244a;padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center;justify-content:space-between}
+footer p{margin:0;font-size:.98rem;color:#d7e5fb;max-width:620px}
+.botoes{display:flex;gap:10px;flex-wrap:wrap}
+button{font:inherit;font-weight:700;background:#f59e0b;color:#231303;border:0;border-radius:12px;padding:10px 18px;cursor:pointer}
+button.secundario{background:#274b85;color:#eef4ff}
+button:hover{filter:brightness(1.1)}
+button:focus-visible,canvas:focus-visible{outline:3px solid #ffd97a;outline-offset:3px}
+@media (max-width:560px){h1{font-size:1.15rem}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>Estação Aurora</h1>
+<p>Quatro módulos girando no anel, bem devagarinho, pra gravidade fingir que existe.</p>
+</header>
+<main>
+<canvas id="cena" tabindex="0" aria-label="Estação espacial com anel giratório e quatro módulos coloridos em órbita, com um planeta azul inteiro ao fundo. Arraste para orbitar a câmera."></canvas>
+</main>
+<footer>
+<p>Arraste na cena para orbitar, use as setas do teclado ou os botões aqui do lado, sem aperreio.</p>
+<div class="botoes">
+<button id="botaoAnel" type="button">Pausar o anel</button>
+<button id="botaoZoom" type="button" class="secundario">Aproximar</button>
+</div>
+</footer>
+<script>
+"use strict";
+const tela=document.getElementById("cena"),gl=tela.getContext("webgl",{antialias:true});
+const botaoAnel=document.getElementById("botaoAnel"),botaoZoom=document.getElementById("botaoZoom");
+const reduzMovimento=window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let giroY=-0.55,giroX=0.38,distancia=12.5,aproximado=false;
+let anguloAnel=0,anelGirando=!reduzMovimento,arrastando=null,ultimoInstante=0,tempoCena=0;
+
+// Matrizes 4x4 em ordem de coluna
+function identidade(){return[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];}
+function multiplicar(a,b){
+ const r=new Array(16).fill(0);
+ for(let c=0;c<4;c++)for(let l=0;l<4;l++)for(let k=0;k<4;k++)
+  r[c*4+l]+=a[k*4+l]*b[c*4+k];
+ return r;
+}
+function perspectiva(fov,aspecto,perto,longe){
+ const f=1/Math.tan(fov/2),d=1/(perto-longe);
+ return[f/aspecto,0,0,0,0,f,0,0,0,0,(longe+perto)*d,-1,0,0,2*longe*perto*d,0];
+}
+function translacao(x,y,z){const m=identidade();m[12]=x;m[13]=y;m[14]=z;return m;}
+function escala(x,y,z){const m=identidade();m[0]=x;m[5]=y;m[10]=z;return m;}
+function rotacaoX(a){const c=Math.cos(a),s=Math.sin(a);return[1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1];}
+function rotacaoY(a){const c=Math.cos(a),s=Math.sin(a);return[c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1];}
+function rotacaoZ(a){const c=Math.cos(a),s=Math.sin(a);return[c,s,0,0,-s,c,0,0,0,0,1,0,0,0,0,1];}
+function compor(){
+ let m=identidade();
+ for(const parte of arguments)m=multiplicar(m,parte);
+ return m;
+}
+function transformarPonto(m,p){
+ return[m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],
+  m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
+  m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+}
+
+// Geometria feita à mão: posição + normal + cor + tipo
+// tipo: 0 fosco, 1 metal, 2 emissivo, 3 farol, 4 vidro, 5 painel, 6 radiador, 7 sombra
+function novaGeometria(){return{posicoes:[],normais:[],cores:[],tipos:[]};}
+function hexParaRgb(hex){
+ const n=parseInt(hex.slice(1),16);
+ return[((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255].map(c=>Math.pow(c,2.2));
+}
+function triangulo(g,a,b,c,cor,tipo=0,normais=null){
+ const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2];
+ const vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+ let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+ const comp=Math.hypot(nx,ny,nz)||1;nx/=comp;ny/=comp;nz/=comp;
+ const rgb=hexParaRgb(cor);
+ [a,b,c].forEach((p,i)=>{
+  const n=normais?normais[i]:[nx,ny,nz];
+  g.posicoes.push(p[0],p[1],p[2]);g.normais.push(n[0],n[1],n[2]);
+  g.cores.push(rgb[0],rgb[1],rgb[2]);g.tipos.push(tipo);
+ });
+}
+function quad(g,a,b,c,d,cor,tipo=0){
+ triangulo(g,a,b,c,cor,tipo);triangulo(g,a,c,d,cor,tipo);
+}
+function caixa(largura,altura,profundidade,cor,tipo=0){
+ const g=novaGeometria(),x=largura/2,y=altura/2,z=profundidade/2;
+ quad(g,[-x,-y,z],[x,-y,z],[x,y,z],[-x,y,z],cor,tipo);
+ quad(g,[x,-y,-z],[-x,-y,-z],[-x,y,-z],[x,y,-z],cor,tipo);
+ quad(g,[x,-y,z],[x,-y,-z],[x,y,-z],[x,y,z],cor,tipo);
+ quad(g,[-x,-y,-z],[-x,-y,z],[-x,y,z],[-x,y,-z],cor,tipo);
+ quad(g,[-x,y,z],[x,y,z],[x,y,-z],[-x,y,-z],cor,tipo);
+ quad(g,[-x,-y,-z],[x,-y,-z],[x,-y,z],[-x,-y,z],cor,tipo);
+ return g;
+}
+function cilindro(raio,altura,segmentos,cor,tipo=0,raioTopo=null){
+ const g=novaGeometria(),y=altura/2,rt=raioTopo===null?raio:raioTopo;
+ for(let i=0;i<segmentos;i++){
+  const a1=i/segmentos*Math.PI*2,a2=(i+1)/segmentos*Math.PI*2;
+  const baixo=a=>[Math.cos(a)*raio,-y,Math.sin(a)*raio];
+  const cima=a=>[Math.cos(a)*rt,y,Math.sin(a)*rt];
+  const n=a=>[Math.cos(a),0,Math.sin(a)];
+  triangulo(g,baixo(a1),baixo(a2),cima(a2),cor,tipo,[n(a1),n(a2),n(a2)]);
+  triangulo(g,baixo(a1),cima(a2),cima(a1),cor,tipo,[n(a1),n(a2),n(a1)]);
+  triangulo(g,[0,y,0],cima(a1),cima(a2),cor,tipo,[[0,1,0],[0,1,0],[0,1,0]]);
+  triangulo(g,[0,-y,0],baixo(a2),baixo(a1),cor,tipo,[[0,-1,0],[0,-1,0],[0,-1,0]]);
+ }
+ return g;
+}
+function esfera(raio,cor,tipo=0,lon=28,lat=18){
+ const g=novaGeometria();
+ const ponto=(i,j)=>{
+  const teta=i/lon*Math.PI*2,phi=j/lat*Math.PI;
+  return[raio*Math.sin(phi)*Math.cos(teta),raio*Math.cos(phi),
+   raio*Math.sin(phi)*Math.sin(teta)];
+ };
+ const normalDe=p=>{
+  const c=Math.hypot(p[0],p[1],p[2])||1;return[p[0]/c,p[1]/c,p[2]/c];
+ };
+ for(let i=0;i<lon;i++)for(let j=0;j<lat;j++){
+  const a=ponto(i,j),b=ponto(i+1,j),c=ponto(i+1,j+1),d=ponto(i,j+1);
+  triangulo(g,a,b,c,cor,tipo,[normalDe(a),normalDe(b),normalDe(c)]);
+  triangulo(g,a,c,d,cor,tipo,[normalDe(a),normalDe(c),normalDe(d)]);
+ }
+ return g;
+}
+function toro(raioMaior,raioMenor,segMaior,segMenor,cor,tipo=1){
+ const g=novaGeometria();
+ const ponto=(i,j)=>{
+  const u=i/segMaior*Math.PI*2,v=j/segMenor*Math.PI*2;
+  const anel=raioMaior+raioMenor*Math.cos(v);
+  return[anel*Math.cos(u),raioMenor*Math.sin(v),anel*Math.sin(u)];
+ };
+ const normalDe=(i,j)=>{
+  const u=i/segMaior*Math.PI*2,v=j/segMenor*Math.PI*2;
+  return[Math.cos(v)*Math.cos(u),Math.sin(v),Math.cos(v)*Math.sin(u)];
+ };
+ for(let i=0;i<segMaior;i++)for(let j=0;j<segMenor;j++){
+  const a=ponto(i,j),b=ponto(i+1,j),c=ponto(i+1,j+1),d=ponto(i,j+1);
+  triangulo(g,a,c,b,cor,tipo,[normalDe(i,j),normalDe(i+1,j+1),normalDe(i+1,j)]);
+  triangulo(g,a,d,c,cor,tipo,[normalDe(i,j),normalDe(i,j+1),normalDe(i+1,j+1)]);
+ }
+ return g;
+}
+function cone(raio,altura,segmentos,cor,tipo=0){
+ const g=novaGeometria();
+ for(let i=0;i<segmentos;i++){
+  const a1=i/segmentos*Math.PI*2,a2=(i+1)/segmentos*Math.PI*2;
+  triangulo(g,[0,altura/2,0],
+   [Math.cos(a2)*raio,-altura/2,Math.sin(a2)*raio],
+   [Math.cos(a1)*raio,-altura/2,Math.sin(a1)*raio],cor,tipo);
+ }
+ return g;
+}
+function circulo(raio,cor,tipo=7){
+ const g=novaGeometria();
+ for(let i=0;i<26;i++){
+  const a1=i/26*Math.PI*2,a2=(i+1)/26*Math.PI*2;
+  triangulo(g,[0,0,0],[Math.cos(a1)*raio,Math.sin(a1)*raio,0],
+   [Math.cos(a2)*raio,Math.sin(a2)*raio,0],cor,tipo,[[0,0,1],[0,0,1],[0,0,1]]);
+ }
+ return g;
+}
+function transformar(g,m){
+ const nova=novaGeometria();
+ for(let i=0;i<g.posicoes.length;i+=3){
+  const p=transformarPonto(m,g.posicoes.slice(i,i+3));
+  const n0=g.normais.slice(i,i+3);
+  let n=[m[0]*n0[0]+m[4]*n0[1]+m[8]*n0[2],
+   m[1]*n0[0]+m[5]*n0[1]+m[9]*n0[2],
+   m[2]*n0[0]+m[6]*n0[1]+m[10]*n0[2]];
+  const c=Math.hypot(...n)||1;n=n.map(v=>v/c);
+  nova.posicoes.push(...p);nova.normais.push(...n);
+ }
+ nova.cores=g.cores.slice();nova.tipos=g.tipos.slice();
+ return nova;
+}
+function fundir(partes){
+ const g=novaGeometria();
+ for(const parte of partes){
+  g.posicoes.push(...parte.posicoes);g.normais.push(...parte.normais);
+  g.cores.push(...parte.cores);g.tipos.push(...parte.tipos);
+ }
+ return g;
+}
+function mover(g,x,y,z){return transformar(g,translacao(x,y,z));}
+
+// Peças detalhadas da estação
+function montarModulo(corPrincipal){
+ const partes=[
+  transformar(cilindro(0.42,1.3,24,corPrincipal),rotacaoZ(Math.PI/2)),
+  transformar(cilindro(0.435,0.2,24,"#f2ede2"),compor(translacao(-0.34,0,0),rotacaoZ(Math.PI/2))),
+  transformar(cilindro(0.435,0.14,24,"#39424f",1),compor(translacao(0.42,0,0),rotacaoZ(Math.PI/2))),
+  transformar(toro(0.43,0.05,26,10,"#c9d4e4",1),compor(translacao(-0.62,0,0),rotacaoZ(Math.PI/2))),
+  transformar(toro(0.43,0.05,26,10,"#c9d4e4",1),compor(translacao(0.62,0,0),rotacaoZ(Math.PI/2))),
+  transformar(cilindro(0.23,0.34,18,"#9fb2cc",1),compor(translacao(0.82,0,0),rotacaoZ(Math.PI/2))),
+  transformar(toro(0.25,0.045,20,8,"#e8730c",1),compor(translacao(0.98,0,0),rotacaoZ(Math.PI/2))),
+  mover(cilindro(0.02,0.55,8,"#c9d4e4",1),-0.45,0.62,0),
+  mover(esfera(0.055,"#ff5a4a",3,12,8),-0.45,0.93,0),
+  mover(caixa(0.7,0.5,0.05,"#e8eef7",6),0.05,0,-0.48)
+ ];
+ for(let i=0;i<4;i++){
+  partes.push(mover(caixa(0.17,0.07,0.24,"#ffd98a",2),-0.45+i*0.3,0.415,0));
+  partes.push(transformar(caixa(0.17,0.2,0.05,"#bfe6ff",2),
+   compor(translacao(-0.45+i*0.3,0.18,0.39),rotacaoX(-0.45))));
+ }
+ for(let i=0;i<4;i++){
+  const a=i*Math.PI/2+0.4;
+  partes.push(mover(esfera(0.04,"#ffd98a",2,10,8),
+   0.99,Math.cos(a)*0.25,Math.sin(a)*0.25));
+ }
+ return fundir(partes);
+}
+function montarAnel(){
+ const partes=[toro(2.35,0.15,52,12,"#aebfd6",1)];
+ for(let i=0;i<16;i++){
+  const a=i/16*Math.PI*2;
+  const pos=compor(translacao(Math.cos(a)*2.35,0,Math.sin(a)*2.35),rotacaoY(-a));
+  partes.push(transformar(caixa(0.34,0.3,0.78,i%2?"#dbe5f2":"#f2ede2"),pos));
+  if(i%2===0)partes.push(transformar(caixa(0.2,0.06,0.4,"#ffd98a",2),
+   compor(pos,translacao(0,0.17,0))));
+ }
+ for(let i=0;i<4;i++){
+  const a=i*Math.PI/2+Math.PI/4;
+  partes.push(mover(esfera(0.06,"#ff5a4a",3,12,8),
+   Math.cos(a)*2.35,0.24,Math.sin(a)*2.35));
+ }
+ return fundir(partes);
+}
+function montarRaio(){
+ const partes=[
+  mover(caixa(1.9,0.07,0.07,"#9fb2cc",1),0,0.15,0),
+  mover(caixa(1.9,0.07,0.07,"#9fb2cc",1),0,-0.15,0)
+ ];
+ for(let i=0;i<5;i++)
+  partes.push(mover(caixa(0.06,0.36,0.06,"#7e93b3",1),-0.8+i*0.4,0,0));
+ for(let i=0;i<4;i++)
+  partes.push(transformar(caixa(0.52,0.05,0.05,"#7e93b3",1),
+   compor(translacao(-0.6+i*0.4,0,0),rotacaoZ(i%2?0.65:-0.65))));
+ return fundir(partes);
+}
+function montarPainel(){
+ const partes=[
+  caixa(2.5,1.15,0.07,"#1d4390",5),
+  mover(caixa(2.56,0.09,0.1,"#c9d4e4",1),0,0.6,0),
+  mover(caixa(2.56,0.09,0.1,"#c9d4e4",1),0,-0.6,0),
+  mover(caixa(0.09,1.24,0.1,"#c9d4e4",1),-1.27,0,0),
+  mover(caixa(0.09,1.24,0.1,"#c9d4e4",1),1.27,0,0)
+ ];
+ for(let i=0;i<8;i++)
+  partes.push(mover(caixa(0.035,1.08,0.025,"#7fb2e8",5),-1.05+i*0.3,0,0.048));
+ for(const y of[-0.38,0,0.38])
+  partes.push(mover(caixa(2.42,0.035,0.025,"#7fb2e8",5),0,y,0.048));
+ for(let i=0;i<4;i++)for(let j=0;j<3;j++)
+  if((i+j)%2===0)partes.push(mover(caixa(0.26,0.32,0.012,"#2a5cb0",5),
+   -0.9+i*0.6,-0.38+j*0.38,0.042));
+ return fundir(partes);
+}
+function montarViga(){
+ const partes=[
+  mover(caixa(7.6,0.08,0.08,"#9fb2cc",1),0,0.13,0),
+  mover(caixa(7.6,0.08,0.08,"#9fb2cc",1),0,-0.13,0)
+ ];
+ for(let x=-3.6;x<=3.6;x+=0.6)
+  partes.push(mover(caixa(0.06,0.32,0.06,"#7e93b3",1),x,0,0));
+ return fundir(partes);
+}
+function montarHub(){
+ const partes=[
+  cilindro(0.58,2.7,28,"#f2ede2"),
+  mover(toro(0.59,0.05,30,10,"#e8730c",1),0,0.95,0),
+  mover(toro(0.59,0.05,30,10,"#39424f",1),0,-0.95,0),
+  mover(toro(0.59,0.04,30,10,"#c9d4e4",1),0,0.15,0),
+  transformar(esfera(0.62,"#7fd4e8",4,28,18),compor(translacao(0,1.42,0),escala(1,0.82,1))),
+  mover(toro(0.62,0.045,30,10,"#39424f",1),0,1.42,0),
+  mover(esfera(0.2,"#ffd98a",2,16,12),0,1.5,0),
+  mover(cilindro(0.05,0.85,10,"#9fb2cc",1),0,2.25,0),
+  transformar(cone(0.55,0.45,24,"#e8eef7",1),compor(translacao(0,2.78,0),rotacaoX(2.6))),
+  mover(caixa(0.05,0.05,0.55,"#39424f",1),0,2.95,0.28),
+  mover(esfera(0.06,"#ff5a4a",3,12,8),0,2.72,0),
+  mover(cilindro(0.34,0.55,20,"#c9d4e4",1),0,-1.58,0),
+  mover(toro(0.36,0.05,22,10,"#e8730c",1),0,-1.86,0)
+ ];
+ for(let i=0;i<10;i++){
+  const a=i/10*Math.PI*2;
+  partes.push(transformar(caixa(0.2,0.24,0.06,"#ffd98a",2),
+   compor(translacao(Math.cos(a)*0.58,0.62,Math.sin(a)*0.58),rotacaoY(-a+Math.PI/2))));
+ }
+ for(const lado of[-1,1]){
+  partes.push(mover(caixa(0.07,1.15,0.72,"#e8eef7",6),lado*0.78,-0.65,0));
+  for(let i=0;i<4;i++)
+   partes.push(mover(caixa(0.03,1.05,0.05,"#9fb2cc",1),
+    lado*0.83,-0.65,-0.27+i*0.18));
+  partes.push(mover(esfera(0.045,"#ffd98a",2,10,8),lado*0.3,-1.9,0.22));
+ }
+ for(let i=0;i<4;i++){
+  const a=i*Math.PI/2;
+  partes.push(transformar(caixa(0.06,0.62,0.06,"#39424f",1),
+   compor(translacao(Math.cos(a)*0.45,1.62,Math.sin(a)*0.45),
+    rotacaoY(-a),rotacaoZ(Math.cos(a)*0.7))));
+ }
+ return fundir(partes);
+}
+
+// Shaders da estação: sol direcional, especular, emissivo, ACES
+function criarPrograma(fonteVertice,fonteFragmento){
+ function compilar(tipo,fonte){
+  const s=gl.createShader(tipo);
+  gl.shaderSource(s,fonte);gl.compileShader(s);return s;
+ }
+ const p=gl.createProgram();
+ gl.attachShader(p,compilar(gl.VERTEX_SHADER,fonteVertice));
+ gl.attachShader(p,compilar(gl.FRAGMENT_SHADER,fonteFragmento));
+ gl.linkProgram(p);return p;
+}
+const programa=criarPrograma(`
+attribute vec3 posicao;attribute vec3 normal;attribute vec3 cor;attribute float tipo;
+uniform mat4 mvp;uniform mat4 modelo;
+varying vec3 vNormal;varying vec3 vCor;varying vec3 vMundo;varying float vTipo;
+void main(){
+ vNormal=mat3(modelo)*normal;vCor=cor;vTipo=tipo;
+ vMundo=(modelo*vec4(posicao,1.0)).xyz;
+ gl_Position=mvp*vec4(posicao,1.0);
+}`,`
+precision highp float;
+varying vec3 vNormal;varying vec3 vCor;varying vec3 vMundo;varying float vTipo;
+uniform vec3 cameraPos;uniform float tempo;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+void main(){
+ vec3 sol=normalize(vec3(0.55,0.65,0.45));
+ vec3 n=normalize(vNormal);
+ vec3 vista=normalize(cameraPos-vMundo);
+ float difusa=clamp((dot(n,sol)+0.25)/1.25,0.0,1.0);
+ vec3 ambiente=mix(vec3(0.05,0.08,0.16),vec3(0.16,0.24,0.40),n.y*0.5+0.5);
+ vec3 cor=vCor*(ambiente+vec3(1.12,1.02,0.88)*difusa*1.15);
+ float alfa=1.0;
+ vec3 meio=normalize(sol+vista);
+ float especular=pow(max(dot(n,meio),0.0),48.0);
+ if(vTipo>0.5&&vTipo<1.5)cor+=vec3(0.9,0.95,1.0)*especular*0.55;
+ if(vTipo>3.5&&vTipo<4.5){
+  float fresnel=pow(1.0-max(dot(n,vista),0.0),2.5);
+  cor=mix(cor*0.55,vec3(0.45,0.80,0.95),0.35+0.55*fresnel);
+  cor+=vec3(1.0)*especular*0.8;
+ }
+ if(vTipo>4.5&&vTipo<5.5)cor+=vec3(0.55,0.75,1.0)*especular*0.9;
+ if(vTipo>5.5&&vTipo<6.5)cor+=vec3(1.0,0.55,0.30)*difusa*0.18;
+ if(vTipo>1.5&&vTipo<2.5)cor=vCor*2.1;
+ if(vTipo>2.5&&vTipo<3.5)
+  cor=vCor*(1.2+1.6*pow(0.5+0.5*sin(tempo*3.2+vMundo.x*2.0),3.0));
+ if(vTipo>6.5){cor=vCor;alfa=0.17;}
+ cor=aces(cor*1.15);
+ gl_FragColor=vec4(pow(cor,vec3(1.0/2.2)),alfa);
+}`);
+// Planeta procedural, atmosfera, lua e céu no mesmo programa (modo)
+const programaPlaneta=criarPrograma(`
+attribute vec3 posicao;attribute vec3 normal;
+uniform mat4 mvp;uniform mat4 modelo;
+varying vec3 vNormal;varying vec3 vLocal;varying vec3 vMundo;
+void main(){
+ vNormal=mat3(modelo)*normal;vLocal=posicao;
+ vMundo=(modelo*vec4(posicao,1.0)).xyz;
+ gl_Position=mvp*vec4(posicao,1.0);
+}`,`
+precision highp float;
+varying vec3 vNormal;varying vec3 vLocal;varying vec3 vMundo;
+uniform vec3 cameraPos;uniform float tempo;uniform float modo;
+vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+float hash(vec3 p){return fract(sin(dot(p,vec3(127.1,311.7,74.7)))*43758.5453);}
+float ruido(vec3 p){
+ vec3 i=floor(p);vec3 f=fract(p);f=f*f*(3.0-2.0*f);
+ return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),
+  mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+  mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),
+  mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+float fbm(vec3 p){
+ float soma=0.0;float amp=0.5;
+ for(int i=0;i<5;i++){soma+=amp*ruido(p);p*=2.07;amp*=0.5;}
+ return soma;
+}
+void main(){
+ vec3 sol=normalize(vec3(0.55,0.65,0.45));
+ vec3 dir=normalize(vLocal);
+ vec3 n=normalize(vNormal);
+ vec3 vista=normalize(cameraPos-vMundo);
+ vec3 cor;float alfa=1.0;
+ if(modo>2.5){
+  float h=clamp(dir.y*0.5+0.5,0.0,1.0);
+  cor=mix(vec3(0.012,0.05,0.11),vec3(0.002,0.008,0.035),pow(h,0.7));
+  cor+=vec3(0.0,0.10,0.14)*pow(max(dot(dir,normalize(vec3(-0.45,-0.35,-0.8))),0.0),6.0);
+ }else if(modo>0.5&&modo<1.5){
+  float fresnel=pow(1.0-abs(dot(n,vista)),3.0);
+  float dia=smoothstep(-0.4,0.5,dot(n,sol));
+  cor=vec3(0.25,0.65,1.0)*(0.35+0.65*dia);
+  alfa=fresnel*0.60;
+ }else if(modo>1.5){
+  float crateras=fbm(dir*7.0+3.1);
+  cor=mix(vec3(0.16,0.16,0.18),vec3(0.42,0.42,0.45),crateras);
+  float dia=smoothstep(-0.25,0.45,dot(n,sol));
+  cor*=0.06+1.05*dia;
+ }else{
+  float continentes=fbm(dir*2.3+vec3(4.7,1.3,8.2));
+  float detalhe=fbm(dir*7.5+vec3(9.1,2.4,5.6));
+  vec3 mar=mix(vec3(0.008,0.10,0.38),vec3(0.02,0.35,0.55),
+   smoothstep(0.38,0.54,continentes));
+  vec3 terra=mix(vec3(0.03,0.26,0.08),vec3(0.45,0.33,0.13),
+   smoothstep(0.35,0.75,detalhe+abs(dir.y)*0.25));
+  cor=mix(mar,terra,smoothstep(0.515,0.555,continentes));
+  cor=mix(cor,vec3(0.85,0.90,0.95),smoothstep(0.78,0.88,abs(dir.y)+detalhe*0.08));
+  float nuvens=fbm(dir*3.6+vec3(tempo*0.008,0.0,tempo*0.005)+7.7);
+  cor=mix(cor,vec3(0.92,0.95,0.98),smoothstep(0.52,0.72,nuvens)*0.70);
+  float dia=smoothstep(-0.18,0.38,dot(n,sol));
+  cor*=0.045+1.12*dia;
+  float fresnel=pow(1.0-max(dot(n,vista),0.0),3.0);
+  cor+=vec3(0.20,0.55,1.0)*fresnel*(0.25+0.75*dia)*0.85;
+ }
+ cor=aces(cor*1.15);
+ gl_FragColor=vec4(pow(cor,vec3(1.0/2.2)),alfa);
+}`);
+const programaEstrelas=criarPrograma(`
+attribute vec3 posicao;attribute float tamanho;attribute float brilho;
+uniform mat4 mvp;uniform float tempo;
+varying float vBrilho;
+void main(){
+ vBrilho=brilho;
+ gl_Position=mvp*vec4(posicao,1.0);
+ gl_PointSize=tamanho*(0.85+0.30*sin(tempo*2.0+brilho*37.0));
+}`,`
+precision highp float;
+varying float vBrilho;
+void main(){
+ vec2 d=gl_PointCoord-vec2(0.5);
+ float dist=dot(d,d);
+ if(dist>0.25)discard;
+ float alfa=smoothstep(0.25,0.02,dist)*(0.45+0.55*vBrilho);
+ gl_FragColor=vec4(mix(vec3(0.75,0.85,1.0),vec3(1.0,0.95,0.85),vBrilho),alfa);
+}`);
+
+function enviarGeometria(g){
+ function buffer(dados){
+  const b=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dados),gl.STATIC_DRAW);
+  return b;
+ }
+ return{pos:buffer(g.posicoes),nor:buffer(g.normais),cor:buffer(g.cores),
+  tipo:buffer(g.tipos),total:g.posicoes.length/3};
+}
+const pecas={
+ hub:enviarGeometria(montarHub()),
+ anel:enviarGeometria(montarAnel()),
+ raio:enviarGeometria(montarRaio()),
+ painel:enviarGeometria(montarPainel()),
+ viga:enviarGeometria(montarViga()),
+ planeta:enviarGeometria(esfera(3.6,"#ffffff",0,52,36)),
+ atmosfera:enviarGeometria(esfera(3.86,"#ffffff",0,52,36)),
+ lua:enviarGeometria(esfera(0.85,"#ffffff",0,32,22)),
+ ceu:enviarGeometria(esfera(90,"#ffffff",0,24,16)),
+ sombra:enviarGeometria(transformar(circulo(1.35,"#02081a",7),escala(1.7,0.72,1)))
+};
+const modulos=["#e8730c","#f2ede2","#2a9d8f","#f2c230"]
+ .map(cor=>enviarGeometria(montarModulo(cor)));
+
+const dadosEstrelas=[];
+let sementeEstrela=159001;
+function sorteioEstrela(){
+ sementeEstrela=(sementeEstrela*1664525+1013904223)>>>0;
+ return sementeEstrela/4294967296;
+}
+for(let i=0;i<420;i++){
+ const teta=sorteioEstrela()*Math.PI*2;
+ const phi=Math.acos(2*sorteioEstrela()-1),r=55;
+ dadosEstrelas.push(r*Math.sin(phi)*Math.cos(teta),
+  r*Math.cos(phi)*0.75,r*Math.sin(phi)*Math.sin(teta)-18,
+  1.4+sorteioEstrela()*2.4,sorteioEstrela());
+}
+const bufferEstrelas=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,bufferEstrelas);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(dadosEstrelas),gl.STATIC_DRAW);
+
+let projecao=identidade(),vista=identidade(),vistaFundo=identidade();
+let cameraMundo=[0,0,distancia];
+function desenharPeca(peca,modelo,vistaUsada=vista){
+ gl.useProgram(programa);
+ const loc=nome=>gl.getAttribLocation(programa,nome);
+ function ligar(nome,buffer,tamanho){
+  gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+  gl.enableVertexAttribArray(loc(nome));
+  gl.vertexAttribPointer(loc(nome),tamanho,gl.FLOAT,false,0,0);
+ }
+ ligar("posicao",peca.pos,3);ligar("normal",peca.nor,3);
+ ligar("cor",peca.cor,3);ligar("tipo",peca.tipo,1);
+ gl.uniformMatrix4fv(gl.getUniformLocation(programa,"modelo"),false,modelo);
+ gl.uniformMatrix4fv(gl.getUniformLocation(programa,"mvp"),false,
+  multiplicar(projecao,multiplicar(vistaUsada,modelo)));
+ gl.uniform3fv(gl.getUniformLocation(programa,"cameraPos"),cameraMundo);
+ gl.uniform1f(gl.getUniformLocation(programa,"tempo"),tempoCena);
+ gl.drawArrays(gl.TRIANGLES,0,peca.total);
+}
+function desenharPlaneta(peca,modelo,modo,semGravarProfundidade=false){
+ gl.useProgram(programaPlaneta);
+ const loc=nome=>gl.getAttribLocation(programaPlaneta,nome);
+ function ligar(nome,buffer){
+  gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+  gl.enableVertexAttribArray(loc(nome));
+  gl.vertexAttribPointer(loc(nome),3,gl.FLOAT,false,0,0);
+ }
+ ligar("posicao",peca.pos);ligar("normal",peca.nor);
+ gl.uniformMatrix4fv(gl.getUniformLocation(programaPlaneta,"modelo"),false,modelo);
+ gl.uniformMatrix4fv(gl.getUniformLocation(programaPlaneta,"mvp"),false,
+  multiplicar(projecao,multiplicar(vistaFundo,modelo)));
+ gl.uniform3fv(gl.getUniformLocation(programaPlaneta,"cameraPos"),cameraMundo);
+ gl.uniform1f(gl.getUniformLocation(programaPlaneta,"tempo"),tempoCena);
+ gl.uniform1f(gl.getUniformLocation(programaPlaneta,"modo"),modo);
+ if(semGravarProfundidade)gl.depthMask(false);
+ gl.drawArrays(gl.TRIANGLES,0,peca.total);
+ if(semGravarProfundidade)gl.depthMask(true);
+}
+function desenharEstrelas(){
+ gl.useProgram(programaEstrelas);
+ gl.bindBuffer(gl.ARRAY_BUFFER,bufferEstrelas);
+ const locPos=gl.getAttribLocation(programaEstrelas,"posicao");
+ const locTam=gl.getAttribLocation(programaEstrelas,"tamanho");
+ const locBri=gl.getAttribLocation(programaEstrelas,"brilho");
+ const passo=5*4;
+ [[locPos,3,0],[locTam,1,3],[locBri,1,4]].forEach(([loc,tamanho,desloc])=>{
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc,tamanho,gl.FLOAT,false,passo,desloc*4);
+ });
+ gl.uniformMatrix4fv(gl.getUniformLocation(programaEstrelas,"mvp"),false,
+  multiplicar(projecao,vistaFundo));
+ gl.uniform1f(gl.getUniformLocation(programaEstrelas,"tempo"),tempoCena);
+ gl.depthMask(false);
+ gl.drawArrays(gl.POINTS,0,dadosEstrelas.length/5);
+ gl.depthMask(true);
+}
+function desenhar(){
+ gl.viewport(0,0,tela.width,tela.height);
+ gl.clearColor(0.01,0.03,0.08,1);
+ gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.enable(gl.DEPTH_TEST);gl.enable(gl.BLEND);
+ gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+ const aspecto=tela.width/tela.height;
+ projecao=perspectiva(0.74,aspecto,0.1,220);
+ vista=compor(translacao(0,-0.95,-distancia),rotacaoX(giroX),rotacaoY(giroY));
+ vistaFundo=compor(translacao(0,-0.95,-distancia),
+  rotacaoX(giroX*0.35),rotacaoY(giroY*0.18));
+ cameraMundo=transformarPonto(compor(rotacaoY(-giroY),rotacaoX(-giroX)),
+  [0,0.2,distancia]);
+
+ desenharPlaneta(pecas.ceu,translacao(0,0,-30),3,true);
+ desenharEstrelas();
+ desenharPlaneta(pecas.lua,translacao(6.4,3.6,-16),2);
+ desenharPlaneta(pecas.planeta,translacao(-4.6,-3.1,-9.5),0);
+ desenharPlaneta(pecas.atmosfera,translacao(-4.6,-3.1,-9.5),1,true);
+ desenharPeca(pecas.sombra,translacao(-1.9,-3.55,-5.55),vistaFundo);
+
+ const flutua=reduzMovimento?0:Math.sin(tempoCena*0.9)*0.09;
+ const base=translacao(0.9,0.25+flutua,0);
+ desenharPeca(pecas.hub,base);
+ desenharPeca(pecas.viga,compor(base,translacao(0,1.05,0)));
+ for(const lado of[-1,1])
+  desenharPeca(pecas.painel,compor(base,translacao(lado*2.95,1.05,0),rotacaoX(0.28)));
+
+ const grupoAnel=compor(base,translacao(0,-0.55,0),rotacaoY(anguloAnel));
+ desenharPeca(pecas.anel,grupoAnel);
+ for(let i=0;i<4;i++){
+  const a=i*Math.PI/2;
+  desenharPeca(pecas.raio,compor(grupoAnel,rotacaoY(-a),translacao(1.42,0,0)));
+  desenharPeca(modulos[i],compor(grupoAnel,
+   translacao(Math.cos(a)*2.35,0,Math.sin(a)*2.35),rotacaoY(-a)));
+ }
+}
+function ajustarTela(){
+ const dpr=Math.min(1.6,window.devicePixelRatio||1);
+ tela.width=Math.round(tela.clientWidth*dpr);
+ tela.height=Math.round(tela.clientHeight*dpr);
+}
+window.addEventListener("resize",ajustarTela);
+function quadro(instante){
+ requestAnimationFrame(quadro);
+ if(document.hidden){ultimoInstante=instante;return;}
+ const dt=Math.min(0.05,(instante-(ultimoInstante||instante))/1000);
+ ultimoInstante=instante;
+ if(anelGirando)anguloAnel+=dt*0.32;
+ if(!reduzMovimento)tempoCena+=dt;
+ desenhar();
+}
+tela.addEventListener("pointerdown",e=>{
+ arrastando={x:e.clientX,y:e.clientY};
+ tela.setPointerCapture(e.pointerId);
+});
+tela.addEventListener("pointermove",e=>{
+ if(!arrastando)return;
+ giroY+=(e.clientX-arrastando.x)*0.008;
+ giroX=Math.max(-0.5,Math.min(1.1,giroX+(e.clientY-arrastando.y)*0.006));
+ arrastando={x:e.clientX,y:e.clientY};
+});
+tela.addEventListener("pointerup",()=>{arrastando=null;});
+tela.addEventListener("pointercancel",()=>{arrastando=null;});
+tela.addEventListener("keydown",e=>{
+ if(e.key==="ArrowLeft")giroY-=0.14;
+ else if(e.key==="ArrowRight")giroY+=0.14;
+ else if(e.key==="ArrowUp")giroX=Math.max(-0.5,giroX-0.1);
+ else if(e.key==="ArrowDown")giroX=Math.min(1.1,giroX+0.1);
+ else return;
+ e.preventDefault();
+});
+botaoAnel.addEventListener("click",()=>{
+ anelGirando=!anelGirando;
+ botaoAnel.textContent=anelGirando?"Pausar o anel":"Girar o anel";
+});
+botaoZoom.addEventListener("click",()=>{
+ aproximado=!aproximado;
+ distancia=aproximado?10.0:12.5;
+ botaoZoom.textContent=aproximado?"Afastar":"Aproximar";
+});
+if(!anelGirando)botaoAnel.textContent="Girar o anel";
+ajustarTela();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

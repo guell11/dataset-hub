@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vulcão da ilha — lava, fumaça e mar</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#10222e;color:#f4f1e6;display:flex;flex-direction:column;min-height:100vh}
+header{background:#10222e;padding:18px 28px 12px;display:flex;flex-wrap:wrap;align-items:end;gap:6px 28px}
+h1{font-size:clamp(30px,4.6vw,52px);font-weight:900;letter-spacing:-.03em;line-height:.95}
+h1 .lava{color:#ff7a1a}
+header p{font-size:15px;color:#c8d8dc;max-width:430px;line-height:1.45;padding-bottom:4px}
+main{flex:1;display:flex;padding:0 18px}
+canvas{flex:1;width:100%;min-height:440px;border-radius:28px;display:block;touch-action:none;cursor:grab;background:#79c7e3}
+canvas:active{cursor:grabbing}
+footer{background:#10222e;padding:14px 28px 20px;display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+button{font:inherit;font-weight:800;font-size:15px;border:0;border-radius:999px;padding:11px 22px;background:#223c49;color:#f4f1e6;cursor:pointer}
+button:hover{background:#2d4d5e}
+button.ativo{background:#ff7a1a;color:#2a1400}
+button:focus-visible,canvas:focus-visible{outline:3px solid #ffd23f;outline-offset:3px}
+#estado{margin-left:auto;font-size:14px;color:#9fb8bf;font-weight:600}
+@media (max-width:640px){header,footer{padding-left:18px;padding-right:18px}main{padding:0 10px}#estado{margin-left:0;width:100%}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>Vulcão da ilha,<br><span class="lava">lava descendo.</span></h1>
+<p>Arraste para girar em volta da ilha. A lava escorre pela encosta, a fumaça sobe da cratera e o mar segura tudo no lugar.</p>
+</header>
+<main>
+<canvas id="cena" tabindex="0" role="img" aria-label="Cena 3D desenhada em canvas: vulcão low-poly numa ilha cercada pelo mar, com lava descendo a encosta e fumaça saindo da cratera. Arraste para orbitar."></canvas>
+</main>
+<footer>
+<button id="btnGirar" class="ativo" type="button">Girando sozinho</button>
+<button id="btnErupcao" type="button">Erupção forte</button>
+<button id="btnEntardecer" type="button">Entardecer</button>
+<button id="btnPausar" type="button">Pausar</button>
+<span id="estado">Mar calmo, lava no ritmo normal.</span>
+</footer>
+<script>
+"use strict";
+const canvas = document.getElementById("cena");
+const ctx = canvas.getContext("2d");
+const btnGirar = document.getElementById("btnGirar");
+const btnErupcao = document.getElementById("btnErupcao");
+const btnEntardecer = document.getElementById("btnEntardecer");
+const btnPausar = document.getElementById("btnPausar");
+const estado = document.getElementById("estado");
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let largura = 960, altura = 540, dpr = 1;
+let yaw = -0.55, pitch = 0.38, alvoYaw = -0.55, alvoPitch = 0.38;
+let girando = !reduzMovimento, pausado = false, erupcao = false, entardecer = false;
+let arrastando = false, ultimoX = 0, ultimoY = 0;
+let tempoMs = 0, ultimoTs = 0, rafId = 0, acumulaFumaca = 0;
+const fumaca = [], faiscas = [], faces = [];
+const LUZ = { x: -0.55, y: 0.85, z: -0.35 };
+const ANEIS = [
+  { r: 2.15, y: 0.30 }, { r: 1.62, y: 1.25 }, { r: 1.12, y: 2.20 },
+  { r: 0.72, y: 3.00 }, { r: 0.54, y: 3.45 }
+];
+const SEG = 15;
+function pseudo(n) { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); }
+function raioVulcao(y) {
+  for (let i = 0; i < ANEIS.length - 1; i++) {
+    const a = ANEIS[i], b = ANEIS[i + 1];
+    if (y <= b.y) return a.r + (b.r - a.r) * ((y - a.y) / (b.y - a.y));
+  }
+  return ANEIS[ANEIS.length - 1].r;
+}
+function pontoAnel(anel, i, jitter, seg) {
+  const ang = (i / (seg || SEG)) * Math.PI * 2;
+  const r = anel.r * (1 + (pseudo(i * 7 + anel.y * 13) - 0.5) * jitter);
+  return { x: Math.cos(ang) * r, y: anel.y, z: Math.sin(ang) * r };
+}
+function projetar(p) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const x1 = p.x * cy - p.z * sy, z1 = p.x * sy + p.z * cy;
+  const y2 = p.y * cp + z1 * sp, z2 = z1 * cp - p.y * sp;
+  const dist = 10.2, escala = Math.min(largura, altura * 1.55) * 0.90 / (z2 + dist);
+  return { x: largura / 2 + x1 * escala, y: altura * 0.66 - y2 * escala, z: z2, escala: escala };
+}
+function sombrear(cor, pts) {
+  const a = pts[0], b = pts[1], c = pts[2];
+  const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+  const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const tam = Math.hypot(nx, ny, nz) || 1; nx /= tam; ny /= tam; nz /= tam;
+  const dif = Math.abs(nx * LUZ.x + ny * LUZ.y + nz * LUZ.z);
+  const f = 0.66 + dif * 0.48;
+  return "rgb(" + Math.min(255, cor[0] * f | 0) + "," + Math.min(255, cor[1] * f | 0) + "," + Math.min(255, cor[2] * f | 0) + ")";
+}
+function addFace(pts, cor, brilho, prio) {
+  let z = 0; for (const p of pts) z += projetar(p).z;
+  faces.push({ pts: pts, cor: brilho ? cor : sombrear(cor, pts), z: z / pts.length, prio: prio === undefined ? 1 : prio });
+}
+function faixa(anelA, anelB, corBase, jitter, seg) {
+  const total = seg || SEG;
+  for (let i = 0; i < total; i++) {
+    const j = (i + 1) % total;
+    const tom = 0.88 + pseudo(i * 3 + anelA.y * 17) * 0.24;
+    const cor = [corBase[0] * tom, corBase[1] * tom, corBase[2] * tom];
+    addFace([pontoAnel(anelA, i, jitter, total), pontoAnel(anelA, j, jitter, total),
+             pontoAnel(anelB, j, jitter, total), pontoAnel(anelB, i, jitter, total)], cor, false);
+  }
+}
+function disco(raio, y, cor, seg) {
+  const centro = { x: 0, y: y, z: 0 };
+  for (let i = 0; i < seg; i++) {
+    const a1 = i / seg * Math.PI * 2, a2 = (i + 1) / seg * Math.PI * 2;
+    const tom = 0.92 + pseudo(i * 5 + y * 9) * 0.16;
+    addFace([centro,
+      { x: Math.cos(a1) * raio, y: y, z: Math.sin(a1) * raio },
+      { x: Math.cos(a2) * raio, y: y, z: Math.sin(a2) * raio }],
+      [cor[0] * tom, cor[1] * tom, cor[2] * tom], false);
+  }
+}
+function anelPlano(r1, r2, y, cor, seg) {
+  for (let i = 0; i < seg; i++) {
+    const a1 = i / seg * Math.PI * 2, a2 = (i + 1) / seg * Math.PI * 2;
+    const tom = 0.92 + pseudo(i * 5 + y * 9) * 0.16;
+    addFace([
+      { x: Math.cos(a1) * r1, y: y, z: Math.sin(a1) * r1 },
+      { x: Math.cos(a2) * r1, y: y, z: Math.sin(a2) * r1 },
+      { x: Math.cos(a2) * r2, y: y, z: Math.sin(a2) * r2 },
+      { x: Math.cos(a1) * r2, y: y, z: Math.sin(a1) * r2 }],
+      [cor[0] * tom, cor[1] * tom, cor[2] * tom], false);
+  }
+}
+function arvore(x, z, tam, semente) {
+  const base = 0.42, topo = base + 0.55 * tam;
+  addFace([{ x: x - 0.05 * tam, y: base, z: z }, { x: x + 0.05 * tam, y: base, z: z },
+           { x: x + 0.035 * tam, y: topo, z: z }, { x: x - 0.035 * tam, y: topo, z: z }], [110, 72, 44], false);
+  const niveis = [{ r: 0.34, y: topo }, { r: 0.24, y: topo + 0.42 * tam }, { r: 0.02, y: topo + 0.95 * tam }];
+  for (let n = 0; n < 2; n++) for (let i = 0; i < 7; i++) {
+    const a1 = (i / 7 + semente) * Math.PI * 2, a2 = ((i + 1) / 7 + semente) * Math.PI * 2;
+    const r1 = niveis[n].r * tam, r2 = niveis[n + 1].r * tam;
+    addFace([
+      { x: x + Math.cos(a1) * r1, y: niveis[n].y, z: z + Math.sin(a1) * r1 },
+      { x: x + Math.cos(a2) * r1, y: niveis[n].y, z: z + Math.sin(a2) * r1 },
+      { x: x + Math.cos(a2) * r2, y: niveis[n + 1].y, z: z + Math.sin(a2) * r2 },
+      { x: x + Math.cos(a1) * r2, y: niveis[n + 1].y, z: z + Math.sin(a1) * r2 }],
+      n ? [34, 150, 84] : [24, 128, 72], false);
+  }
+}
+function rocha(x, z, tam, semente) {
+  const topo = { x: x, y: 0.42 + tam, z: z };
+  for (let i = 0; i < 5; i++) {
+    const a1 = (i / 5 + semente) * Math.PI * 2, a2 = ((i + 1) / 5 + semente) * Math.PI * 2;
+    addFace([topo,
+      { x: x + Math.cos(a1) * tam, y: 0.40, z: z + Math.sin(a1) * tam },
+      { x: x + Math.cos(a2) * tam, y: 0.40, z: z + Math.sin(a2) * tam }], [96, 92, 104], false);
+  }
+}
+function fluxoLava(angulo, larguraAng, fase) {
+  const passos = 9, vel = erupcao ? 0.55 : 0.22;
+  for (let s = 0; s < passos; s++) {
+    const t0 = s / passos, t1 = (s + 1) / passos;
+    const y0 = 3.42 - t0 * 3.05, y1 = 3.42 - t1 * 3.05;
+    const onda = ((t0 - tempoMs * 0.00012 * vel * 8 + fase) % 1 + 1) % 1;
+    const quente = onda < 0.45;
+    const cor = quente ? "rgb(255," + (150 + onda * 160 | 0) + ",30)" : "rgb(214,64,14)";
+    const larg = larguraAng * (0.55 + t0 * 0.8);
+    const p = function (y, da) {
+      const r = raioVulcao(y) + 0.045, a = angulo + da;
+      return { x: Math.cos(a) * r, y: y, z: Math.sin(a) * r };
+    };
+    addFace([p(y0, -larg), p(y0, larg), p(y1, larg * 1.15), p(y1, -larg * 1.15)], cor, true, 2);
+  }
+}
+function construirCena() {
+  faces.length = 0;
+  const passo = 2.0;
+  for (let gx = -7; gx < 7; gx++) for (let gz = -4; gz < 4; gz++) {
+    const x = gx * passo, z = gz * passo;
+    const onda = Math.sin(tempoMs * 0.0011 + gx * 1.3 + gz * 0.9) * 0.5 + 0.5;
+    const base = entardecer ? [38, 92, 128] : [18, 138, 168];
+    const tom = 0.86 + onda * 0.22 + ((gx + gz) % 2 === 0 ? 0.05 : 0);
+    addFace([{ x: x, y: 0, z: z }, { x: x + passo, y: 0, z: z },
+             { x: x + passo, y: 0, z: z + passo }, { x: x, y: 0, z: z + passo }],
+             [base[0] * tom, base[1] * tom, base[2] * tom], false, 0);
+  }
+  faixa({ r: 3.78, y: 0.02 }, { r: 3.45, y: 0.38 }, [238, 205, 140], 0.02, 30);
+  anelPlano(2.45, 3.45, 0.40, [86, 178, 92], 22);
+  anelPlano(1.95, 2.50, 0.43, [64, 160, 80], 18);
+  disco(2.0, 0.42, [70, 150, 78], 16);
+  faixa(ANEIS[0], ANEIS[1], [92, 138, 78], 0.10);
+  faixa(ANEIS[1], ANEIS[2], [104, 88, 76], 0.12);
+  faixa(ANEIS[2], ANEIS[3], [84, 72, 70], 0.12);
+  faixa(ANEIS[3], ANEIS[4], [66, 58, 62], 0.10);
+  faixa(ANEIS[4], { r: 0.36, y: 3.30 }, [48, 40, 44], 0.06);
+  const pulso = 0.5 + Math.sin(tempoMs * 0.004) * 0.5;
+  disco(0.37, 3.32, [255, 110 + pulso * 70, 22], 14);
+  fluxoLava(0.85, 0.10, 0.0);
+  fluxoLava(2.55, 0.075, 0.38);
+  fluxoLava(4.65, 0.085, 0.71);
+  fluxoLava(5.85, 0.06, 0.2);
+  arvore(-2.75, 0.9, 1.05, 0.13); arvore(-2.35, -1.55, 0.85, 0.4);
+  arvore(2.8, -0.7, 1.15, 0.72); arvore(2.35, 1.7, 0.8, 0.05);
+  arvore(0.4, 2.95, 0.9, 0.3); arvore(-0.9, -2.85, 1.0, 0.55);
+  rocha(3.05, 0.75, 0.30, 0.2); rocha(-3.0, -0.55, 0.24, 0.6); rocha(1.55, 2.65, 0.2, 0.85);
+}
+function desenharCeu() {
+  const g = ctx.createLinearGradient(0, 0, 0, altura);
+  if (entardecer) { g.addColorStop(0, "#3a2a63"); g.addColorStop(0.55, "#c65a4e"); g.addColorStop(1, "#f2a65a"); }
+  else { g.addColorStop(0, "#5db9e8"); g.addColorStop(0.6, "#a8ddf2"); g.addColorStop(1, "#e8f6ec"); }
+  ctx.fillStyle = g; ctx.fillRect(0, 0, largura, altura);
+  const sx = largura * 0.85, sy = altura * (entardecer ? 0.34 : 0.16), sr = Math.min(largura, altura) * 0.062;
+  const halo = ctx.createRadialGradient(sx, sy, sr * 0.4, sx, sy, sr * 3.4);
+  halo.addColorStop(0, entardecer ? "rgba(255,170,90,0.75)" : "rgba(255,240,170,0.8)");
+  halo.addColorStop(1, "rgba(255,240,170,0)");
+  ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(sx, sy, sr * 3.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = entardecer ? "#ffb35c" : "#fff3b0";
+  ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = entardecer ? "rgba(90,60,110,0.85)" : "rgba(255,255,255,0.92)";
+  const nuvens = [[0.14, 0.14, 1], [0.36, 0.08, 0.7], [0.66, 0.20, 0.85]];
+  for (const n of nuvens) {
+    const cx = ((n[0] + tempoMs * 0.000004 * n[2]) % 1.15) * largura, cy2 = altura * n[1], s = Math.min(largura, altura) * 0.055 * n[2];
+    for (const b of [[-1.5, 0.25, 0.75], [-0.5, -0.2, 1], [0.6, -0.1, 0.9], [1.5, 0.3, 0.65]]) {
+      ctx.beginPath(); ctx.arc(cx + b[0] * s, cy2 + b[1] * s, s * b[2], 0, Math.PI * 2); ctx.fill();
+    }
+  }
+}
+function gerarParticulas(dt) {
+  acumulaFumaca += dt * (erupcao ? 26 : 11);
+  while (acumulaFumaca >= 1) {
+    acumulaFumaca -= 1;
+    fumaca.push({ x: (Math.random() - 0.5) * 0.35, y: 3.55, z: (Math.random() - 0.5) * 0.35,
+      vx: 0.10 + Math.random() * 0.12, vy: 0.25 + Math.random() * 0.17, vida: 0,
+      dur: 2.3 + Math.random() * 1.1, raio: 0.15 + Math.random() * 0.10 });
+    if (erupcao && Math.random() < 0.75) {
+      const a = Math.random() * Math.PI * 2, v = 0.5 + Math.random() * 1.1;
+      faiscas.push({ x: 0, y: 3.5, z: 0, vx: Math.cos(a) * v * 0.55, vy: 1.7 + Math.random() * 1.5,
+        vz: Math.sin(a) * v * 0.55, vida: 0, dur: 1.1 + Math.random() * 0.7 });
+    }
+  }
+}
+function atualizarParticulas(dt) {
+  for (let i = fumaca.length - 1; i >= 0; i--) {
+    const p = fumaca[i]; p.vida += dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy *= (1 - dt * 0.16); p.raio += dt * 0.10;
+    if (p.vida > p.dur) fumaca.splice(i, 1);
+  }
+  for (let i = faiscas.length - 1; i >= 0; i--) {
+    const p = faiscas[i]; p.vida += dt;
+    p.vy -= 3.4 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    if (p.vida > p.dur || p.y < 3.2) faiscas.splice(i, 1);
+  }
+}
+function desenharParticulas() {
+  const ordenadas = fumaca.slice().sort(function (a, b) { return projetar(b).z - projetar(a).z; });
+  for (const p of ordenadas) {
+    const q = projetar(p), t = p.vida / p.dur;
+    const alfa = Math.sin(Math.min(1, t) * Math.PI) * 0.66;
+    ctx.fillStyle = entardecer ? "rgba(120,100,130," + alfa + ")" : "rgba(208,218,226," + alfa + ")";
+    ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(2, p.raio * q.escala), 0, Math.PI * 2); ctx.fill();
+  }
+  for (const p of faiscas) {
+    const q = projetar(p);
+    ctx.fillStyle = "rgba(255,190,60,0.95)";
+    ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(1.6, 0.035 * q.escala), 0, Math.PI * 2); ctx.fill();
+  }
+}
+function desenharCena() {
+  desenharCeu();
+  construirCena();
+  faces.sort(function (a, b) { return (a.prio - b.prio) || (b.z - a.z); });
+  for (const f of faces) {
+    ctx.beginPath();
+    f.pts.forEach(function (p, i) { const q = projetar(p); if (i === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y); });
+    ctx.closePath(); ctx.fillStyle = f.cor; ctx.fill();
+    ctx.strokeStyle = "rgba(30,40,40,0.10)"; ctx.lineWidth = 1; ctx.stroke();
+  }
+  desenharParticulas();
+}
+function redimensionar() {
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  const r = canvas.getBoundingClientRect();
+  largura = Math.max(320, r.width); altura = Math.max(360, r.height);
+  canvas.width = Math.round(largura * dpr); canvas.height = Math.round(altura * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (pausado || reduzMovimento) desenharCena();
+}
+function quadro(ts) {
+  rafId = requestAnimationFrame(quadro);
+  const dt = Math.min(0.05, ultimoTs ? (ts - ultimoTs) / 1000 : 0.016);
+  ultimoTs = ts;
+  if (pausado || document.hidden) return;
+  tempoMs += dt * 1000;
+  if (girando && !arrastando) alvoYaw += dt * 0.14;
+  const k = 1 - Math.pow(0.0018, dt);
+  yaw += (alvoYaw - yaw) * k; pitch += (alvoPitch - pitch) * k;
+  gerarParticulas(dt); atualizarParticulas(dt);
+  desenharCena();
+}
+canvas.addEventListener("pointerdown", function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", function (e) {
+  if (!arrastando) return;
+  alvoYaw += (e.clientX - ultimoX) * 0.008;
+  alvoPitch = Math.max(0.14, Math.min(0.85, alvoPitch + (e.clientY - ultimoY) * 0.005));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+function soltar() { arrastando = false; }
+canvas.addEventListener("pointerup", soltar);
+canvas.addEventListener("pointercancel", soltar);
+canvas.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowLeft") alvoYaw -= 0.25;
+  else if (e.key === "ArrowRight") alvoYaw += 0.25;
+  else if (e.key === "ArrowUp") alvoPitch = Math.min(0.85, alvoPitch + 0.08);
+  else if (e.key === "ArrowDown") alvoPitch = Math.max(0.14, alvoPitch - 0.08);
+  else return;
+  e.preventDefault();
+});
+function atualizarEstado() {
+  estado.textContent = pausado ? "Cena pausada." :
+    (erupcao ? "Erupção forte: mais fumaça, faísca e lava rápida." :
+    (entardecer ? "Entardecer na ilha, mar mais escuro." : "Mar calmo, lava no ritmo normal."));
+}
+btnGirar.addEventListener("click", function () {
+  girando = !girando;
+  btnGirar.classList.toggle("ativo", girando);
+  btnGirar.textContent = girando ? "Girando sozinho" : "Girar sozinho";
+});
+btnErupcao.addEventListener("click", function () {
+  erupcao = !erupcao; btnErupcao.classList.toggle("ativo", erupcao); atualizarEstado();
+});
+btnEntardecer.addEventListener("click", function () {
+  entardecer = !entardecer; btnEntardecer.classList.toggle("ativo", entardecer);
+  atualizarEstado(); if (pausado) desenharCena();
+});
+btnPausar.addEventListener("click", function () {
+  pausado = !pausado; btnPausar.classList.toggle("ativo", pausado);
+  btnPausar.textContent = pausado ? "Continuar" : "Pausar"; atualizarEstado();
+});
+document.addEventListener("visibilitychange", function () { ultimoTs = 0; });
+window.addEventListener("resize", redimensionar);
+window.addEventListener("beforeunload", function () { cancelAnimationFrame(rafId); });
+if (reduzMovimento) btnGirar.classList.remove("ativo"), btnGirar.textContent = "Girar sozinho";
+redimensionar();
+for (let i = 0; i < 46; i++) { gerarParticulas(0.14); atualizarParticulas(0.14); }
+desenharCena();
+rafId = requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Drift na Chuva</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:100%;height:100%;overflow:hidden;background:#274b66;font-family:Arial,Helvetica,sans-serif}
+#game{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;top:14px;left:14px;z-index:5;background:#0b2d4d;color:#fff;border:3px solid #ffd21f;border-radius:22px;padding:12px 16px;width:252px;max-width:calc(100vw - 28px);box-shadow:0 10px 28px rgba(0,0,0,.35)}
+#hud h1{font-size:19px;letter-spacing:.02em;color:#ffd21f}
+#score{font-size:42px;font-weight:900;line-height:1.05}
+.row{display:flex;gap:14px;font-weight:800;font-size:15px;margin-top:3px;flex-wrap:wrap}
+#combo{color:#54e0ff}
+#msg{margin-top:7px;font-size:14px;font-weight:700;color:#dff4ff}
+#help{position:fixed;top:14px;right:14px;z-index:5;background:#0b2d4d;color:#fff;border-radius:20px;padding:11px 14px;font-size:14px;font-weight:700;line-height:1.45;text-align:right;box-shadow:0 10px 28px rgba(0,0,0,.3)}
+#btnRestart{margin-top:8px;background:#ffd21f;color:#132033;border:0;border-radius:999px;padding:8px 16px;font-weight:900;font-size:15px;cursor:pointer}
+.touch{position:fixed;bottom:16px;z-index:6;display:flex;gap:10px}
+#touchLeft{left:14px}
+#touchRight{right:14px}
+.touch button{width:64px;height:64px;border-radius:20px;border:3px solid #fff;background:#0b2d4d;color:#fff;font-size:24px;font-weight:900;touch-action:none;user-select:none;-webkit-user-select:none}
+.touch button:active{background:#ff7a1a}
+#btnDrift{width:82px;font-size:15px;background:#d7263d}
+@media(max-width:760px){
+ #hud{width:196px;padding:9px 12px}
+ #score{font-size:32px}
+ #help{display:none}
+ .touch button{width:56px;height:56px}
+ #btnDrift{width:72px}
+}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<section id="hud">
+<h1>DRIFT NA CHUVA</h1>
+<div id="score">0</div>
+<div class="row"><span id="combo">combo x1</span><span id="time">90s</span><span id="speed">0 km/h</span></div>
+<div id="msg">Faz 8.000 pontos derrapando antes do tempo acabar!</div>
+<button id="btnRestart" type="button">Reiniciar (R)</button>
+</section>
+<aside id="help">WASD / setas: dirigir<br>Espaço ou Shift: freio de mão<br>Derrapa rápido e de lado pra pontuar</aside>
+<div class="touch" id="touchLeft">
+<button id="btnLeft" type="button" aria-label="Virar para esquerda">◀</button>
+<button id="btnRight" type="button" aria-label="Virar para direita">▶</button>
+</div>
+<div class="touch" id="touchRight">
+<button id="btnDrift" type="button">DRIFT</button>
+<button id="btnBrake" type="button" aria-label="Frear">▼</button>
+<button id="btnGas" type="button" aria-label="Acelerar">▲</button>
+</div>
+<script>
+"use strict";
+const canvas=document.getElementById("game");
+const gl=canvas.getContext("webgl",{antialias:true});
+const scoreEl=document.getElementById("score");
+const comboEl=document.getElementById("combo");
+const timeEl=document.getElementById("time");
+const speedEl=document.getElementById("speed");
+const msgEl=document.getElementById("msg");
+const reducedMotion=window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+if(!gl){msgEl.textContent="Seu navegador não liberou WebGL, então o drift não abre aqui.";throw new Error("sem WebGL");}
+const TARGET_SCORE=8000;
+const TIME_LIMIT=90;
+const ARENA_X=42;
+const ARENA_Z=30;
+const SUN=[-0.62,0.30,-0.42];
+let state="playing";
+let score=0;
+let combo=1;
+let comboTimer=0;
+let timeLeft=TIME_LIMIT;
+let carX=0;
+let carZ=17;
+let velX=0;
+let velZ=0;
+let heading=Math.PI;
+let steerAngle=0;
+let driftAngle=0;
+let isDrifting=false;
+let shake=0;
+let crashCooldown=0;
+let markTimer=0;
+let sprayTimer=0;
+let wheelSpin=0;
+let bodyRoll=0;
+let camX=0;
+let camY=7;
+let camZ=30;
+let camYaw=Math.PI;
+let lastTime=performance.now();
+let paused=false;
+let elapsed=0;
+const keys={};
+const touch={left:false,right:false,gas:false,brake:false,drift:false};
+const skidMarks=[];
+const spray=[];
+const rain=[];
+// Cones só na borda da linha de drift (elipse externa), nenhum no meio da pista.
+const cones=[];
+for(let i=0;i<18;i++){
+  const a=i/18*Math.PI*2;
+  cones.push({x:Math.cos(a)*34,z:Math.sin(a)*23.5,hit:0,fall:0,dir:1});
+}
+for(let i=0;i<(reducedMotion?70:260);i++){
+  rain.push({x:(Math.random()-0.5)*80,y:Math.random()*26,z:(Math.random()-0.5)*80,s:20+Math.random()*9});
+}
+const puddles=[[-24,-15,10,5],[20,-18,12,6],[-8,10,9,4],[26,13,10,5],[0,-3,13,5],[-32,12,8,4],[8,22,11,4],[-16,-24,9,4],[30,-6,8,4]];
+function rng(seed){let s=seed>>>0;return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+const rand=rng(15015);
+function hash2(x,z){const s=Math.sin(x*127.1+z*311.7)*43758.5453;return s-Math.floor(s);}
+function noise2(x,z){
+  const xi=Math.floor(x),zi=Math.floor(z),xf=x-xi,zf=z-zi;
+  const u=xf*xf*(3-2*xf),v=zf*zf*(3-2*zf);
+  return hash2(xi,zi)*(1-u)*(1-v)+hash2(xi+1,zi)*u*(1-v)+hash2(xi,zi+1)*(1-u)*v+hash2(xi+1,zi+1)*u*v;
+}
+function fbm(x,z){return noise2(x,z)*0.55+noise2(x*2.13,z*2.13)*0.28+noise2(x*4.41,z*4.41)*0.17;}
+
+// ---------- shaders ----------
+const vsSource=[
+"attribute vec3 aPos;attribute vec3 aNor;attribute vec4 aCol;attribute vec2 aMat;attribute float aSway;",
+"uniform mat4 uMvp;uniform float uTime;",
+"varying vec3 vPos;varying vec3 vNor;varying vec4 vCol;varying vec2 vMat;",
+"void main(){vec3 p=aPos;",
+"float sway=aSway*sin(uTime*1.7+aPos.x*0.35+aPos.z*0.27);",
+"p.x+=sway;p.z+=sway*0.6;",
+"vPos=p;vNor=aNor;vCol=aCol;vMat=aMat;",
+"gl_Position=uMvp*vec4(p,1.0);}"].join("\n");
+const fsSource=[
+"precision mediump float;",
+"varying vec3 vPos;varying vec3 vNor;varying vec4 vCol;varying vec2 vMat;",
+"uniform vec3 uCam;uniform vec3 uSun;uniform float uTime;",
+"float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}",
+"vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}",
+"void main(){",
+"vec3 n=normalize(vNor);",
+"vec3 view=normalize(uCam-vPos);",
+"float dist=length(uCam-vPos);",
+"vec3 base=vCol.rgb;",
+"if(vMat.x>0.86&&n.y>0.9&&vPos.y<0.08){",
+" float sp=hash(floor(vPos.xz*13.0));",
+" float streak=hash(vec2(floor(vPos.x*2.0),floor(vPos.z*0.35)));",
+" base*=0.90+sp*0.20;base*=0.96+streak*0.07;}",
+"float wrap=clamp((dot(n,uSun)+0.45)/1.45,0.0,1.0);",
+"vec3 skyAmb=mix(vec3(0.16,0.20,0.20),vec3(0.42,0.55,0.68),n.y*0.5+0.5);",
+"vec3 col=base*(skyAmb+vec3(1.0,0.72,0.46)*wrap*0.85);",
+"vec3 hv=normalize(uSun+view);",
+"float spec=pow(max(dot(n,hv),0.0),mix(18.0,240.0,vMat.x))*vMat.x;",
+"col+=vec3(1.0,0.80,0.55)*spec*0.9;",
+"float fres=pow(1.0-max(dot(n,view),0.0),3.0);",
+"col+=vec3(0.45,0.62,0.78)*fres*vMat.x*0.45;",
+"col+=base*vMat.y;",
+"float fog=1.0-exp(-dist*dist*0.0000135);",
+"vec3 fogCol=vec3(0.42,0.55,0.68);",
+"col=mix(col,fogCol,clamp(fog,0.0,0.92));",
+"col=aces(col*1.22);",
+"gl_FragColor=vec4(pow(col,vec3(0.82)),vCol.a);}"].join("\n");
+const skyVs="attribute vec3 aPos;uniform mat4 uMvp;varying vec3 vDir;void main(){vDir=aPos;vec4 p=uMvp*vec4(aPos,1.0);gl_Position=p.xyww;}";
+const skyFs=[
+"precision mediump float;varying vec3 vDir;uniform float uTime;uniform vec3 uSun;",
+"float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}",
+"float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.0-2.0*f);",
+"return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}",
+"float fbm(vec2 p){return noise(p)*0.55+noise(p*2.17)*0.28+noise(p*4.53)*0.17;}",
+"vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}",
+"void main(){vec3 d=normalize(vDir);",
+"float h=clamp(d.y,-0.08,1.0);",
+"vec3 col=mix(vec3(0.42,0.55,0.68),vec3(0.13,0.27,0.45),pow(max(h,0.0),0.55));",
+"float sunAmt=max(dot(d,normalize(uSun)),0.0);",
+"col+=vec3(1.0,0.55,0.24)*pow(sunAmt,18.0)*0.55;",
+"col+=vec3(1.0,0.72,0.38)*pow(sunAmt,220.0)*1.4;",
+"vec2 cuv=d.xz/(abs(d.y)+0.22);",
+"float cloud=fbm(cuv*1.35+vec2(uTime*0.014,uTime*0.004));",
+"float cover=smoothstep(0.42,0.78,cloud)*smoothstep(0.0,0.24,d.y);",
+"vec3 cloudCol=mix(vec3(0.20,0.27,0.38),vec3(0.52,0.58,0.66),cloud);",
+"cloudCol+=vec3(0.55,0.30,0.14)*pow(sunAmt,6.0);",
+"col=mix(col,cloudCol,cover*0.82);",
+"col=aces(col*1.22);",
+"gl_FragColor=vec4(pow(col,vec3(0.82)),1.0);}"].join("\n");
+const ptVs=[
+"attribute vec3 aPos;attribute float aSize;uniform mat4 uMvp;uniform float uPx;",
+"varying float vA;",
+"void main(){vec4 mv=uMvp*vec4(aPos,1.0);gl_Position=mv;",
+"float w=max(mv.w,0.5);",
+"gl_PointSize=clamp(aSize*uPx/w,1.0,10.0*uPx);",
+"vA=clamp(14.0/w,0.25,1.0);}"].join("\n");
+const ptFs="precision mediump float;varying float vA;void main(){vec2 c=gl_PointCoord-0.5;float a=(1.0-smoothstep(0.12,0.5,length(c)))*0.75*vA;gl_FragColor=vec4(vec3(0.78,0.90,1.0),a);}";
+const lnVs="attribute vec3 aPos;uniform mat4 uMvp;void main(){gl_Position=uMvp*vec4(aPos,1.0);}";
+const lnFs="precision mediump float;void main(){gl_FragColor=vec4(0.75,0.87,1.0,0.34);}";
+function makeProgram(vs,fs){
+  function sh(type,src){
+    const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const program=makeProgram(vsSource,fsSource);
+const skyProgram=makeProgram(skyVs,skyFs);
+const ptProgram=makeProgram(ptVs,ptFs);
+const lnProgram=makeProgram(lnVs,lnFs);
+const loc={
+  aPos:gl.getAttribLocation(program,"aPos"),aNor:gl.getAttribLocation(program,"aNor"),
+  aCol:gl.getAttribLocation(program,"aCol"),aMat:gl.getAttribLocation(program,"aMat"),
+  aSway:gl.getAttribLocation(program,"aSway"),
+  uMvp:gl.getUniformLocation(program,"uMvp"),uCam:gl.getUniformLocation(program,"uCam"),
+  uSun:gl.getUniformLocation(program,"uSun"),uTime:gl.getUniformLocation(program,"uTime")
+};
+const skyLoc={aPos:gl.getAttribLocation(skyProgram,"aPos"),uMvp:gl.getUniformLocation(skyProgram,"uMvp"),
+  uTime:gl.getUniformLocation(skyProgram,"uTime"),uSun:gl.getUniformLocation(skyProgram,"uSun")};
+const ptLoc={aPos:gl.getAttribLocation(ptProgram,"aPos"),aSize:gl.getAttribLocation(ptProgram,"aSize"),
+  uMvp:gl.getUniformLocation(ptProgram,"uMvp"),uPx:gl.getUniformLocation(ptProgram,"uPx")};
+const lnLoc={aPos:gl.getAttribLocation(lnProgram,"aPos"),uMvp:gl.getUniformLocation(lnProgram,"uMvp")};
+const staticBuffer=gl.createBuffer();
+const dynamicBuffer=gl.createBuffer();
+const transBuffer=gl.createBuffer();
+const transDynBuffer=gl.createBuffer();
+const skyBuffer=gl.createBuffer();
+const ptBuffer=gl.createBuffer();
+const lnBuffer=gl.createBuffer();
+let skyUploaded=false,staticUploaded=false,staticTransUploaded=false;
+const sunLen=Math.hypot(SUN[0],SUN[1],SUN[2]);
+const sunDir=[SUN[0]/sunLen,SUN[1]/sunLen,SUN[2]/sunLen];
+
+// ---------- matrizes ----------
+function perspective(fov,aspect,near,far){
+  const f=1/Math.tan(fov/2),nf=1/(near-far);
+  return [f/aspect,0,0,0,0,f,0,0,0,0,(far+near)*nf,-1,0,0,2*far*near*nf,0];
+}
+function lookAt(eye,center,up){
+  let zx=eye[0]-center[0],zy=eye[1]-center[1],zz=eye[2]-center[2];
+  let len=Math.hypot(zx,zy,zz)||1;zx/=len;zy/=len;zz/=len;
+  let xx=up[1]*zz-up[2]*zy,xy=up[2]*zx-up[0]*zz,xz=up[0]*zy-up[1]*zx;
+  len=Math.hypot(xx,xy,xz)||1;xx/=len;xy/=len;xz/=len;
+  const yx=zy*xz-zz*xy,yy=zz*xx-zx*xz,yz=zx*xy-zy*xx;
+  return [xx,yx,zx,0,xy,yy,zy,0,xz,yz,zz,0,
+    -(xx*eye[0]+xy*eye[1]+xz*eye[2]),
+    -(yx*eye[0]+yy*eye[1]+yz*eye[2]),
+    -(zx*eye[0]+zy*eye[1]+zz*eye[2]),1];
+}
+function multiply(a,b){
+  const out=new Array(16).fill(0);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++){
+    let s=0;
+    for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];
+    out[c*4+r]=s;
+  }
+  return out;
+}
+
+// ---------- geometria (pos3 nor3 col4 mat2 sway1 = 13 floats) ----------
+// Convenção: frente do carro = +Z local; yaw gira +Z para (sin yaw, cos yaw).
+let verts=[];
+function xform(p,cx,cy,cz,yaw,pitch,roll){
+  let x=p[0],y=p[1],z=p[2];
+  if(roll){const c=Math.cos(roll),s=Math.sin(roll);const nx=x*c-y*s,ny=x*s+y*c;x=nx;y=ny;}
+  if(pitch){const c=Math.cos(pitch),s=Math.sin(pitch);const ny=y*c-z*s,nz=y*s+z*c;y=ny;z=nz;}
+  if(yaw){const c=Math.cos(yaw),s=Math.sin(yaw);const nx=x*c+z*s,nz=-x*s+z*c;x=nx;z=nz;}
+  return [cx+x,cy+y,cz+z];
+}
+function xnor(n,yaw,pitch,roll){
+  const r=xform(n,0,0,0,yaw,pitch,roll);
+  const l=Math.hypot(r[0],r[1],r[2])||1;
+  return [r[0]/l,r[1]/l,r[2]/l];
+}
+function pushV(p,n,color,alpha,spec,emis,sway){
+  verts.push(p[0],p[1],p[2],n[0],n[1],n[2],color[0],color[1],color[2],alpha,spec,emis,sway||0);
+}
+function tri(a,b,c,na,nb,nc,color,alpha,spec,emis,sway){
+  pushV(a,na,color,alpha,spec,emis,sway);
+  pushV(b,nb,color,alpha,spec,emis,sway);
+  pushV(c,nc,color,alpha,spec,emis,sway);
+}
+function quadN(p1,p2,p3,p4,color,alpha,spec,emis,sway){
+  const ux=p2[0]-p1[0],uy=p2[1]-p1[1],uz=p2[2]-p1[2];
+  const vx=p4[0]-p1[0],vy=p4[1]-p1[1],vz=p4[2]-p1[2];
+  let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+  const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+  const n=[nx,ny,nz];
+  tri(p1,p2,p3,n,n,n,color,alpha,spec,emis,sway);
+  tri(p1,p3,p4,n,n,n,color,alpha,spec,emis,sway);
+}
+function addBox(cx,cy,cz,sx,sy,sz,yaw,color,alpha,spec,emis,pitch,roll){
+  const hx=sx/2,hy=sy/2,hz=sz/2;
+  const local=[[-hx,-hy,-hz],[hx,-hy,-hz],[hx,hy,-hz],[-hx,hy,-hz],
+               [-hx,-hy,hz],[hx,-hy,hz],[hx,hy,hz],[-hx,hy,hz]];
+  const p=local.map(function(v){return xform(v,cx,cy,cz,yaw||0,pitch||0,roll||0);});
+  const faces=[[4,5,6,7],[1,0,3,2],[5,1,2,6],[0,4,7,3],[7,6,2,3],[0,1,5,4]];
+  for(const f of faces)quadN(p[f[0]],p[f[1]],p[f[2]],p[f[3]],color,alpha===undefined?1:alpha,spec||0,emis||0);
+}
+function addFlat(cx,cz,sx,sz,yaw,color,alpha,y,spec,emis){
+  const hx=sx/2,hz=sz/2;
+  const local=[[-hx,-hz],[hx,-hz],[hx,hz],[-hx,hz]];
+  const p=local.map(function(v){return xform([v[0],0,v[1]],cx,y||0.02,cz,yaw||0,0,0);});
+  quadN(p[0],p[3],p[2],p[1],color,alpha===undefined?1:alpha,spec||0,emis||0);
+}
+function addDisc(cx,cy,cz,rx,rz,yaw,color,alpha,spec,emis,seg){
+  const n=[0,1,0],center=[cx,cy,cz];
+  const ring=[];
+  const total=seg||28;
+  for(let i=0;i<total;i++){
+    const a=i/total*Math.PI*2;
+    ring.push(xform([Math.cos(a)*rx,0,Math.sin(a)*rz],cx,cy,cz,yaw||0,0,0));
+  }
+  for(let i=0;i<total;i++){
+    tri(center,ring[(i+1)%total],ring[i],n,n,n,color,alpha,spec||0,emis||0);
+  }
+}
+function addCylinder(cx,cy,cz,rBot,rTop,height,seg,yaw,color,spec,emis,pitch,roll,sway){
+  const pts=[];
+  for(let i=0;i<seg;i++){
+    const a=i/seg*Math.PI*2,ca=Math.cos(a),sa=Math.sin(a);
+    pts.push({
+      b:xform([ca*rBot,-height/2,sa*rBot],cx,cy,cz,yaw||0,pitch||0,roll||0),
+      t:xform([ca*rTop,height/2,sa*rTop],cx,cy,cz,yaw||0,pitch||0,roll||0),
+      n:xnor([ca,(rBot-rTop)/Math.max(height,0.001),sa],yaw||0,pitch||0,roll||0)
+    });
+  }
+  const up=xnor([0,1,0],yaw||0,pitch||0,roll||0);
+  const down=xnor([0,-1,0],yaw||0,pitch||0,roll||0);
+  const cTop=xform([0,height/2,0],cx,cy,cz,yaw||0,pitch||0,roll||0);
+  const cBot=xform([0,-height/2,0],cx,cy,cz,yaw||0,pitch||0,roll||0);
+  for(let i=0;i<seg;i++){
+    const a=pts[i],b=pts[(i+1)%seg];
+    tri(a.b,a.t,b.t,a.n,a.n,b.n,color,1,spec||0,emis||0,sway);
+    tri(a.b,b.t,b.b,a.n,b.n,b.n,color,1,spec||0,emis||0,sway);
+    if(rTop>0.001)tri(cTop,b.t,a.t,up,up,up,color,1,spec||0,emis||0,sway);
+    if(rBot>0.001)tri(cBot,a.b,b.b,down,down,down,color,1,spec||0,emis||0,sway);
+  }
+}
+function addSphere(cx,cy,cz,r,color,spec,emis,sway,seed,squash){
+  const latSeg=9,lonSeg=14;
+  const grid=[];
+  for(let i=0;i<=latSeg;i++){
+    const phi=i/latSeg*Math.PI;
+    const row=[];
+    for(let j=0;j<lonSeg;j++){
+      const th=j/lonSeg*Math.PI*2;
+      let rr=r;
+      if(seed!==undefined){
+        const n=fbm(Math.cos(th)*1.3+seed,Math.sin(th)*1.3+phi*1.1+seed);
+        rr=r*(1+(n-0.5)*0.34*Math.sin(phi));
+      }
+      const p=[cx+Math.sin(phi)*Math.cos(th)*rr,
+               cy+Math.cos(phi)*rr*(squash||1),
+               cz+Math.sin(phi)*Math.sin(th)*rr];
+      let nx=p[0]-cx,ny=(p[1]-cy)/Math.max(squash||1,0.2),nz=p[2]-cz;
+      const l=Math.hypot(nx,ny,nz)||1;
+      row.push({p:p,n:[nx/l,ny/l,nz/l]});
+    }
+    grid.push(row);
+  }
+  for(let i=0;i<latSeg;i++){
+    for(let j=0;j<lonSeg;j++){
+      const a=grid[i][j],b=grid[i][(j+1)%lonSeg],c=grid[i+1][(j+1)%lonSeg],d=grid[i+1][j];
+      tri(a.p,b.p,c.p,a.n,b.n,c.n,color,1,spec||0,emis||0,sway);
+      tri(a.p,c.p,d.p,a.n,c.n,d.n,color,1,spec||0,emis||0,sway);
+    }
+  }
+}
+function addWedge(cx,cy,cz,sx,sy,sz,yaw,color,spec,emis){
+  // Prisma: alto atrás (-Z), baixo na frente (+Z) — capô inclinado.
+  const hx=sx/2,hy=sy/2,hz=sz/2;
+  const local=[[-hx,-hy,-hz],[hx,-hy,-hz],[hx,hy,-hz],[-hx,hy,-hz],
+               [-hx,-hy,hz],[hx,-hy,hz],[hx,-hy+0.12,hz],[-hx,-hy+0.12,hz]];
+  const p=local.map(function(v){return xform(v,cx,cy,cz,yaw||0,0,0);});
+  const faces=[[4,5,6,7],[1,0,3,2],[5,1,2,6],[0,4,7,3],[7,6,2,3],[0,1,5,4]];
+  for(const f of faces)quadN(p[f[0]],p[f[1]],p[f[2]],p[f[3]],color,1,spec||0,emis||0);
+}
+
+// ---------- cenário estático ----------
+function groundHeight(x,z){
+  const d=Math.max(Math.abs(x)/58,Math.abs(z)/46);
+  if(d<1)return -0.12;
+  const lift=Math.min(1,(d-1)*1.4);
+  return -0.12+fbm(x*0.016+9,z*0.016+4)*7*lift*lift;
+}
+function buildStatic(){
+  verts=[];
+  // Terreno ondulado em camadas (grama molhada), achatado sob a arena.
+  const size=560,seg=56,step=size/seg;
+  for(let i=0;i<seg;i++)for(let j=0;j<seg;j++){
+    const x0=-size/2+i*step,z0=-size/2+j*step;
+    const corners=[[x0,z0],[x0+step,z0],[x0+step,z0+step],[x0,z0+step]];
+    const pts=corners.map(function(c){return [c[0],groundHeight(c[0],c[1]),c[1]];});
+    const cx=x0+step/2,cz=z0+step/2;
+    const g=fbm(cx*0.05,cz*0.05);
+    const col=[0.07+g*0.06,0.30+g*0.16,0.16+g*0.07];
+    quadN(pts[0],pts[3],pts[2],pts[1],col,1,0.25,0);
+  }
+  // Asfalto molhado em dois tons + faixa de contorno.
+  addBox(0,-0.06,0,96,0.16,72,0,[0.10,0.14,0.22],1,0.92);
+  addFlat(0,0,88,64,0,[0.13,0.19,0.29],1,0.03,0.95);
+  // Anel da linha de drift + marcações.
+  const ringSeg=72;
+  for(let i=0;i<ringSeg;i++){
+    const a0=i/ringSeg*Math.PI*2,a1=(i+1)/ringSeg*Math.PI*2;
+    const p=function(a,r){return [Math.cos(a)*r,0.045,Math.sin(a)*r*0.69];};
+    quadN(p(a0,29.2),p(a1,29.2),p(a1,30.4),p(a0,30.4),[0.85,0.88,0.92],0.75,0.6);
+  }
+  for(let x=-36;x<=36;x+=8){
+    addFlat(x,-26.5,3.6,0.45,0,[0.92,0.94,0.97],0.85,0.045,0.5);
+    addFlat(x,26.5,3.6,0.45,0,[0.92,0.94,0.97],0.85,0.045,0.5);
+  }
+  for(let z=-20;z<=20;z+=8){
+    addFlat(-38.5,z,0.45,3.6,0,[1,0.80,0.12],0.9,0.045,0.5);
+    addFlat(38.5,z,0.45,3.6,0,[1,0.80,0.12],0.9,0.045,0.5);
+  }
+  // Largada quadriculada perto do spawn (z=17, carro olha -Z).
+  for(let i=0;i<8;i++)for(let j=0;j<2;j++){
+    const c=(i+j)%2===0?[0.95,0.96,0.98]:[0.05,0.06,0.09];
+    addFlat(-3.5+i,13.6+j,1,1,0,c,0.95,0.048,0.5);
+  }
+  // Barreiras vermelhas/brancas com trilho superior.
+  for(let x=-44;x<=44;x+=4){
+    const c=((x/4)%2===0)?[0.85,0.10,0.16]:[0.94,0.95,0.98];
+    addBox(x,0.55,-33.2,3.9,1.1,1.2,0,c,1,0.35);
+    addBox(x,0.55,33.2,3.9,1.1,1.2,0,c,1,0.35);
+    addBox(x,1.22,-33.2,3.9,0.16,0.7,0,[0.16,0.20,0.30],1,0.5);
+    addBox(x,1.22,33.2,3.9,0.16,0.7,0,[0.16,0.20,0.30],1,0.5);
+  }
+  for(let z=-28;z<=28;z+=4){
+    const c=((z/4)%2===0)?[0.94,0.95,0.98]:[0.85,0.10,0.16];
+    addBox(-45.2,0.55,z,1.2,1.1,3.9,0,c,1,0.35);
+    addBox(45.2,0.55,z,1.2,1.1,3.9,0,c,1,0.35);
+    addBox(-45.2,1.22,z,0.7,0.16,3.9,0,[0.16,0.20,0.30],1,0.5);
+    addBox(45.2,1.22,z,0.7,0.16,3.9,0,[0.16,0.20,0.30],1,0.5);
+  }
+  // Postes FORA da arena (antes ficavam dentro, atravessáveis).
+  const lamps=[[-49,-26],[-49,0],[-49,26],[49,-26],[49,0],[49,26],[-24,-37],[24,-37],[-24,37],[24,37]];
+  for(const lamp of lamps){
+    const lx=lamp[0],lz=lamp[1];
+    const inward=Math.atan2(-lx,-lz);
+    addCylinder(lx,3.4,lz,0.17,0.11,6.8,10,0,[0.13,0.17,0.25],0.6);
+    const ax=lx+Math.sin(inward)*1.5,az=lz+Math.cos(inward)*1.5;
+    addBox((lx+ax)/2,6.85,(lz+az)/2,0.16,0.16,1.7,inward,[0.13,0.17,0.25],1,0.6);
+    addBox(ax,6.7,az,0.85,0.28,1.25,inward,[1.0,0.84,0.42],1,0.2,1.6);
+    addDisc(ax+Math.sin(inward)*2.5,0.05,az+Math.cos(inward)*2.5,5.2,5.2,0,[1.0,0.82,0.40],0.10,0.9,0.25);
+  }
+  // Árvores caprichadas: tronco que afina e entorta, copa irregular em camadas.
+  const treeSpots=[];
+  for(let i=0;i<52;i++){
+    const a=rand()*Math.PI*2;
+    const rx=62+rand()*70,rz=48+rand()*58;
+    const x=Math.cos(a)*rx,z=Math.sin(a)*rz;
+    if(Math.abs(x)<56&&Math.abs(z)<44)continue;
+    treeSpots.push([x,z,0.8+rand()*0.7,rand()*10]);
+  }
+  for(const t of treeSpots){
+    const x=t[0],z=t[1],s=t[2],seed=t[3];
+    const gy=groundHeight(x,z);
+    const lean=(hash2(seed,3)-0.5)*0.5;
+    addDisc(x+1.6*s,gy+0.06,z+1.1*s,3.4*s,2.6*s,0.6,[0.02,0.05,0.04],0.38,0.1);
+    addCylinder(x,gy+1.1*s,z,0.42*s,0.30*s,2.2*s,9,0,[0.30,0.18,0.09],0.15,0,0,lean*0.4);
+    addCylinder(x+lean*s,gy+2.9*s,z,0.30*s,0.16*s,2.0*s,9,0,[0.34,0.20,0.10],0.15,0,0,lean);
+    const greens=[[0.05,0.34,0.16],[0.08,0.44,0.20],[0.11,0.52,0.24],[0.06,0.38,0.22]];
+    const blobs=5;
+    for(let b=0;b<blobs;b++){
+      const ba=b/blobs*Math.PI*2+seed;
+      const bx=x+lean*1.6*s+Math.cos(ba)*1.5*s;
+      const bz=z+Math.sin(ba)*1.5*s;
+      const by=gy+(4.6+hash2(seed,b)*1.8)*s;
+      addSphere(bx,by,bz,(2.0+hash2(b,seed)*1.1)*s,greens[b%4],0.18,0,0.10*s,seed+b*3.7,0.82);
+    }
+    addSphere(x+lean*1.8*s,gy+6.6*s,z,2.3*s,greens[2],0.18,0,0.14*s,seed+9.1,0.85);
+  }
+  // Prédios com janelas acesas nos quatro lados, telhado e antena.
+  const buildings=[[-72,-24,13,22],[-76,20,15,30],[72,-22,14,26],[76,24,16,19],[-26,-64,17,25],[28,-66,19,33],[-30,64,16,21],[34,66,18,28],[0,-78,22,38]];
+  for(const b of buildings){
+    const bx=b[0],bz=b[1],w=b[2],h=b[3];
+    const gy=groundHeight(bx,bz)-0.2;
+    const tone=0.85+hash2(bx,bz)*0.35;
+    addBox(bx,gy+h/2,bz,w,h,w,0,[0.15*tone,0.24*tone,0.42*tone],1,0.4);
+    addBox(bx,gy+h+0.35,bz,w+0.7,0.7,w+0.7,0,[0.10,0.14,0.24],1,0.4);
+    addCylinder(bx+w*0.3,gy+h+2.6,bz,0.07,0.03,4.4,6,0,[0.2,0.24,0.32],0.5);
+    addSphere(bx+w*0.3,gy+h+4.9,bz,0.22,[1,0.15,0.2],0.1,1.8);
+    for(let wy=3;wy<h-1.5;wy+=3.1){
+      for(let wx=-w/2+2;wx<w/2-1;wx+=2.6){
+        if(hash2(bx+wx*3,wy*7+bz)<0.42)continue;
+        const warm=hash2(wx,wy+bz)>0.35;
+        const wc=warm?[1.0,0.78,0.38]:[0.65,0.85,1.0];
+        addBox(bx+wx,gy+wy,bz+w/2+0.06,1.25,1.5,0.1,0,wc,1,0.2,1.15);
+        if(hash2(bz+wx,wy*3)>0.5)addBox(bx+wx,gy+wy,bz-w/2-0.06,1.25,1.5,0.1,0,wc,1,0.2,1.15);
+        if(hash2(wx*5,bz+wy)>0.55)addBox(bx+w/2+0.06,gy+wy,bz+wx,0.1,1.5,1.25,0,wc,1,0.2,1.15);
+        if(hash2(wx*7,bx+wy)>0.55)addBox(bx-w/2-0.06,gy+wy,bz+wx,0.1,1.5,1.25,0,wc,1,0.2,1.15);
+      }
+    }
+  }
+  // Anel de montanhas com crista fBm em todas as direções (sem void atrás).
+  const mSeg=140;
+  const ridge=[];
+  for(let i=0;i<=mSeg;i++){
+    const a=i/mSeg*Math.PI*2;
+    const n=fbm(Math.cos(a)*2.6+20,Math.sin(a)*2.6+20);
+    const h=20+Math.pow(n,1.6)*64;
+    const r=235+fbm(Math.cos(a)*3.4+7,Math.sin(a)*3.4+7)*55;
+    ridge.push({a:a,h:h,r:r});
+  }
+  for(let i=0;i<mSeg;i++){
+    const A=ridge[i],B=ridge[i+1];
+    const baseA=[Math.cos(A.a)*168,-1,Math.sin(A.a)*168];
+    const baseB=[Math.cos(B.a)*168,-1,Math.sin(B.a)*168];
+    const topA=[Math.cos(A.a)*A.r,A.h,Math.sin(A.a)*A.r];
+    const topB=[Math.cos(B.a)*B.r,B.h,Math.sin(B.a)*B.r];
+    const midA=[Math.cos(A.a)*(168+A.r)/2,A.h*0.42,Math.sin(A.a)*(168+A.r)/2];
+    const midB=[Math.cos(B.a)*(168+B.r)/2,B.h*0.42,Math.sin(B.a)*(168+B.r)/2];
+    const low=[0.13,0.30,0.30],high=[0.34,0.48,0.62];
+    quadN(baseA,baseB,midB,midA,low,1,0.15);
+    quadN(midA,midB,topB,topA,high,1,0.2);
+  }
+  return new Float32Array(verts);
+}
+function splitAlpha(all){
+  const opaque=[],trans=[];
+  for(let i=0;i<all.length;i+=13){
+    const target=all[i+9]<0.999?trans:opaque;
+    for(let k=0;k<13;k++)target.push(all[i+k]);
+  }
+  return {opaque:new Float32Array(opaque),trans:new Float32Array(trans)};
+}
+const staticSplit=splitAlpha(buildStatic());
+const staticVerts=staticSplit.opaque;
+// Poças e sombras de contato vão no passe transparente (depois do opaco).
+function buildStaticTrans(){
+  verts=[];
+  for(const p of puddles){
+    addDisc(p[0],0.055,p[1],p[2]/2,p[3]/2,0.25,[0.42,0.66,0.88],0.62,1.0,0.18,36);
+  }
+  return new Float32Array(verts);
+}
+const staticTransVerts=new Float32Array([].concat(Array.from(staticSplit.trans),Array.from(buildStaticTrans())));
+
+// ---------- carro ----------
+function drawCar(out){
+  verts=out;
+  const fx=Math.sin(heading),fz=Math.cos(heading);
+  const speed=Math.hypot(velX,velZ);
+  const pitch=bodyRoll*0.35;
+  const paint=[0.96,0.42,0.05],paintHi=[1.0,0.62,0.08],dark=[0.07,0.08,0.12];
+  const glass=[0.10,0.30,0.52];
+  const at=function(along,side,y){return [carX+fx*along+fz*side,y,carZ+fz*along-fx*side];};
+  // Sombra longa oposta ao sol baixo (sol a oeste-noroeste -> sombra p/ +x,+z).
+  addDisc(carX+1.5,0.06,carZ+1.0,1.9,3.1,heading,[0.01,0.03,0.06],0.40,0.1);
+  addDisc(carX,0.065,carZ,1.45,2.6,heading,[0.01,0.03,0.06],0.45,0.1);
+  // Corpo: base, capô inclinado, cabine, teto, faixa.
+  let c=at(0,0,0.58);
+  addBox(c[0],c[1],c[2],2.28,0.66,4.6,heading,paint,1,0.78,0,pitch,bodyRoll);
+  c=at(1.55,0,0.72);
+  addWedge(c[0],c[1],c[2],2.02,0.62,1.5,heading,paintHi,0.82);
+  c=at(-0.32,0,1.16);
+  addBox(c[0],c[1],c[2],1.78,0.66,2.15,heading,glass,1,1.0,0.10,pitch,bodyRoll);
+  c=at(-0.38,0,1.53);
+  addBox(c[0],c[1],c[2],1.62,0.14,1.72,heading,paint,1,0.8,0,pitch,bodyRoll);
+  c=at(1.55,0,0.83);
+  addBox(c[0],c[1],c[2],0.62,0.06,1.55,heading,[0.96,0.96,0.98],1,0.7,0,0.32,0);
+  c=at(-0.38,0,1.62);
+  addBox(c[0],c[1],c[2],0.62,0.06,1.72,heading,[0.96,0.96,0.98],1,0.7);
+  // Para-choques, grade, faróis, lanternas, escapamento.
+  c=at(2.34,0,0.42);
+  addBox(c[0],c[1],c[2],2.2,0.42,0.24,heading,dark,1,0.5);
+  c=at(-2.34,0,0.46);
+  addBox(c[0],c[1],c[2],2.2,0.46,0.24,heading,dark,1,0.5);
+  for(const side of[-0.72,0.72]){
+    c=at(2.42,side,0.74);
+    addBox(c[0],c[1],c[2],0.58,0.24,0.14,heading,[1.0,0.94,0.66],1,0.3,2.2);
+    c=at(-2.42,side,0.78);
+    const brakeGlow=input("brake")?2.6:1.2;
+    addBox(c[0],c[1],c[2],0.66,0.22,0.14,heading,[0.92,0.08,0.14],1,0.3,brakeGlow);
+    c=at(0.62,side*1.48,1.22);
+    addBox(c[0],c[1],c[2],0.34,0.20,0.14,heading,dark,1,0.6);
+  }
+  c=at(-2.5,0.62,0.34);
+  addCylinder(c[0],c[1],c[2],0.11,0.11,0.34,10,heading,[0.55,0.60,0.68],0.9,0,Math.PI/2,0);
+  // Aerofólio.
+  for(const side of[-0.85,0.85]){
+    c=at(-2.02,side,1.02);
+    addBox(c[0],c[1],c[2],0.14,0.58,0.34,heading,dark,1,0.5);
+  }
+  c=at(-2.12,0,1.36);
+  addBox(c[0],c[1],c[2],2.5,0.13,0.62,heading,dark,1,0.55,0,-0.10,bodyRoll);
+  // Rodas: pneu cilíndrico, aro, raios girando, esterço na frente.
+  const wheelOffsets=[[1.04,1.52],[-1.04,1.52],[1.04,-1.52],[-1.04,-1.52]];
+  for(let i=0;i<wheelOffsets.length;i++){
+    const side=wheelOffsets[i][0],along=wheelOffsets[i][1];
+    const w=at(along,side,0.44);
+    const wheelYaw=heading+(i<2?steerAngle*0.40:0);
+    addCylinder(w[0],w[1],w[2],0.44,0.44,0.36,20,wheelYaw,[0.03,0.03,0.05],0.25,0,0,Math.PI/2);
+    addCylinder(w[0],w[1],w[2],0.26,0.26,0.38,16,wheelYaw,[0.72,0.76,0.82],0.9,0,0,Math.PI/2);
+    for(let sIdx=0;sIdx<5;sIdx++){
+      const a=wheelSpin+sIdx/5*Math.PI*2;
+      const sy=Math.cos(a)*0.15,sz=Math.sin(a)*0.15;
+      const local=xform([side>0?0.20:-0.20,sy,sz],0,0,0,wheelYaw,0,0);
+      addBox(w[0]+local[0],w[1]+local[1],w[2]+local[2],0.07,0.30,0.11,wheelYaw,[0.16,0.18,0.24],1,0.7,0,a,0);
+    }
+  }
+  // Poça de luz dos faróis no asfalto molhado.
+  const pool=at(6.4,0,0.07);
+  addDisc(pool[0],pool[1],pool[2],2.6,4.4,heading,[1.0,0.88,0.55],0.13+Math.min(speed,20)*0.002,0.95,0.3,32);
+}
+function drawCones(out){
+  verts=out;
+  for(const cone of cones){
+    const tip=cone.fall;
+    const ox=cone.dir*tip*0.55;
+    addDisc(cone.x+ox*0.4,0.055,cone.z,0.62,0.62,0,[0.01,0.03,0.06],0.35,0.1);
+    addBox(cone.x+ox,0.06,cone.z,0.78,0.10,0.78,0.4,[0.85,0.30,0.04],1,0.3,0,0,tip*1.25*cone.dir);
+    addCylinder(cone.x+ox,0.52,cone.z,0.40,0.10,0.95,16,0,[1.0,0.42,0.04],0.35,0,0,tip*1.25*cone.dir);
+    addCylinder(cone.x+ox*0.82,0.58,cone.z,0.30,0.235,0.26,16,0,[0.96,0.97,1.0],0.4,0,0,tip*1.25*cone.dir);
+  }
+}
+
+// ---------- jogo ----------
+function resetGame(){
+  state="playing";score=0;combo=1;comboTimer=0;timeLeft=TIME_LIMIT;
+  carX=0;carZ=17;velX=0;velZ=0;heading=Math.PI;steerAngle=0;
+  driftAngle=0;isDrifting=false;shake=0;crashCooldown=0;bodyRoll=0;
+  skidMarks.length=0;spray.length=0;
+  camYaw=heading;camX=carX-Math.sin(heading)*12.5;camY=7;camZ=carZ-Math.cos(heading)*12.5;
+  for(const cone of cones){cone.hit=0;cone.fall=0;}
+  msgEl.textContent="Faz 8.000 pontos derrapando antes do tempo acabar!";
+  updateHud();
+}
+function input(name){
+  if(name==="left")return keys.ArrowLeft||keys.KeyA||touch.left;
+  if(name==="right")return keys.ArrowRight||keys.KeyD||touch.right;
+  if(name==="gas")return keys.ArrowUp||keys.KeyW||touch.gas;
+  if(name==="brake")return keys.ArrowDown||keys.KeyS||touch.brake;
+  if(name==="drift")return keys.Space||keys.ShiftLeft||keys.ShiftRight||touch.drift;
+  return false;
+}
+function angleDiff(a,b){
+  let d=a-b;
+  while(d>Math.PI)d-=Math.PI*2;
+  while(d<-Math.PI)d+=Math.PI*2;
+  return d;
+}
+function crash(strength){
+  if(crashCooldown>0)return;
+  crashCooldown=0.6;
+  if(combo>1.2)msgEl.textContent="Bateu! Combo zerado, acelera de novo.";
+  combo=1;comboTimer=0;
+  if(!reducedMotion)shake=Math.max(shake,strength);
+}
+function update(dt){
+  elapsed+=dt;
+  crashCooldown=Math.max(0,crashCooldown-dt);
+  for(const cone of cones){
+    if(cone.hit>0){
+      cone.hit-=dt;
+      cone.fall=Math.min(1,cone.fall+dt*5);
+      if(cone.hit<=0)cone.fall=0;
+    }
+  }
+  if(state!=="playing"){
+    velX*=Math.exp(-1.6*dt);velZ*=Math.exp(-1.6*dt);
+    carX+=velX*dt;carZ+=velZ*dt;
+    updateRain(dt);
+    return;
+  }
+  timeLeft-=dt;
+  if(timeLeft<=0){
+    timeLeft=0;state="lost";
+    msgEl.textContent="Acabou o tempo! Faltou derrapar mais. Aperta R pra tentar de novo.";
+  }
+  const steerTarget=(input("left")?1:0)-(input("right")?1:0);
+  steerAngle+=(steerTarget-steerAngle)*Math.min(1,dt*8);
+  const handbrake=input("drift");
+  // 1) Gira o nariz. 2) Decompõe a velocidade do MUNDO no referencial novo.
+  // Assim a velocidade não gira junto com o carro e o ângulo de drift nasce.
+  let fx=Math.sin(heading),fz=Math.cos(heading);
+  let forwardSpeed=velX*fx+velZ*fz;
+  const turnRate=steerAngle*(handbrake?1.6:1.05)*Math.min(1,Math.abs(forwardSpeed)/8)*
+    (forwardSpeed<0?-1:1)/(1+Math.abs(forwardSpeed)*0.012);
+  heading+=turnRate*dt;
+  fx=Math.sin(heading);fz=Math.cos(heading);
+  const rx=fz,rz=-fx;
+  forwardSpeed=velX*fx+velZ*fz;
+  let lateralSpeed=velX*rx+velZ*rz;
+  if(input("gas"))forwardSpeed+=17*dt*(1-Math.max(0,forwardSpeed)/30);
+  if(input("brake"))forwardSpeed-=(forwardSpeed>1?24:11)*dt;
+  if(handbrake)forwardSpeed-=forwardSpeed*0.18*dt;
+  forwardSpeed-=forwardSpeed*0.22*dt;
+  forwardSpeed=Math.max(-10,Math.min(27,forwardSpeed));
+  const grip=handbrake?1.05:7.0;
+  lateralSpeed*=Math.exp(-grip*dt);
+  velX=fx*forwardSpeed+rx*lateralSpeed;
+  velZ=fz*forwardSpeed+rz*lateralSpeed;
+  carX+=velX*dt;
+  carZ+=velZ*dt;
+  wheelSpin+=forwardSpeed*dt/0.44;
+  bodyRoll+=((-lateralSpeed*0.012)-bodyRoll)*Math.min(1,dt*6);
+  bodyRoll=Math.max(-0.09,Math.min(0.09,bodyRoll));
+  // Parede respeitando o tamanho do carro na direção atual.
+  const extX=Math.abs(fx)*2.45+Math.abs(rx)*1.2;
+  const extZ=Math.abs(fz)*2.45+Math.abs(rz)*1.2;
+  const limX=44.4-extX,limZ=32.4-extZ;
+  if(carX>limX||carX<-limX){
+    carX=Math.max(-limX,Math.min(limX,carX));
+    if(Math.abs(velX)>5)crash(0.35);
+    velX*=-0.35;
+  }
+  if(carZ>limZ||carZ<-limZ){
+    carZ=Math.max(-limZ,Math.min(limZ,carZ));
+    if(Math.abs(velZ)>5)crash(0.35);
+    velZ*=-0.35;
+  }
+  // Cone: colisão no referencial do carro; derruba sem zerar combo.
+  const speed=Math.hypot(velX,velZ);
+  for(const cone of cones){
+    if(cone.hit>0)continue;
+    const dx=cone.x-carX,dz=cone.z-carZ;
+    const along=dx*fx+dz*fz,side=dx*rx+dz*rz;
+    if(Math.abs(along)<2.55&&Math.abs(side)<1.45&&speed>2){
+      cone.hit=6;cone.dir=side>=0?1:-1;
+      velX*=0.94;velZ*=0.94;
+      msgEl.textContent="Cone derrubado! Segue derrapando.";
+    }
+  }
+  const newSpeed=Math.hypot(velX,velZ);
+  if(newSpeed>2)driftAngle=angleDiff(Math.atan2(velX,velZ),heading);
+  else driftAngle=0;
+  // Ponto só derrapando rápido: donut parado segurando tecla não farma.
+  isDrifting=Math.abs(driftAngle)>0.27&&newSpeed>11.5;
+  if(isDrifting){
+    combo=Math.min(5,combo+dt*0.55);
+    comboTimer=2.6;
+    score+=Math.min(Math.abs(driftAngle),0.95)*newSpeed*dt*13*combo;
+    if(score>=TARGET_SCORE){
+      score=TARGET_SCORE;state="won";
+      msgEl.textContent="Mandou bem demais! 8.000 pontos na pista molhada. R pra jogar de novo.";
+    }
+    markTimer-=dt;
+    if(markTimer<=0){
+      markTimer=0.035;
+      for(const side of[-0.95,0.95]){
+        skidMarks.push({
+          x:carX-fx*1.52+rx*side,z:carZ-fz*1.52+rz*side,
+          yaw:Math.atan2(velX,velZ),life:1
+        });
+      }
+      if(skidMarks.length>1000)skidMarks.splice(0,skidMarks.length-1000);
+    }
+    sprayTimer-=dt;
+    if(sprayTimer<=0&&!reducedMotion){
+      sprayTimer=0.025;
+      for(const side of[-0.95,0.95]){
+        spray.push({
+          x:carX-fx*1.8+rx*side,z:carZ-fz*1.8+rz*side,y:0.35,
+          vx:-velX*0.16+(Math.random()-0.5)*3.4,vy:2.2+Math.random()*2.6,
+          vz:-velZ*0.16+(Math.random()-0.5)*3.4,life:0.6
+        });
+      }
+      if(spray.length>420)spray.splice(0,spray.length-420);
+    }
+  }else{
+    comboTimer-=dt;
+    if(comboTimer<=0)combo=Math.max(1,combo-dt*1.4);
+  }
+  for(let i=skidMarks.length-1;i>=0;i--){
+    skidMarks[i].life-=dt*0.05;
+    if(skidMarks[i].life<=0)skidMarks.splice(i,1);
+  }
+  for(let i=spray.length-1;i>=0;i--){
+    const p=spray[i];
+    p.life-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;p.vy-=8*dt;
+    if(p.life<=0||p.y<0.02)spray.splice(i,1);
+  }
+  updateRain(dt);
+  shake=Math.max(0,shake-dt*1.8);
+  updateHud();
+}
+function updateRain(dt){
+  for(const drop of rain){
+    drop.y-=drop.s*dt;
+    drop.x+=4.2*dt;
+    if(drop.y<0){
+      drop.y=24+Math.random()*5;
+      drop.x=carX+(Math.random()-0.5)*80;
+      drop.z=carZ+(Math.random()-0.5)*80;
+    }
+  }
+}
+function updateHud(){
+  scoreEl.textContent=Math.floor(score).toLocaleString("pt-BR");
+  comboEl.textContent="combo x"+combo.toFixed(1);
+  timeEl.textContent=Math.ceil(timeLeft)+"s";
+  speedEl.textContent=Math.round(Math.hypot(velX,velZ)*3.6)+" km/h";
+  if(state==="playing"&&isDrifting)msgEl.textContent="Derrapando! Segura o ângulo pra multiplicar.";
+}
+
+// ---------- render ----------
+let coneCache=null,coneCacheKey="";
+let markCache=[],markCacheKey="";
+function buildDynamic(){
+  let key="";
+  for(const cone of cones)key+=cone.fall.toFixed(2)+",";
+  if(key!==coneCacheKey){
+    coneCacheKey=key;
+    const coneVerts=[];
+    drawCones(coneVerts);
+    const split=splitAlpha(coneVerts);
+    coneCache={opaque:Array.from(split.opaque),trans:Array.from(split.trans)};
+  }
+  const mKey=skidMarks.length+":"+Math.floor(elapsed*4);
+  if(mKey!==markCacheKey){
+    markCacheKey=mKey;
+    markCache=[];
+    verts=markCache;
+    for(const mark of skidMarks){
+      addFlat(mark.x,mark.z,0.36,1.2,mark.yaw,[0.015,0.02,0.035],Math.min(0.82,mark.life),0.05,0.9);
+    }
+  }
+  return {opaque:coneCache.opaque,trans:coneCache.trans.concat(markCache)};
+}
+function splitCar(){
+  const all=[];
+  drawCar(all);
+  const split=splitAlpha(all);
+  return {opaque:Array.from(split.opaque),trans:Array.from(split.trans)};
+}
+const skyVerts=[];
+(function(){
+  const latSeg=16,lonSeg=24,r=10;
+  for(let i=0;i<latSeg;i++){
+    const phi0=i/latSeg*Math.PI,phi1=(i+1)/latSeg*Math.PI;
+    for(let j=0;j<lonSeg;j++){
+      const th0=j/lonSeg*Math.PI*2,th1=(j+1)/lonSeg*Math.PI*2;
+      const P=function(phi,th){
+        return [Math.sin(phi)*Math.cos(th)*r,Math.cos(phi)*r,Math.sin(phi)*Math.sin(th)*r];
+      };
+      const a=P(phi0,th0),b=P(phi0,th1),c=P(phi1,th1),d=P(phi1,th0);
+      skyVerts.push(a[0],a[1],a[2],d[0],d[1],d[2],c[0],c[1],c[2]);
+      skyVerts.push(a[0],a[1],a[2],c[0],c[1],c[2],b[0],b[1],b[2]);
+    }
+  }
+})();
+function bindMainAttribs(){
+  const stride=52;
+  gl.enableVertexAttribArray(loc.aPos);
+  gl.enableVertexAttribArray(loc.aNor);
+  gl.enableVertexAttribArray(loc.aCol);
+  gl.enableVertexAttribArray(loc.aMat);
+  gl.enableVertexAttribArray(loc.aSway);
+  gl.vertexAttribPointer(loc.aPos,3,gl.FLOAT,false,stride,0);
+  gl.vertexAttribPointer(loc.aNor,3,gl.FLOAT,false,stride,12);
+  gl.vertexAttribPointer(loc.aCol,4,gl.FLOAT,false,stride,24);
+  gl.vertexAttribPointer(loc.aMat,2,gl.FLOAT,false,stride,40);
+  gl.vertexAttribPointer(loc.aSway,1,gl.FLOAT,false,stride,48);
+}
+function disableAttribs(){
+  const all=[loc.aPos,loc.aNor,loc.aCol,loc.aMat,loc.aSway,skyLoc.aPos,ptLoc.aPos,ptLoc.aSize,lnLoc.aPos];
+  for(const a of all)if(a>=0)gl.disableVertexAttribArray(a);
+}
+function resize(){
+  const dpr=Math.min(2,window.devicePixelRatio||1);
+  canvas.width=Math.floor(window.innerWidth*dpr);
+  canvas.height=Math.floor(window.innerHeight*dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener("resize",resize);
+resize();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=Math.min(0.033,Math.max(0,(now-lastTime)/1000));
+  lastTime=now;
+  if(paused||document.hidden)return;
+  update(dt);
+  const speed=Math.hypot(velX,velZ);
+  const yawDiff=angleDiff(heading,camYaw);
+  camYaw+=yawDiff*Math.min(1,dt*3.0);
+  const dist=12.5+Math.min(speed,27)*0.07;
+  const backX=Math.sin(camYaw),backZ=Math.cos(camYaw);
+  const follow=Math.min(1,dt*5);
+  camX+=(carX-backX*dist-camX)*follow;
+  camZ+=(carZ-backZ*dist-camZ)*follow;
+  camY+=(6.9+Math.min(speed,27)*0.03-camY)*follow;
+  const shakeX=shake>0?(Math.random()-0.5)*shake:0;
+  const shakeY=shake>0?(Math.random()-0.5)*shake*0.6:0;
+  const eye=[camX+shakeX,camY+shakeY,camZ];
+  const aspect=canvas.width/Math.max(1,canvas.height);
+  const proj=perspective(1.06+Math.min(speed,27)*0.004,aspect,0.3,700);
+  const view=lookAt(eye,
+    [carX+Math.sin(camYaw)*7,1.15,carZ+Math.cos(camYaw)*7],[0,1,0]);
+  const mvp=multiply(proj,view);
+  gl.clearColor(0.42,0.55,0.68,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  // Céu primeiro, sem escrever profundidade (xyww + LEQUAL).
+  gl.useProgram(skyProgram);
+  gl.disable(gl.CULL_FACE);
+  gl.disable(gl.BLEND);
+  gl.depthMask(false);
+  const skyView=view.slice();skyView[12]=0;skyView[13]=0;skyView[14]=0;
+  gl.uniformMatrix4fv(skyLoc.uMvp,false,multiply(proj,skyView));
+  gl.uniform1f(skyLoc.uTime,elapsed);
+  gl.uniform3f(skyLoc.uSun,sunDir[0],sunDir[1],sunDir[2]);
+  gl.bindBuffer(gl.ARRAY_BUFFER,skyBuffer);
+  if(!skyUploaded){gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(skyVerts),gl.STATIC_DRAW);skyUploaded=true;}
+  disableAttribs();
+  gl.enableVertexAttribArray(skyLoc.aPos);
+  gl.vertexAttribPointer(skyLoc.aPos,3,gl.FLOAT,false,12,0);
+  gl.drawArrays(gl.TRIANGLES,0,skyVerts.length/3);
+  // Opaco com cull de costas (winding conferido).
+  gl.useProgram(program);
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);
+  gl.uniformMatrix4fv(loc.uMvp,false,mvp);
+  gl.uniform3f(loc.uCam,eye[0],eye[1],eye[2]);
+  gl.uniform3f(loc.uSun,sunDir[0],sunDir[1],sunDir[2]);
+  gl.uniform1f(loc.uTime,elapsed);
+  disableAttribs();
+  gl.bindBuffer(gl.ARRAY_BUFFER,staticBuffer);
+  if(!staticUploaded){gl.bufferData(gl.ARRAY_BUFFER,staticVerts,gl.STATIC_DRAW);staticUploaded=true;}
+  bindMainAttribs();
+  gl.drawArrays(gl.TRIANGLES,0,staticVerts.length/13);
+  const dyn=buildDynamic();
+  const car=splitCar();
+  const opaqueDyn=dyn.opaque.concat(car.opaque);
+  gl.bindBuffer(gl.ARRAY_BUFFER,dynamicBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(opaqueDyn),gl.DYNAMIC_DRAW);
+  bindMainAttribs();
+  gl.drawArrays(gl.TRIANGLES,0,opaqueDyn.length/13);
+  // Transparente depois do opaco, sem escrever profundidade.
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  gl.depthMask(false);
+  gl.bindBuffer(gl.ARRAY_BUFFER,transBuffer);
+  if(!staticTransUploaded){gl.bufferData(gl.ARRAY_BUFFER,staticTransVerts,gl.STATIC_DRAW);staticTransUploaded=true;}
+  bindMainAttribs();
+  gl.drawArrays(gl.TRIANGLES,0,staticTransVerts.length/13);
+  const transDyn=dyn.trans.concat(car.trans);
+  gl.bindBuffer(gl.ARRAY_BUFFER,transDynBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(transDyn),gl.DYNAMIC_DRAW);
+  bindMainAttribs();
+  gl.drawArrays(gl.TRIANGLES,0,transDyn.length/13);
+  // Spray (pontos com teto de tamanho) e chuva (linhas finas).
+  if(spray.length){
+    const pts=new Float32Array(spray.length*4);
+    for(let i=0;i<spray.length;i++){
+      pts[i*4]=spray[i].x;pts[i*4+1]=spray[i].y;pts[i*4+2]=spray[i].z;
+      pts[i*4+3]=26+spray[i].life*30;
+    }
+    gl.useProgram(ptProgram);
+    gl.uniformMatrix4fv(ptLoc.uMvp,false,mvp);
+    gl.uniform1f(ptLoc.uPx,Math.min(2,window.devicePixelRatio||1));
+    gl.bindBuffer(gl.ARRAY_BUFFER,ptBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER,pts,gl.DYNAMIC_DRAW);
+    disableAttribs();
+    gl.enableVertexAttribArray(ptLoc.aPos);
+    gl.enableVertexAttribArray(ptLoc.aSize);
+    gl.vertexAttribPointer(ptLoc.aPos,3,gl.FLOAT,false,16,0);
+    gl.vertexAttribPointer(ptLoc.aSize,1,gl.FLOAT,false,16,12);
+    gl.drawArrays(gl.POINTS,0,spray.length);
+  }
+  const lines=new Float32Array(rain.length*6);
+  for(let i=0;i<rain.length;i++){
+    const d=rain[i];
+    lines[i*6]=d.x;lines[i*6+1]=d.y;lines[i*6+2]=d.z;
+    lines[i*6+3]=d.x-0.16;lines[i*6+4]=d.y+0.85;lines[i*6+5]=d.z;
+  }
+  gl.useProgram(lnProgram);
+  gl.uniformMatrix4fv(lnLoc.uMvp,false,mvp);
+  gl.bindBuffer(gl.ARRAY_BUFFER,lnBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER,lines,gl.DYNAMIC_DRAW);
+  disableAttribs();
+  gl.enableVertexAttribArray(lnLoc.aPos);
+  gl.vertexAttribPointer(lnLoc.aPos,3,gl.FLOAT,false,12,0);
+  gl.drawArrays(gl.LINES,0,rain.length*2);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+}
+window.addEventListener("keydown",function(e){
+  keys[e.code]=true;
+  if(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(e.code))e.preventDefault();
+  if(e.code==="KeyR")resetGame();
+});
+window.addEventListener("keyup",function(e){keys[e.code]=false;});
+document.addEventListener("visibilitychange",function(){
+  paused=document.hidden;
+  lastTime=performance.now();
+});
+function bindTouch(id,name){
+  const el=document.getElementById(id);
+  const on=function(e){e.preventDefault();touch[name]=true;};
+  const off=function(e){e.preventDefault();touch[name]=false;};
+  el.addEventListener("pointerdown",on);
+  el.addEventListener("pointerup",off);
+  el.addEventListener("pointercancel",off);
+  el.addEventListener("pointerleave",off);
+}
+bindTouch("btnLeft","left");
+bindTouch("btnRight","right");
+bindTouch("btnGas","gas");
+bindTouch("btnBrake","brake");
+bindTouch("btnDrift","drift");
+document.getElementById("btnRestart").addEventListener("click",resetGame);
+resetGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

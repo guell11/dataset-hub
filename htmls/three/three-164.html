@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mercado de Rua — Barracas Coloridas</title>
+<style>
+*{box-sizing:border-box} body{margin:0; font-family:system-ui, sans-serif; background:#17251c; color:#fff} main{max-width:1080px; margin:0 auto; padding:14px; display:flex; flex-direction:column; gap:10px} header, footer{background:#1e3a2a; border-radius:14px; padding:12px 16px} header{display:flex; flex-wrap:wrap; align-items:center; gap:8px 22px} h1{font-size:22px; margin:0 8px 0 0} .info{display:flex; flex-wrap:wrap; gap:6px 18px; font-size:15px} .info b{color:#ffd60a} #recado{flex-basis:100%; margin:0; font-size:15px; color:#d7ecd9; min-height:20px} canvas{display:block; width:100%; aspect-ratio:8 / 5; border-radius:14px; background:#aee1f9; touch-action:none; cursor:grab} canvas:active{cursor:grabbing} footer{display:flex; flex-wrap:wrap; align-items:center; gap:8px} footer p{flex-basis:100%; margin:0 0 2px; font-size:14px; line-height:1.5; color:#d7ecd9} button{font:inherit; font-size:15px; font-weight:600; border:0; border-radius:10px; padding:10px 14px; background:#ffd60a; color:#17251c; cursor:pointer} button[aria-pressed="true"]{background:#e63946; color:#fff} button:focus-visible, canvas:focus-visible{outline:3px solid #fff; outline-offset:2px} @media (max-width:560px){main{padding:8px} h1{font-size:19px} button{padding:9px 11px; font-size:14px} }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Mercado de Rua</h1>
+  <div class="info" aria-live="polite">
+    <span>Barracas <b>4</b></span>
+    <span>Luz <b id="luz">manhã</b></span>
+    <span>Sacolas <b id="sacolas">0</b> / 8</span>
+    <span>Tempo <b id="tempo-mercado">90</b>s</span>
+  </div>
+  <p id="recado">Guia o feirante e recolhe as 8 sacolas da rua em 90s.</p>
+</header>
+<canvas id="cena" width="960" height="600" tabindex="0"
+  aria-label="Mercado de rua 3D jogável: guie o feirante com W A S D"></canvas>
+<footer>
+  <p><strong>Como joga:</strong> <strong>W A S D</strong> ou setas guiam o feirante ·
+     <strong>Seguir o feirante</strong> põe a câmera atrás dele ·
+     <strong>Luz da tarde</strong> muda o sol e o céu.</p>
+    <button type="button" id="btn-luz" aria-pressed="false">Luz da tarde</button>
+  <button type="button" id="btn-seguir" aria-pressed="true">Seguir o feirante</button>
+  <button type="button" class="btn-dir" data-dir="esquerda" aria-label="Esquerda">◀</button>
+  <button type="button" class="btn-dir" data-dir="frente" aria-label="Frente">▲</button>
+  <button type="button" class="btn-dir" data-dir="tras" aria-label="Recuar">▼</button>
+  <button type="button" class="btn-dir" data-dir="direita" aria-label="Direita">▶</button>
+  <button type="button" id="btn-reiniciar-mercado">Reiniciar</button>
+</footer>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const cena = $("cena");
+const elLuz = $("luz");
+const elRecado = $("recado");
+const btnLuz = $("btn-luz");
+const btnSeguir = $("btn-seguir");
+const btnReiniciar = $("btn-reiniciar-mercado");
+const elSacolas = $("sacolas");
+const elTempo = $("tempo-mercado");
+const gl = cena.getContext("webgl", { antialias: true });
+const reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const distancia = 13.5;
+let yaw = 0.24, pitch = 0.33;
+let tarde = false, arrasta = false;
+let ultimoX = 0, ultimoY = 0, tGiro = 0, ultQ = 0;
+const vertSrc = `
+precision mediump float;
+attribute vec3 aPosicao; attribute vec3 aNormal; attribute vec3 aCor; attribute float aEspecial;
+uniform mat4 uMVP; uniform float uPonto; uniform float uTempo;
+varying vec3 vNormal; varying vec3 vCor; varying float vPonto;
+varying vec3 vMundo; varying float vEspecial;
+void main() {
+  vNormal = aNormal; vCor = aCor; vPonto = uPonto; vEspecial = aEspecial;
+  gl_PointSize = 6.0;
+  vec3 pos = aPosicao;
+  float verde = step(aCor.r * 1.35, aCor.g) * step(1.6, pos.y);
+  float alto = step(3.1, pos.y) * (1.0 - verde);
+  pos.x += sin(uTempo * 1.4 + pos.z * 1.7 + pos.y) * 0.045 * verde * (pos.y - 1.4);
+  pos.x += sin(uTempo * 2.2 + pos.x * 2.0) * 0.05 * alto;
+  pos.y += cos(uTempo * 1.8 + pos.x * 1.6) * 0.03 * alto;
+  vMundo = pos;
+  gl_Position = uMVP * vec4(pos, 1.0);
+}`;
+const fragSrc = `
+precision mediump float;
+varying vec3 vNormal; varying vec3 vCor; varying float vPonto;
+varying vec3 vMundo; varying float vEspecial;
+uniform vec3 uLuzDir; uniform vec3 uLuzCor; uniform float uAmbiente;
+uniform vec3 uCamera; uniform vec3 uNevoa; uniform float uTempo;
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+void main() {
+  if (vPonto > 0.5 && length(gl_PointCoord - vec2(0.5)) > 0.5) discard;
+  float difusa = max(dot(normalize(vNormal), normalize(uLuzDir)), 0.0);
+  vec3 cor = vCor * (uAmbiente + difusa * uLuzCor);
+  if (vEspecial > 0.5) {
+    vec3 vista = normalize(uCamera - vMundo);
+    float fresnel = pow(1.0 - max(vista.y, 0.0), 2.0);
+    float onda = sin(vMundo.x * 14.0 + uTempo * 2.4) * sin(vMundo.z * 11.0 - uTempo * 1.9);
+    cor = mix(vCor * 0.75, vec3(0.75, 0.9, 1.0), 0.25 + fresnel * 0.65);
+    cor += vec3(0.10) * smoothstep(0.75, 1.0, onda);
+  }
+  float dist = length(uCamera - vMundo);
+  float nevoa = 1.0 - exp(-dist * dist * 0.0002);
+  cor = mix(cor, uNevoa, clamp(nevoa, 0.0, 0.75));
+  cor = mix(vec3(dot(cor, vec3(0.333))), cor, 1.28);
+gl_FragColor = vec4(aces(cor * 1.12), 1.0);
+}`;
+function compilar(tipo, fonte) {
+const shader = gl.createShader(tipo); gl.shaderSource(shader, fonte); gl.compileShader(shader);
+return shader;
+}
+const programa = gl.createProgram(); gl.attachShader(programa, compilar(gl.VERTEX_SHADER, vertSrc));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, fragSrc)); gl.linkProgram(programa); gl.useProgram(programa);
+const lPos = gl.getAttribLocation(programa, "aPosicao");
+const lNor = gl.getAttribLocation(programa, "aNormal");
+const lCor = gl.getAttribLocation(programa, "aCor");
+const lMVP = gl.getUniformLocation(programa, "uMVP");
+const lLuzDir = gl.getUniformLocation(programa, "uLuzDir");
+const lLuzCor = gl.getUniformLocation(programa, "uLuzCor");
+const lAmb = gl.getUniformLocation(programa, "uAmbiente");
+const lPonto = gl.getUniformLocation(programa, "uPonto");
+const lEsp = gl.getAttribLocation(programa, "aEspecial");
+const lTempo = gl.getUniformLocation(programa, "uTempo");
+const lCam = gl.getUniformLocation(programa, "uCamera");
+const lNevoa = gl.getUniformLocation(programa, "uNevoa");
+let pos = [], nors = [], cors = [], esps = [];
+let espAtual = 0;
+function ruido(x, z) {
+const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi;
+const suave = (t) => t * t * (3 - 2 * t);
+const hash = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); };
+const a = hash(xi, zi), b = hash(xi + 1, zi), c = hash(xi, zi + 1), d = hash(xi + 1, zi + 1);
+return a + (b - a) * suave(xf) + (c - a) * suave(zf) + (a - b - c + d) * suave(xf) * suave(zf);
+}
+function fbm(x, z) {
+return ruido(x, z) * 0.5 + ruido(x * 2.1, z * 2.1) * 0.25 +
+       ruido(x * 4.3, z * 4.3) * 0.15 + ruido(x * 8.7, z * 8.7) * 0.1;
+}
+function corHex(hex) {
+const n = parseInt(hex.slice(1), 16);
+return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+function girarPonto(p, rotX, rotY, rotZ) {
+let [x, y, z] = p;
+let c = Math.cos(rotZ), s = Math.sin(rotZ); [x, y] = [x * c - y * s, x * s + y * c]; c = Math.cos(rotX); s = Math.sin(rotX);
+[y, z] = [y * c - z * s, y * s + z * c]; c = Math.cos(rotY); s = Math.sin(rotY); [x, z] = [x * c + z * s, -x * s + z * c];
+return [x, y, z];
+}
+function triang(a, b, c, normal, cor) {
+for (const p of [a, b, c]) { pos.push(p[0], p[1], p[2]); nors.push(normal[0], normal[1], normal[2]); cors.push(cor[0], cor[1], cor[2]); esps.push(espAtual); }
+}
+function quad(a, b, c, d, normal, cor) { triang(a, b, c, normal, cor); triang(a, c, d, normal, cor); }
+function caixa(cx, cy, cz, larg, alt, prof, hex, rotX, rotY, rotZ) {
+const cor = corHex(hex), hx = larg / 2, hy = alt / 2, hz = prof / 2;
+const rx = rotX || 0, ry = rotY || 0, rz = rotZ || 0;
+const v = (x, y, z) => { const p = girarPonto([x, y, z], rx, ry, rz); return [p[0] + cx, p[1] + cy, p[2] + cz]; };
+const n = (x, y, z) => girarPonto([x, y, z], rx, ry, rz); quad(v(-hx,-hy,hz), v(hx,-hy,hz), v(hx,hy,hz), v(-hx,hy,hz), n(0,0,1), cor);
+quad(v(hx,-hy,-hz), v(-hx,-hy,-hz), v(-hx,hy,-hz), v(hx,hy,-hz), n(0,0,-1), cor);
+quad(v(hx,-hy,hz), v(hx,-hy,-hz), v(hx,hy,-hz), v(hx,hy,hz), n(1,0,0), cor);
+quad(v(-hx,-hy,-hz), v(-hx,-hy,hz), v(-hx,hy,hz), v(-hx,hy,-hz), n(-1,0,0), cor);
+quad(v(-hx,hy,hz), v(hx,hy,hz), v(hx,hy,-hz), v(-hx,hy,-hz), n(0,1,0), cor);
+quad(v(-hx,-hy,-hz), v(hx,-hy,-hz), v(hx,-hy,hz), v(-hx,-hy,hz), n(0,-1,0), cor);
+}
+function esfera(cx, cy, cz, raio, hex) {
+const cor = corHex(hex), fatias = 10, aneis = 7;
+const ponto = (i, j) => {
+  const theta = (j / aneis) * Math.PI, phi = (i / fatias) * Math.PI * 2;
+  const dir = [Math.sin(theta) * Math.cos(phi), Math.cos(theta), Math.sin(theta) * Math.sin(phi)];
+  return { p: [cx + dir[0] * raio, cy + dir[1] * raio, cz + dir[2] * raio], n: dir };
+};
+for (let j = 0; j < aneis; j++) for (let i = 0; i < fatias; i++) {
+  const a = ponto(i, j), b = ponto(i + 1, j), c = ponto(i + 1, j + 1), d = ponto(i, j + 1);
+  triang(a.p, b.p, c.p, a.n, cor); triang(a.p, c.p, d.p, a.n, cor);
+}
+}
+function cilindro(cx, cy, cz, raio, alt, hex, rotX, rotZ) {
+const cor = corHex(hex), fatias = 10, rx = rotX || 0, rz = rotZ || 0;
+for (let i = 0; i < fatias; i++) {
+  const a1 = (i / fatias) * Math.PI * 2, a2 = ((i + 1) / fatias) * Math.PI * 2;
+  const p = (a, y) => { const q = girarPonto([Math.cos(a) * raio, y, Math.sin(a) * raio], rx, 0, rz);
+                        return [q[0] + cx, q[1] + cy, q[2] + cz]; };
+  const normal = girarPonto([Math.cos((a1 + a2) / 2), 0, Math.sin((a1 + a2) / 2)], rx, 0, rz);
+  quad(p(a1, -alt / 2), p(a2, -alt / 2), p(a2, alt / 2), p(a1, alt / 2), normal, cor);
+}
+}
+function achatada(cx, cy, cz, rx, ry, rz, hex, irregular) {
+const cor = corHex(hex), fatias = 12, aneis = 8;
+const ponto = (i, j) => {
+  const theta = (j / aneis) * Math.PI, phi = (i / fatias) * Math.PI * 2;
+  const dir = [Math.sin(theta) * Math.cos(phi), Math.cos(theta), Math.sin(theta) * Math.sin(phi)];
+  const desloc = irregular ? 0.82 + fbm(cx + dir[0] * 2.4 + 9, cz + dir[2] * 2.4 + dir[1] * 1.8) * 0.42 : 1;
+  return { p: [cx + dir[0] * rx * desloc, cy + dir[1] * ry * desloc, cz + dir[2] * rz * desloc], n: dir };
+};
+for (let j = 0; j < aneis; j++) for (let i = 0; i < fatias; i++) {
+  const a = ponto(i, j), b = ponto(i + 1, j), c = ponto(i + 1, j + 1), d = ponto(i, j + 1);
+  triang(a.p, b.p, c.p, a.n, cor); triang(a.p, c.p, d.p, a.n, cor);
+}
+}
+function bandeirinha(x, y, z, hex) {
+const cor = corHex(hex); triang([x - 0.16, y, z], [x + 0.16, y, z], [x, y - 0.34, z], [0, 0, 1], cor);
+}
+function montarCena() {
+const ceuTopo = corHex("#4fb2e8"), ceuBaixo = corHex("#e6f5fd");
+const vertCeu = (vx, vy, cor) => { pos.push(vx, vy, -26); nors.push(0, 0, 1); cors.push(cor[0], cor[1], cor[2]); esps.push(0); };
+vertCeu(-34, -2, ceuBaixo); vertCeu(34, -2, ceuBaixo); vertCeu(34, 26, ceuTopo);
+vertCeu(-34, -2, ceuBaixo); vertCeu(34, 26, ceuTopo); vertCeu(-34, 26, ceuTopo); achatada(9.5, 11, -24, 1.5, 1.5, 0.3, "#fff3b0");
+achatada(9.5, 11, -24.4, 2.5, 2.5, 0.3, "#ffe9a8"); caixa(0, -0.06, -1, 26, 0.12, 24, "#8a8f94");
+for (let i = 0; i < 70; i++) {
+const mx = -7 + ruido(i * 1.37, 4.2) * 14, mz = -9.5 + ruido(8.1, i * 1.73) * 17, tom = fbm(mx * 0.8, mz * 0.8);
+if (tom > 0.42) caixa(mx, 0.008, mz, 0.35 + tom * 0.5, 0.015, 0.28 + tom * 0.4, Math.abs(mx) < 3.9 ? "#868c92" : "#c2b7a2", 0, ruido(mx, mz) * 3, 0);
+} caixa(-5.6, 0.02, -1, 3.4, 0.16, 24, "#c9c2b4"); caixa(5.6, 0.02, -1, 3.4, 0.16, 24, "#c9c2b4");
+for (let i = 0; i < 6; i++) caixa(0, 0.02, 5.5 - i * 2.4, 0.28, 0.04, 1.1, "#f5f1e6");
+const predios = [
+  [-8.6, -6.5, 4.4, "#f2c6a0"], [-8.8, -1.5, 5.6, "#e8a2a2"], [-8.6, 3.8, 4.0, "#a8c8e8"],
+  [8.6, -6.5, 5.2, "#b5d8a8"], [8.8, -1.5, 4.2, "#f5e0a0"], [8.6, 3.8, 5.8, "#d9b8e6"],
+  [-4.5, -10.5, 6.4, "#f0d0b0"], [0, -11, 7.4, "#e8b4b8"], [4.5, -10.5, 6.0, "#a8d8d0"]
+];
+for (const [px, pz, alt, cor] of predios) { caixa(px, alt / 2, pz, 3.6, alt, 3.2, cor); caixa(px, alt + 0.14, pz, 3.9, 0.28, 3.5, "#7a4a3a");
+  const fp = pz < -9 ? 1.63 : (px < 0 ? 1.83 : -1.83);
+  if (pz < -9) { caixa(px, 2.62, pz + fp, 3.0, 0.42, 0.08, "#2a6f6a");
+    caixa(px - 1.1, 0.95, pz + fp, 0.85, 1.9, 0.08, "#5a3a2a");
+  } else { caixa(px + fp, 2.62, pz, 0.08, 0.42, 3.0, "#2a6f6a"); caixa(px + fp, 0.95, pz - 1.1, 0.08, 1.9, 0.85, "#5a3a2a");
+  }
+  for (let andar = 0; andar < Math.floor(alt / 1.6); andar++) {
+    for (const dx of [-0.95, 0, 0.95]) {
+      if (pz < -9) caixa(px + dx, 1.2 + andar * 1.6, pz + fp, 0.55, 0.8, 0.06, "#33506b");
+      else caixa(px + fp, 1.2 + andar * 1.6, pz + dx, 0.06, 0.8, 0.55, "#33506b");
+    }
+  }
+}
+for (const [nx, ny, nz, esc] of [[-7, 10.5, -17, 1.3], [2.5, 11.8, -19, 1.6], [9, 10, -16, 1.1]]) {
+  achatada(nx, ny, nz, 2.2 * esc, 0.62 * esc, 1.0 * esc, "#ffffff");
+  achatada(nx + 1.5 * esc, ny + 0.32 * esc, nz, 1.4 * esc, 0.55 * esc, 0.9 * esc, "#f4faff");
+} achatada(0.35, 0.03, -7.9, 1.75, 0.05, 1.75, "#6e7478"); cilindro(0, 0.32, -8.2, 1.45, 0.64, "#b8b0a0");
+cilindro(0, 0.66, -8.2, 1.55, 0.14, "#cfc6b2"); espAtual = 1; cilindro(0, 0.62, -8.2, 1.28, 0.08, "#2f8fc4"); espAtual = 0;
+cilindro(0, 0.64, -8.2, 1.34, 0.05, "#eaf7ff"); cilindro(0, 1.15, -8.2, 0.2, 1.1, "#b8b0a0"); cilindro(0, 1.78, -8.2, 0.55, 0.16, "#cfc6b2");
+achatada(0, 1.92, -8.2, 0.42, 0.14, 0.42, "#6fc3e8");
+
+for (const [fx, fz] of [[-5.9, 5.6], [5.9, 5.6], [-5.9, -6.6], [5.9, -6.6]]) { caixa(fx, 0.32, fz, 1.5, 0.64, 1.0, "#b56545");
+  caixa(fx, 0.66, fz, 1.34, 0.08, 0.84, "#5a4632"); achatada(fx - 0.38, 0.82, fz + 0.14, 0.36, 0.26, 0.32, "#8d9299", true);
+  achatada(fx + 0.42, 0.78, fz - 0.18, 0.28, 0.2, 0.26, "#767c84", true); esfera(fx + 0.05, 0.95, fz + 0.22, 0.3, "#3e9b4f");
+  for (const [ox, oz, corFlor] of [[-0.15, 0.32, "#e63946"], [0.22, 0.3, "#ffd60a"], [0.02, 0.05, "#ff8fab"]]) {
+    esfera(fx + ox, 1.16, fz + oz, 0.1, corFlor);
+  }
+  for (let g = 0; g < 26; g++) {
+    const gx = fx - 0.6 + ruido(g * 2.3, fx) * 1.2, gz = fz - 0.34 + ruido(fz, g * 1.9) * 0.68;
+    const altG = 0.34 + ruido(g, gx) * 0.3; triang([gx - 0.035, 0.68, gz], [gx + 0.035, 0.68, gz], [gx, 0.68 + altG, gz],
+              [0, 0, 1], corHex(g % 3 ? "#46a758" : "#6fbf5e"));
+  }
+}
+for (const [tx, tz] of [[-6.4, 3.4], [6.4, -5.2], [-6.4, -5.6]]) { achatada(tx + 1.05, 0.12, tz + 0.5, 1.9, 0.06, 1.15, "#a89f8d");
+  cilindro(tx, 0.75, tz, 0.24, 1.5, "#6e4530"); cilindro(tx + 0.08, 1.85, tz, 0.16, 0.9, "#7a4a3a", 0, -0.14);
+  cilindro(tx - 0.55, 2.15, tz + 0.1, 0.09, 1.25, "#7a4a3a", 0.18, 0.72); cilindro(tx + 0.62, 2.3, tz - 0.12, 0.09, 1.35, "#7a4a3a", -0.15, -0.78);
+  cilindro(tx + 0.1, 2.55, tz + 0.45, 0.08, 1.1, "#7a4a3a", 0.75, -0.1); achatada(tx, 3.35, tz, 1.18, 1.05, 1.12, "#2f8f46", true);
+  achatada(tx - 0.85, 2.85, tz + 0.25, 0.82, 0.72, 0.78, "#3e9b4f", true); achatada(tx + 0.88, 3.0, tz - 0.2, 0.86, 0.76, 0.82, "#57b368", true);
+  achatada(tx + 0.25, 3.95, tz + 0.35, 0.76, 0.66, 0.72, "#4cab5e", true); esfera(tx - 0.3, 3.15, tz - 0.62, 0.66, "#35934c");
+}
+const barracas = [
+  { x: -4.1, z: -3.6, toldo: "#e63946", fruta: "#ff8c1a" },
+  { x: -4.1, z: 1.6,  toldo: "#2a9d4f", fruta: "#e63946" },
+  { x: 4.1,  z: -3.6, toldo: "#ffb703", fruta: "#7bc950" },
+  { x: 4.1,  z: 1.6,  toldo: "#2470c9", fruta: "#8e44ad" } ];
+for (const b of barracas) {
+  const lado = b.x < 0 ? 1 : -1; achatada(b.x + 1.15, 0.13, b.z + 0.55, 2.15, 0.05, 2.1, "#a89f8d");
+  caixa(b.x, 0.55, b.z, 1.5, 1.1, 3.4, "#9a6a44"); caixa(b.x + lado * 0.1, 1.14, b.z, 1.7, 0.09, 3.6, "#c98f5a");
+  caixa(b.x - lado * 0.78, 1.35, b.z, 0.1, 2.7, 3.4, b.toldo);
+  for (const dz of [-1.6, 1.6]) for (const dx of [-0.7, 0.7]) { cilindro(b.x + dx, 1.45, b.z + dz, 0.06, 2.9, "#5a4632");
+  }
+  for (let i = 0; i < 7; i++) {
+    const corF = i % 2 === 0 ? b.toldo : "#fff7ea"; caixa(b.x + lado * 0.15, 2.95, b.z - 1.8 + i * 0.6, 2.5, 0.09, 0.62,
+                   corF, 0, 0, lado * -0.32);
+  }
+  for (const dz of [-1.1, 0, 1.1]) { caixa(b.x + lado * 0.15, 1.3, b.z + dz, 1.0, 0.24, 0.95, "#b07a45");
+    for (const [fx, fz] of [[-0.24, -0.24], [0.24, -0.24], [-0.24, 0.24], [0.24, 0.24], [0, 0]]) {
+      esfera(b.x + lado * 0.15 + fx, 1.52 + (fx === 0 && fz === 0 ? 0.16 : 0),
+                      b.z + dz + fz, 0.21, b.fruta);
+    }
+  } caixa(b.x + lado * 1.15, 0.28, b.z - 1.2, 0.62, 0.56, 0.62, "#b07a45"); esfera(b.x + lado * 1.15, 0.68, b.z - 1.2, 0.24, b.fruta);
+  caixa(b.x + lado * 0.82, 2.18, b.z, 0.07, 0.52, 1.7, "#fff7ea"); caixa(b.x + lado * 0.87, 2.18, b.z, 0.05, 0.34, 1.45, b.toldo);
+}
+const corsFesta = ["#e63946", "#ffd60a", "#2a9d4f", "#2470c9", "#ff8fab"];
+for (const fz of [-3.6, 1.6]) {
+  for (let i = 0; i <= 14; i++) {
+    const t = i / 14, fx = -4.1 + t * 8.2;
+    const fy = 3.85 - Math.sin(t * Math.PI) * 0.55; bandeirinha(fx, fy, fz, corsFesta[i % corsFesta.length]);
+  }
+}
+}
+const obst = [];
+for (const bx of [-4.1, 4.1]) for (const bz of [-3.6, 1.6]) obst.push({ x: bx, z: bz, rx: 1.35, rz: 2.0 });
+obst.push({ x: 0, z: -8.2, rx: 1.8, rz: 1.8 });
+for (const [ox, oz] of [[-6.4,3.4],[6.4,-5.2],[-6.4,-5.6],[-5.9,5.6],[5.9,5.6],[-5.9,-6.6],[5.9,-6.6]])
+obst.push({ x: ox, z: oz, rx: 0.75, rz: 0.75 });
+let jog = { x: 0, z: 6.4, ang: Math.PI, vel: 0, gRoda: 0 };
+let segue = true, pegadas = 0, tempoJogo = 90, estadoJogo = "jogando";
+const teclas = { frente: false, tras: false, esquerda: false, direita: false };
+const sacs = [[-2.2,4.2],[2.4,2.6],[-2.5,0.2],[2.2,-1.6],[-2.3,-3.2],[2.5,-4.8],[-1.6,-6.2],[1.8,-6.6]]
+.map(([x,z])=>({ x, z, pegada:false }));
+const camSuave = { x: 4, y: 6, z: 13 }; montarCena();
+function construirParte(montar) {
+const salvo = [pos, nors, cors, esps]; pos = []; nors = []; cors = []; esps = []; montar();
+const parte = { pos: pos, nor: nors, cor: cors, esp: esps }; [pos, nors, cors, esps] = salvo;
+return parte;
+}
+const parteJog = construirParte(() => { achatada(0.35, 0.03, 0.4, 0.55, 0.02, 0.95, "#7c8287"); caixa(0, 0.62, 0.95, 0.95, 0.5, 1.15, "#2a7f62");
+caixa(0, 0.9, 0.95, 1.05, 0.09, 1.25, "#35a37c");
+for (const [fx,fz,fc] of [[-0.26,0.68,"#ff8c1a"],[0.26,0.68,"#e63946"],[-0.26,1.2,"#7bc950"],[0.26,1.2,"#ffd60a"],[0,0.95,"#8e44ad"]])
+  esfera(fx, 1.06, fz, 0.21, fc);
+for (const lado of [-1, 1]) { cilindro(lado * 0.42, 0.78, 0.28, 0.045, 0.85, "#5a4632", 1.05, 0);
+cilindro(lado * 0.17, 0.42, lado < 0 ? -0.55 : -0.38, 0.13, 0.84, "#1d4e89");
+caixa(lado * 0.17, 0.06, lado < 0 ? -0.5 : -0.33, 0.2, 0.12, 0.34, "#222222");
+cilindro(lado * 0.42, 1.18, -0.18, 0.09, 0.78, "#f2b183", 1.15, -lado * 0.25);
+} cilindro(0, 1.18, -0.46, 0.3, 0.72, "#e63946"); esfera(0, 1.78, -0.46, 0.27, "#f2b183"); achatada(0, 1.96, -0.46, 0.3, 0.15, 0.3, "#ffd60a");
+caixa(0, 1.9, -0.16, 0.34, 0.05, 0.3, "#ffd60a");
+});
+const parteRoda = construirParte(() => { cilindro(0, 0, 0, 0.3, 0.12, "#333333", 0, Math.PI / 2); caixa(0, 0, 0, 0.14, 0.52, 0.07, "#cfd6dd");
+caixa(0, 0, 0, 0.14, 0.07, 0.52, "#cfd6dd");
+});
+const parteSacola = construirParte(() => { caixa(0, 0.34, 0, 0.52, 0.68, 0.36, "#fff7ea"); caixa(0, 0.52, 0.19, 0.4, 0.3, 0.04, "#e63946");
+cilindro(-0.14, 0.82, 0, 0.035, 0.3, "#8a5a38"); cilindro(0.14, 0.82, 0, 0.035, 0.3, "#8a5a38");
+cilindro(0, 0.97, 0, 0.035, 0.3, "#8a5a38", 0, Math.PI / 2);
+});
+function bufferDe(dados) {
+const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+return b;
+}
+for (const parte of [parteJog, parteRoda, parteSacola]) { parte.bPos = bufferDe(parte.pos); parte.bNor = bufferDe(parte.nor);
+parte.bCor = bufferDe(parte.cor); parte.bEsp = bufferDe(parte.esp); parte.total = parte.pos.length / 3;
+}
+function desenharParte(parte, mvp) { gl.uniformMatrix4fv(lMVP, false, mvp);
+for (const [buf, loc, tam] of [[parte.bPos,lPos,3],[parte.bNor,lNor,3],[parte.bCor,lCor,3],[parte.bEsp,lEsp,1]]) {
+gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+} gl.drawArrays(gl.TRIANGLES, 0, parte.total);
+}
+function matrizModelo(x, y, z, rotY, rotX) {
+const cy = Math.cos(rotY), sy = Math.sin(rotY), cx = Math.cos(rotX || 0), sx = Math.sin(rotX || 0);
+const m = new Float32Array(16); m[0] = cy; m[1] = 0; m[2] = -sy; m[4] = sy * sx; m[5] = cx; m[6] = cy * sx;
+m[8] = sy * cx; m[9] = -sx; m[10] = cy * cx; m[12] = x; m[13] = y; m[14] = z; m[15] = 1;
+return m;
+}
+function criarBuffer(dados, local) {
+const buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dados), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(local); gl.vertexAttribPointer(local, 3, gl.FLOAT, false, 0, 0);
+return buffer;
+}
+const bufPos = criarBuffer(pos, lPos);
+const bufNor = criarBuffer(nors, lNor);
+const bufCor = criarBuffer(cors, lCor);
+const bufEsp = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufEsp); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(esps), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(lEsp); gl.vertexAttribPointer(lEsp, 1, gl.FLOAT, false, 0, 0);
+const TOTAL_PART = 70;
+const particulas = [];
+for (let i = 0; i < TOTAL_PART; i++) { particulas.push({ x: -4.5 + Math.random() * 9, y: 0.5 + Math.random() * 3.1,
+                  z: -7 + Math.random() * 13, fase: Math.random() * Math.PI * 2 });
+}
+const bufPart = gl.createBuffer();
+const norPart = new Float32Array(TOTAL_PART * 3), corPart = new Float32Array(TOTAL_PART * 3);
+for (let i = 0; i < TOTAL_PART; i++) { norPart.set([0,1,0], i*3); corPart.set([1,0.85,0.45], i*3); }
+const bufNorPart = criarBuffer(norPart, lNor), bufCorPart = criarBuffer(corPart, lCor);
+const bufEspPart = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufEspPart);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(TOTAL_PART), gl.STATIC_DRAW); gl.enable(gl.DEPTH_TEST);
+function perspectiva(fov, aspecto, perto, longe) {
+const f = 1 / Math.tan(fov / 2), m = new Float32Array(16); m[0] = f / aspecto; m[5] = f; m[10] = (longe + perto) / (perto - longe); m[11] = -1;
+m[14] = (2 * longe * perto) / (perto - longe);
+return m;
+}
+function multiplicar(a, b) {
+const m = new Float32Array(16);
+for (let col = 0; col < 4; col++) for (let lin = 0; lin < 4; lin++) {
+  let soma = 0;
+  for (let k = 0; k < 4; k++) soma += a[k * 4 + lin] * b[col * 4 + k]; m[col * 4 + lin] = soma;
+}
+return m;
+}
+function olharPara(olho, alvo) {
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+const cruza = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const frente = norm(sub(alvo, olho));
+const direita = norm(cruza(frente, [0, 1, 0]));
+const cima = cruza(direita, frente);
+const m = new Float32Array(16); m[0] = direita[0]; m[4] = direita[1]; m[8] = direita[2]; m[1] = cima[0]; m[5] = cima[1]; m[9] = cima[2];
+m[2] = -frente[0]; m[6] = -frente[1]; m[10] = -frente[2]; m[12] = -(direita[0] * olho[0] + direita[1] * olho[1] + direita[2] * olho[2]);
+m[13] = -(cima[0] * olho[0] + cima[1] * olho[1] + cima[2] * olho[2]); m[14] = frente[0] * olho[0] + frente[1] * olho[1] + frente[2] * olho[2];
+m[15] = 1;
+return m;
+}
+function desenhar() {
+let alvo = [0, 1.25, -1];
+let olho = [
+  alvo[0] + distancia * Math.cos(pitch) * Math.sin(yaw),
+  alvo[1] + distancia * Math.sin(pitch),
+  alvo[2] + distancia * Math.cos(pitch) * Math.cos(yaw)
+];
+if (segue) {
+  const fx = Math.sin(jog.ang), fz = Math.cos(jog.ang);
+  const desejado = [jog.x - fx * 7.5, 4.6, jog.z - fz * 7.5]; camSuave.x += (desejado[0] - camSuave.x) * 0.08;
+  camSuave.y += (desejado[1] - camSuave.y) * 0.08; camSuave.z += (desejado[2] - camSuave.z) * 0.08; olho = [camSuave.x, camSuave.y, camSuave.z];
+  alvo = [jog.x + fx * 2.2, 1.1, jog.z + fz * 2.2];
+}
+const mvp = multiplicar(
+  perspectiva(0.92, cena.width / cena.height, 0.1, 80),
+  olharPara(olho, alvo)
+);
+if (tarde) { gl.clearColor(0.98, 0.72, 0.5, 1); gl.uniform3f(lLuzDir, -0.85, 0.38, 0.35); gl.uniform3f(lLuzCor, 1.05, 0.66, 0.42);
+  gl.uniform1f(lAmb, 0.36); gl.uniform3f(lNevoa, 0.98, 0.72, 0.5);
+} else { gl.clearColor(0.68, 0.88, 0.98, 1); gl.uniform3f(lLuzDir, 0.62, 0.72, 0.5); gl.uniform3f(lLuzCor, 0.95, 0.92, 0.84);
+  gl.uniform1f(lAmb, 0.34); gl.uniform3f(lNevoa, 0.78, 0.9, 0.97);
+} gl.uniform3f(lCam, olho[0], olho[1], olho[2]); gl.uniform1f(lTempo, tGiro); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+gl.uniformMatrix4fv(lMVP, false, mvp); gl.uniform1f(lPonto, 0);
+for (const [buf, loc, tam] of [[bufPos,lPos,3],[bufNor,lNor,3],[bufCor,lCor,3],[bufEsp,lEsp,1]]) { gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+} gl.drawArrays(gl.TRIANGLES, 0, pos.length / 3);
+const base = multiplicar(perspectiva(0.92, cena.width / cena.height, 0.1, 80), olharPara(olho, alvo));
+desenharParte(parteJog, multiplicar(base, matrizModelo(jog.x, 0.1, jog.z, jog.ang)));
+for (const ladoRoda of [-0.55, 0.55]) {
+  const rx = jog.x + Math.cos(jog.ang) * ladoRoda + Math.sin(jog.ang) * 0.95;
+  const rz = jog.z - Math.sin(jog.ang) * ladoRoda + Math.cos(jog.ang) * 0.95;
+  desenharParte(parteRoda, multiplicar(base, matrizModelo(rx, 0.4, rz, jog.ang, jog.gRoda)));
+}
+for (const sac of sacs) {
+  if (sac.pegada) continue;
+  const balanco = 0.12 + Math.sin(tGiro * 2.4 + sac.x * 3) * 0.07;
+  desenharParte(parteSacola, multiplicar(base, matrizModelo(sac.x, balanco, sac.z, tGiro * 0.9 + sac.x)));
+}
+const dadosPart = new Float32Array(TOTAL_PART * 3); particulas.forEach((pt, i) => {
+  dadosPart.set([pt.x + Math.sin(tGiro * 0.7 + pt.fase) * 0.35,
+                       pt.y + Math.sin(tGiro * 0.5 + pt.fase * 2) * 0.22, pt.z], i * 3);
+}); gl.uniform1f(lPonto, 1); gl.bindBuffer(gl.ARRAY_BUFFER, bufPart); gl.bufferData(gl.ARRAY_BUFFER, dadosPart, gl.DYNAMIC_DRAW);
+gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 0, 0);
+for (const [buf, loc, tam] of [[bufNorPart,lNor,3],[bufCorPart,lCor,3],[bufEspPart,lEsp,1]]) { gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.vertexAttribPointer(loc, tam, gl.FLOAT, false, 0, 0);
+} gl.drawArrays(gl.POINTS, 0, TOTAL_PART);
+}
+function passoJogador(dt) {
+if (estadoJogo !== "jogando") return; tempoJogo -= dt;
+if (tempoJogo <= 0) { tempoJogo = 0; estadoJogo = "derrota";
+  elRecado.textContent = "Acabou o tempo com " + pegadas + " sacolas. Reinicia e corre de novo.";
+}
+const acelera = (teclas.frente ? 5.2 : 0) - (teclas.tras ? 3.4 : 0); jog.vel += acelera * dt;
+jog.vel *= Math.max(0, 1 - 1.5 * dt); jog.vel = Math.max(-1.8, Math.min(4.6, jog.vel));
+const vira = (teclas.esquerda ? 1 : 0) - (teclas.direita ? 1 : 0);
+jog.ang += vira * dt * (0.55 + Math.abs(jog.vel) * 0.18) * (jog.vel < 0 ? -1 : 1);
+jog.x += Math.sin(jog.ang) * jog.vel * dt; jog.z += Math.cos(jog.ang) * jog.vel * dt;
+jog.gRoda += jog.vel * dt / 0.3; jog.x = Math.max(-6.7, Math.min(6.7, jog.x));
+jog.z = Math.max(-9.6, Math.min(7.6, jog.z));
+for (const o of obst) {
+  const dx = jog.x - o.x, dz = jog.z - o.z;
+  if (Math.abs(dx) < o.rx && Math.abs(dz) < o.rz) {
+    if (o.rx - Math.abs(dx) < o.rz - Math.abs(dz)) jog.x = o.x + Math.sign(dx || 1) * o.rx;
+    else jog.z = o.z + Math.sign(dz || 1) * o.rz; jog.vel *= 0.45;
+  }
+}
+for (const sac of sacs) {
+  if (!sac.pegada && Math.hypot(jog.x - sac.x, jog.z - sac.z) < 0.95) { sac.pegada = true; pegadas++;
+    elRecado.textContent = pegadas >= 8 ? "Todas as sacolas recolhidas. Feira fechada com sucesso!" :
+      "Sacola " + pegadas + " de 8 no carrinho. Segue a rua!";
+    if (pegadas >= 8) estadoJogo = "vitoria";
+  }
+} elSacolas.textContent = pegadas; elTempo.textContent = Math.ceil(tempoJogo);
+}
+function reiniciarMercado() { jog = { x: 0, z: 6.4, ang: Math.PI, vel: 0, gRoda: 0 };
+pegadas = 0; tempoJogo = 90; estadoJogo = "jogando";
+for (const sac of sacs) sac.pegada = false; camSuave.x = 4; camSuave.y = 6; camSuave.z = 13;
+elRecado.textContent = "Guia o feirante e recolhe as 8 sacolas da rua."; elSacolas.textContent = 0; elTempo.textContent = 90;
+}
+function quadro(agora) { requestAnimationFrame(quadro);
+if (document.hidden) { ultQ = agora; return; }
+const dt = Math.min(0.05, (agora - ultQ) / 1000 || 0.016); ultQ = agora; tGiro += dt * (reduzido ? 0.35 : 1); passoJogador(dt);
+desenhar();
+}
+function ajustarCanvas() {
+const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+const largura = cena.clientWidth || 960; cena.width = Math.round(largura * dpr); cena.height = Math.round(largura * 0.625 * dpr);
+gl.viewport(0, 0, cena.width, cena.height); desenhar();
+} cena.addEventListener("pointerdown", (e) => { arrasta = true; ultimoX = e.clientX; ultimoY = e.clientY; cena.setPointerCapture(e.pointerId);
+}); cena.addEventListener("pointermove", (e) => {
+if (!arrasta) return; yaw = Math.max(-1.15, Math.min(1.15, yaw - (e.clientX - ultimoX) * 0.006));
+pitch = Math.max(0.12, Math.min(0.95, pitch + (e.clientY - ultimoY) * 0.005)); ultimoX = e.clientX; ultimoY = e.clientY;
+});
+for (const ev of ["pointerup", "pointercancel"]) { cena.addEventListener(ev, () => { arrasta = false; });
+} btnLuz.addEventListener("click", () => { tarde = !tarde; btnLuz.setAttribute("aria-pressed", String(tarde));
+elLuz.textContent = tarde ? "tarde" : "manhã"; elRecado.textContent = tarde ? "Sol baixando, luz dourada nas barracas." :
+  "Manhã de feira, luz clara e fruta fresca.";
+}); btnSeguir.addEventListener("click", () => { segue = !segue; btnSeguir.setAttribute("aria-pressed", String(segue));
+elRecado.textContent = segue ? "Câmera atrás do feirante. Guia com W A S D." :
+  "Câmera livre: arrasta pra orbitar a rua.";
+}); btnReiniciar.addEventListener("click", reiniciarMercado);
+for (const btn of document.querySelectorAll(".btn-dir")) {
+const dir = btn.dataset.dir; btn.addEventListener("pointerdown", (e) => { e.preventDefault(); teclas[dir] = true; });
+for (const ev of ["pointerup", "pointerleave", "pointercancel"])
+  btn.addEventListener(ev, () => { teclas[dir] = false; });
+}
+const mapaTeclas = { w: "frente", arrowup: "frente", s: "tras", arrowdown: "tras",
+                   a: "esquerda", arrowleft: "esquerda", d: "direita", arrowright: "direita" }; window.addEventListener("keydown", (e) => {
+const dir = mapaTeclas[e.key.toLowerCase()];
+if (dir) { e.preventDefault(); teclas[dir] = true; }
+}); window.addEventListener("keyup", (e) => {
+const dir = mapaTeclas[e.key.toLowerCase()];
+if (dir) teclas[dir] = false;
+}); window.addEventListener("resize", ajustarCanvas); document.addEventListener("visibilitychange", () => { ultQ = performance.now(); });
+ajustarCanvas(); requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

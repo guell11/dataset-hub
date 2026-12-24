@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neo Margem — metrópole cyberpunk</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #17102e;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #f2ecff; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; cursor: grab; }
+  #gl:active { cursor: grabbing; }
+  #hud { position: fixed; top: 16px; left: 16px; z-index: 10; max-width: 340px;
+    background: #14102a; border: 1px solid #4b3a8f; border-radius: 18px;
+    padding: 16px 18px 14px; box-shadow: 0 14px 40px rgba(5,2,20,.55); }
+  #hud h1 { font-size: 22px; letter-spacing: .4px; line-height: 1.15; }
+  #hud h1 span { color: #ff4fd8; }
+  #hud .sub { margin-top: 5px; font-size: 13px; line-height: 1.45; color: #c9bfff; }
+  #counts { margin-top: 9px; font-size: 12.5px; line-height: 1.5; color: #8ff3ff;
+    font-variant-numeric: tabular-nums; }
+  #hud .keys { margin-top: 8px; font-size: 12px; line-height: 1.55; color: #a99bd9; }
+  #hud .row { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  #hud button { border: 0; border-radius: 999px; padding: 8px 16px; cursor: pointer;
+    font: inherit; font-size: 13px; font-weight: 700; background: #ff4fd8; color: #1c0530; }
+  #hud button.alt { background: #241b4d; color: #8ff3ff; border: 1px solid #4b3a8f; }
+  #hud button:hover { filter: brightness(1.12); }
+  #miniWrap { position: fixed; right: 16px; bottom: 16px; z-index: 10;
+    background: #14102a; border: 1px solid #4b3a8f; border-radius: 16px; padding: 10px;
+    box-shadow: 0 14px 40px rgba(5,2,20,.55); }
+  #miniWrap p { font-size: 11px; letter-spacing: 1.4px; color: #a99bd9; margin: 0 2px 7px; }
+  #mini { display: block; border-radius: 10px; background: #0d0a20; }
+  @media (max-width: 640px) {
+    #hud { top: 10px; left: 10px; max-width: 252px; padding: 12px 14px; }
+    #hud h1 { font-size: 18px; }
+    #hud .keys { display: none; }
+    #miniWrap { right: 10px; bottom: 10px; padding: 7px; }
+    #mini { width: 96px; height: 96px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #hud button { transition: none; }
+  }
+  #vignette { position: fixed; inset: 0; z-index: 2; pointer-events: none; background: radial-gradient(ellipse at center, transparent 55%, rgba(5,2,20,.34) 100%); }
+</style>
+</head>
+<body>
+<div id="vignette" aria-hidden="true"></div>
+<canvas id="gl" aria-label="Mapa 3D de metrópole cyberpunk com rio e pontes neon"></canvas>
+
+<header id="hud">
+  <h1>Neo <span>Margem</span></h1>
+  <p class="sub">Metrópole cyberpunk cortada por um rio, quatro pontes neon e o
+    entardecer roxo acendendo janela por janela.</p>
+  <p id="counts">gerando a cidade…</p>
+  <p class="keys">Arrastar: olhar · WASD/setas: voar · Q/E: descer/subir ·
+    Shift: turbo · roda do mouse: velocidade</p>
+  <div class="row">
+    <button id="tourBtn" type="button">▶ tour automático</button>
+    <button id="resetBtn" class="alt" type="button">voltar à vista</button>
+  </div>
+</header>
+
+<div id="miniWrap" aria-hidden="true">
+  <p>MAPA · RIO AO CENTRO</p>
+  <canvas id="mini" width="150" height="150"></canvas>
+</div>
+
+<script>
+"use strict";
+/* Neo Margem — mapa 3D procedural em WebGL puro, offline, sem bibliotecas.
+   Terreno heightmap 192x192 com fBm semeado, rio cavado no vale, cidade
+   instanciada em geometria mesclada (prédios, janelas, postes, árvores),
+   pontes com cabos, água animada com espuma e reflexo neon. */
+
+const SEED = 23023;
+const GRID = 192;              // vértices por lado do heightmap
+const WORLD = 420;             // lado do mundo em unidades
+const HALF = WORLD / 2;
+const WATER_Y = 0.15;          // nível do rio
+const BRIDGES_Z = [-136, -51, 34, 119];
+const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- RNG e ruído com seed fixa ---------- */
+let rngState = SEED >>> 0;
+function rng() {                       // mulberry32
+  rngState = (rngState + 0x6D2B79F5) >>> 0;
+  let t = rngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function hash2(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(SEED, 974711);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function valueNoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz;
+  const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz;
+}
+function fbm(x, z) {                   // 5 oitavas, retorna ~0..1
+  let sum = 0, amp = 0.5, tot = 0;
+  for (let o = 0; o < 5; o++) {
+    sum += valueNoise(x, z) * amp; tot += amp;
+    x = x * 2.03 + 11.7; z = z * 2.03 - 7.3; amp *= 0.5;
+  }
+  return sum / tot;
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const mix = (a, b, t) => a + (b - a) * t;
+function smoothstep(a, b, v) {
+  const t = clamp((v - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function mixCol(c1, c2, t) {
+  return [mix(c1[0], c2[0], t), mix(c1[1], c2[1], t), mix(c1[2], c2[2], t)];
+}
+
+/* ---------- terreno: planalto urbano, morros na borda, rio cavado ---------- */
+function riverX(z) {                   // eixo do rio serpenteando norte-sul
+  return 42 * Math.sin(z * 0.011 + 0.7) + 18 * Math.sin(z * 0.023);
+}
+function heightAt(x, z) {
+  const edge = smoothstep(125, 205, Math.max(Math.abs(x), Math.abs(z)));
+  const hills = 7 + fbm(x * 0.007 + 9, z * 0.007) * 36 + fbm(x * 0.028, z * 0.028) * 5;
+  const plateau = 4.6 + fbm(x * 0.02 + 3, z * 0.02) * 1.8;
+  let h = mix(plateau, hills, edge);
+  const dRiver = Math.abs(x - riverX(z));
+  h = mix(h, -5.0, smoothstep(31, 11, dRiver));   // vale do rio abaixo da água
+  return h;
+}
+/* grade de alturas em cache: amostragem bilinear p/ cidade, carros e câmera */
+const HGRID_N = 256, HGRID = new Float32Array(HGRID_N * HGRID_N);
+for (let j = 0; j < HGRID_N; j++) for (let i = 0; i < HGRID_N; i++)
+  HGRID[j * HGRID_N + i] = heightAt(-HALF + WORLD * i / (HGRID_N - 1),
+                                    -HALF + WORLD * j / (HGRID_N - 1));
+function sampleH(x, z) {
+  const fx = clamp((x + HALF) / WORLD * (HGRID_N - 1), 0, HGRID_N - 1.001);
+  const fz = clamp((z + HALF) / WORLD * (HGRID_N - 1), 0, HGRID_N - 1.001);
+  const ix = Math.floor(fx), iz = Math.floor(fz), tx = fx - ix, tz = fz - iz;
+  const a = HGRID[iz * HGRID_N + ix], b = HGRID[iz * HGRID_N + ix + 1];
+  const c = HGRID[(iz + 1) * HGRID_N + ix], d = HGRID[(iz + 1) * HGRID_N + ix + 1];
+  return mix(mix(a, b, tx), mix(c, d, tx), tz);
+}
+function slopeAt(x, z) {
+  const e = 2.2;
+  const dx = sampleH(x + e, z) - sampleH(x - e, z);
+  const dz = sampleH(x, z + e) - sampleH(x, z - e);
+  return Math.sqrt(dx * dx + dz * dz) / (2 * e);
+}
+
+/* ---------- construtor de geometria mesclada ---------- */
+const P = [], N = [], C = [], G = [], I = [];   // posição, normal, cor, brilho, índices
+function vert(x, y, z, n, col, glow) {
+  P.push(x, y, z); N.push(n[0], n[1], n[2]);
+  C.push(col[0], col[1], col[2]); G.push(glow || 0);
+  return P.length / 3 - 1;
+}
+function quad(a, b, c, d, n, col, glow) {
+  const i0 = vert(a[0], a[1], a[2], n, col, glow);
+  const i1 = vert(b[0], b[1], b[2], n, col, glow);
+  const i2 = vert(c[0], c[1], c[2], n, col, glow);
+  const i3 = vert(d[0], d[1], d[2], n, col, glow);
+  I.push(i0, i1, i2, i0, i2, i3);
+}
+function tri(a, b, c, n, col, glow) {
+  const i0 = vert(a[0], a[1], a[2], n, col, glow);
+  const i1 = vert(b[0], b[1], b[2], n, col, glow);
+  const i2 = vert(c[0], c[1], c[2], n, col, glow);
+  I.push(i0, i1, i2);
+}
+function addBox(cx, cy, cz, sx, sy, sz, yaw, col, glow, topCol) {
+  const hx = sx / 2, hy = sy / 2, hz = sz / 2;
+  const cs = Math.cos(yaw), sn = Math.sin(yaw);
+  const corner = (lx, ly, lz) => [cx + lx * cs + lz * sn, cy + ly, cz - lx * sn + lz * cs];
+  const nrm = (lx, ly, lz) => [lx * cs + lz * sn, ly, -lx * sn + lz * cs];
+  const tc = topCol || col;
+  quad(corner(-hx, hy, -hz), corner(hx, hy, -hz), corner(hx, hy, hz), corner(-hx, hy, hz),
+       [0, 1, 0], tc, glow);                                            // teto
+  quad(corner(-hx, -hy, hz), corner(hx, -hy, hz), corner(hx, hy, hz), corner(-hx, hy, hz),
+       nrm(0, 0, 1), col, glow);                                        // sul
+  quad(corner(hx, -hy, -hz), corner(-hx, -hy, -hz), corner(-hx, hy, -hz), corner(hx, hy, -hz),
+       nrm(0, 0, -1), col, glow);                                       // norte
+  quad(corner(hx, -hy, hz), corner(hx, -hy, -hz), corner(hx, hy, -hz), corner(hx, hy, hz),
+       nrm(1, 0, 0), col, glow);                                        // leste
+  quad(corner(-hx, -hy, -hz), corner(-hx, -hy, hz), corner(-hx, hy, hz), corner(-hx, hy, -hz),
+       nrm(-1, 0, 0), col, glow);                                       // oeste
+}
+function addBeam(a, b, width, thick, col, glow) {   // viga entre dois pontos (cabos, rampas)
+  const ax = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const len = Math.hypot(ax[0], ax[1], ax[2]) || 1;
+  const u = [ax[0] / len, ax[1] / len, ax[2] / len];
+  let side = [u[2], 0, -u[0]];                       // horizontal perpendicular
+  const sl = Math.hypot(side[0], side[2]);
+  if (sl < 0.01) side = [1, 0, 0]; else { side[0] /= sl; side[2] /= sl; }
+  const up = [side[1] * u[2] - side[2] * u[1],
+              side[2] * u[0] - side[0] * u[2],
+              side[0] * u[1] - side[1] * u[0]];
+  const hw = width / 2, ht = thick / 2;
+  const pt = (base, s, t) => [base[0] + side[0] * s + up[0] * t,
+                              base[1] + side[1] * s + up[1] * t,
+                              base[2] + side[2] * s + up[2] * t];
+  quad(pt(a, -hw, ht), pt(b, -hw, ht), pt(b, hw, ht), pt(a, hw, ht), up, col, glow);
+  quad(pt(a, hw, -ht), pt(b, hw, -ht), pt(b, -hw, -ht), pt(a, -hw, -ht),
+       [-up[0], -up[1], -up[2]], col, glow);
+  quad(pt(a, hw, ht), pt(b, hw, ht), pt(b, hw, -ht), pt(a, hw, -ht), side, col, glow);
+  quad(pt(a, -hw, -ht), pt(b, -hw, -ht), pt(b, -hw, ht), pt(a, -hw, ht),
+       [-side[0], -side[1], -side[2]], col, glow);
+}
+function addCone(cx, cy, cz, r, h, col, glow) {
+  const seg = 7, apex = [cx, cy + h, cz];
+  for (let s = 0; s < seg; s++) {
+    const a1 = s / seg * Math.PI * 2, a2 = (s + 1) / seg * Math.PI * 2;
+    const p1 = [cx + Math.cos(a1) * r, cy, cz + Math.sin(a1) * r];
+    const p2 = [cx + Math.cos(a2) * r, cy, cz + Math.sin(a2) * r];
+    const am = (a1 + a2) / 2;
+    tri(p1, p2, apex, [Math.cos(am) * 0.7, 0.7, Math.sin(am) * 0.7], col, glow);
+  }
+}
+function addFlat(cx, cy, cz, w, l, yaw, col, glow) {  // faixa horizontal (rua, faixa neon)
+  const cs = Math.cos(yaw), sn = Math.sin(yaw), hw = w / 2, hl = l / 2;
+  const pt = (lx, lz) => [cx + lx * cs + lz * sn, cy, cz - lx * sn + lz * cs];
+  quad(pt(-hw, -hl), pt(hw, -hl), pt(hw, hl), pt(-hw, hl), [0, 1, 0], col, glow);
+}
+function addWallQuad(cx, cy, cz, w, h, dirx, dirz, col, glow) {  // janela / letreiro
+  const tx = -dirz, tz = dirx, hw = w / 2, hh = h / 2;
+  quad([cx - tx * hw, cy - hh, cz - tz * hw], [cx + tx * hw, cy - hh, cz + tz * hw],
+       [cx + tx * hw, cy + hh, cz + tz * hw], [cx - tx * hw, cy + hh, cz - tz * hw],
+       [dirx, 0, dirz], col, glow);
+}
+
+/* ---------- terreno com bioma por altura + inclinação ---------- */
+function terrainColor(x, z, h, slope) {
+  const dRiver = Math.abs(x - riverX(z));
+  const city = 1 - smoothstep(128, 190, Math.max(Math.abs(x), Math.abs(z)));
+  let col = mixCol([0.13, 0.20, 0.24], [0.24, 0.16, 0.38],
+                   clamp(h / 42, 0, 1));                       // morros violeta-petróleo
+  const park = smoothstep(0.58, 0.72, fbm(x * 0.016 + 21, z * 0.016));
+  col = mixCol(col, [0.05, 0.23, 0.19], park * 0.8);           // mata escura
+  col = mixCol(col, [0.10, 0.11, 0.17], city * 0.88);          // concreto urbano
+  col = mixCol(col, [0.06, 0.16, 0.15], city * park * 0.7);    // praças na cidade
+  const aveX = Math.abs(((x + 17) % 34 + 34) % 34 - 17);
+  const aveZ = Math.abs(((z + 17) % 34 + 34) % 34 - 17);
+  const street = Math.max(smoothstep(3.4, 1.8, aveX), smoothstep(3.4, 1.8, aveZ));
+  col = mixCol(col, [0.045, 0.045, 0.075], street * city * 0.9); // asfalto das avenidas
+  col = mixCol(col, [0.30, 0.27, 0.30], smoothstep(0.55, 1.05, slope) * 0.85); // rocha íngreme
+  col = mixCol(col, [0.38, 0.33, 0.30], smoothstep(2.4, 0.7, h) * 0.85);       // margem do rio
+  col = mixCol(col, [0.16, 0.13, 0.26], smoothstep(30, 44, h) * 0.6);          // topo dos morros
+  if (dRiver < 34 && h > WATER_Y)                              // calçadão da orla
+    col = mixCol(col, [0.16, 0.15, 0.24], smoothstep(34, 27, dRiver) * 0.7);
+  return col;
+}
+function buildTerrain() {
+  const step = WORLD / (GRID - 1);
+  const heights = new Float32Array(GRID * GRID);
+  for (let j = 0; j < GRID; j++)
+    for (let i = 0; i < GRID; i++)
+      heights[j * GRID + i] = heightAt(-HALF + i * step, -HALF + j * step);
+  for (let j = 0; j < GRID; j++) {
+    for (let i = 0; i < GRID; i++) {
+      const x = -HALF + i * step, z = -HALF + j * step;
+      const h = heights[j * GRID + i];
+      const hl = heights[j * GRID + Math.max(i - 1, 0)];
+      const hr = heights[j * GRID + Math.min(i + 1, GRID - 1)];
+      const hd = heights[Math.max(j - 1, 0) * GRID + i];
+      const hu = heights[Math.min(j + 1, GRID - 1) * GRID + i];
+      let nx = (hl - hr) / (2 * step), nz = (hd - hu) / (2 * step);
+      const inv = 1 / Math.hypot(nx, 1, nz);
+      const slope = Math.hypot(hr - hl, hu - hd) / (2 * step);
+      vert(x, h, z, [nx * inv, inv, nz * inv], terrainColor(x, z, h, slope), 0);
+    }
+  }
+  for (let j = 0; j < GRID - 1; j++)
+    for (let i = 0; i < GRID - 1; i++) {
+      const a = j * GRID + i, b = a + 1, c = a + GRID, d = c + 1;
+      I.push(a, c, b, b, c, d);
+    }
+}
+
+
+/* ---------- cidade: prédios, janelas, letreiros, postes, árvores ---------- */
+const WALLS = [[0.10,0.11,0.20],[0.13,0.10,0.24],[0.08,0.14,0.20],
+               [0.16,0.11,0.22],[0.09,0.10,0.16],[0.14,0.13,0.26]];
+const NEON = [[1.0,0.22,0.85],[0.15,0.95,1.0],[1.0,0.55,0.12],
+              [0.45,1.0,0.55],[0.65,0.35,1.0]];
+const WINCOL = [[1.0,0.78,0.42],[0.55,0.95,1.0],[1.0,0.45,0.85],
+                [0.95,0.95,1.0],[1.0,0.62,0.30]];
+let buildingCount = 0, windowCount = 0, treeCount = 0, lampCount = 0, signCount = 0;
+const buildingDots = [];               // para o minimapa
+
+function addTree(x, z, s) {
+  const y = sampleH(x, z);
+  addBox(x, y + 0.9 * s, z, 0.35 * s, 1.8 * s, 0.35 * s, rng() * 3, [0.16,0.10,0.12], 0);
+  const tone = 0.75 + rng() * 0.6;
+  addCone(x, y + 1.4 * s, z, 1.9 * s, 4.6 * s,
+          [0.04 * tone, 0.20 * tone, 0.17 * tone], 0);
+  if (rng() < 0.3)                     // ponta neon, árvore de praça cyberpunk
+    addBox(x, y + (1.4 + 4.6) * s, z, 0.34, 0.34, 0.34, 0.6,
+           NEON[(rng() * NEON.length) | 0], 1);
+  treeCount++;
+}
+function addBuilding(x, z) {
+  const base = sampleH(x, z) - 0.4;
+  const downA = Math.exp(-((x - 88) ** 2 + (z + 45) ** 2) / 13000);
+  const downB = Math.exp(-((x + 98) ** 2 + (z - 58) ** 2) / 13000);
+  const down = Math.max(downA, downB);
+  const w = 8.5 + rng() * 5.5, d = 8.5 + rng() * 5.5;
+  const hgt = 9 + Math.pow(rng(), 1.7) * 26 + down * (26 + rng() * 42);
+  const wall = WALLS[(rng() * WALLS.length) | 0];
+  const shade = 0.82 + rng() * 0.45;
+  const col = [wall[0] * shade, wall[1] * shade, wall[2] * shade];
+  const roof = [col[0] * 0.7, col[1] * 0.7, col[2] * 0.85];
+  addBox(x, base + hgt / 2, z, w, hgt, d, 0, col, 0, roof);
+  buildingCount++;
+  buildingDots.push(x, z);
+  if (hgt > 34) {                      // faixa neon no topo + antena com farol
+    const nc = NEON[(rng() * NEON.length) | 0];
+    addFlat(x, base + hgt + 0.07, z - d / 2 + 0.3, w, 0.55, 0, nc, 0.95);
+    addFlat(x, base + hgt + 0.07, z + d / 2 - 0.3, w, 0.55, 0, nc, 0.95);
+    addFlat(x - w / 2 + 0.3, base + hgt + 0.07, z, 0.55, d, 0, nc, 0.95);
+    addFlat(x + w / 2 - 0.3, base + hgt + 0.07, z, 0.55, d, 0, nc, 0.95);
+    addBox(x, base + hgt + 3.2, z, 0.28, 6.4, 0.28, 0, [0.2,0.2,0.28], 0);
+    addBox(x, base + hgt + 6.6, z, 0.62, 0.62, 0.62, 0.5, [1,0.16,0.2], 1);
+  }
+  const faces = [[0, 1, w, d / 2], [0, -1, w, d / 2], [1, 0, d, w / 2], [-1, 0, d, w / 2]];
+  for (const [dirx, dirz, faceW, off] of faces) {
+    const cols = Math.max(2, Math.floor(faceW / 3.0));
+    const floors = Math.max(2, Math.floor(hgt / 3.6));
+    for (let f = 0; f < floors; f++) {
+      for (let cIdx = 0; cIdx < cols; cIdx++) {
+        if (rng() > 0.34) continue;    // só parte das janelas acesas
+        const along = (cIdx - (cols - 1) / 2) * 3.0;
+        const wy = base + 2.6 + f * 3.6;
+        if (wy > base + hgt - 1.4) continue;
+        const wx = x + dirx * (off + 0.06) + (-dirz) * along;
+        const wz = z + dirz * (off + 0.06) + dirx * along;
+        const wc = WINCOL[(rng() * WINCOL.length) | 0];
+        const b = 0.75 + rng() * 0.45;
+        addWallQuad(wx, wy, wz, 1.15, 1.55, dirx, dirz,
+                    [wc[0] * b, wc[1] * b, wc[2] * b], 1);
+        windowCount++;
+      }
+    }
+  }
+  if (rng() < 0.20) {                  // letreiro vertical neon na fachada
+    const nc = NEON[(rng() * NEON.length) | 0];
+    const side = rng() < 0.5 ? 1 : -1;
+    addWallQuad(x + side * (w / 2 - 1.1), base + hgt * 0.55, z + d / 2 + 0.09,
+                1.25, hgt * 0.62, 0, 1, nc, 1);
+    signCount++;
+  }
+}
+function nearBridge(x, z) {
+  for (const bz of BRIDGES_Z)
+    if (Math.abs(z - bz) < 11 && Math.abs(x - riverX(bz)) < 86) return true;
+  return false;
+}
+function buildCity() {
+  for (let gx = -178; gx <= 178; gx += 17) {
+    for (let gz = -178; gz <= 178; gz += 17) {
+      const x = gx + (rng() - 0.5) * 4, z = gz + (rng() - 0.5) * 4;
+      if (Math.abs(x - riverX(z)) < 40) continue;        // nada dentro do rio
+      if (nearBridge(x, z)) continue;
+      if (fbm(x * 0.016 + 21, z * 0.016) > 0.66 && rng() < 0.75) {
+        for (let t = 0; t < 7; t++)                      // praça arborizada
+          addTree(x + (rng() - 0.5) * 13, z + (rng() - 0.5) * 13, 0.8 + rng() * 0.7);
+        continue;
+      }
+      addBuilding(x, z);
+      if (rng() < 0.42) {                                // prédio vizinho no lote
+        const x2 = x + (rng() < 0.5 ? -11 : 11), z2 = z + (rng() - 0.5) * 6;
+        if (Math.abs(x2 - riverX(z2)) > 40 && !nearBridge(x2, z2) &&
+            Math.abs(x2) < 186 && Math.abs(z2) < 186) addBuilding(x2, z2);
+      }
+    }
+  }
+  // floresta dos morros ao redor, assentada no heightmap
+  for (let t = 0; t < 2600 && treeCount < 1500; t++) {
+    const x = (rng() - 0.5) * 408, z = (rng() - 0.5) * 408;
+    const h = sampleH(x, z);
+    if (h < 7 || Math.abs(x - riverX(z)) < 36) continue;
+    if (slopeAt(x, z) > 0.85) continue;
+    addTree(x, z, 0.9 + rng() * 1.1);
+  }
+  // postes ao longo das avenidas e da orla
+  for (let a = -170; a <= 170; a += 34) {
+    for (let s = -186; s <= 186; s += 17) {
+      for (const [x, z] of [[a + 3.4, s], [s, a + 3.4]]) {
+        if (Math.abs(x - riverX(z)) < 33 || nearBridge(x, z)) continue;
+        const y = sampleH(x, z);
+        addBox(x, y + 2.3, z, 0.22, 4.6, 0.22, 0, [0.16,0.16,0.24], 0);
+        const warm = rng() < 0.7;
+        addBox(x, y + 4.75, z, 0.85, 0.34, 0.85, 0.4,
+               warm ? [1,0.66,0.30] : [0.4,0.95,1], 1);
+        lampCount++;
+      }
+    }
+  }
+  // faixas luminosas das avenidas, seguindo o terreno segmento a segmento
+  for (let a = -170; a <= 170; a += 34) {
+    const nc = NEON[Math.abs(a / 34) % NEON.length];
+    const dim = [nc[0] * 0.32, nc[1] * 0.32, nc[2] * 0.32];
+    for (let s = -196; s < 196; s += 8) {
+      const m = s + 4;
+      if (Math.abs(a - riverX(m)) > 34)
+        addFlat(a, sampleH(a, m) + 0.09, m, 0.55, 8.1, 0, dim, 0.55);
+      if (Math.abs(m - riverX(a)) > 34 && !BRIDGES_Z.includes(a))
+        addFlat(m, sampleH(m, a) + 0.09, a, 8.1, 0.55, 0, dim, 0.55);
+    }
+  }
+}
+
+/* ---------- pontes estaiadas neon sobre o rio ---------- */
+function buildBridges() {
+  BRIDGES_Z.forEach((bz, bi) => {
+    const cx = riverX(bz), deckY = 9.2;
+    const nc = NEON[bi % NEON.length];
+    const deckCol = [0.13, 0.13, 0.22];
+    addBox(cx, deckY, bz, 118, 1.5, 11.5, 0, deckCol, 0, [0.09,0.09,0.15]);
+    for (const side of [-1, 1]) {
+      addFlat(cx, deckY + 0.82, bz + side * 5.35, 118, 0.6, 0, nc, 1);   // borda neon
+      addFlat(cx, deckY + 0.79, bz + side * 2.7, 118, 0.35, 0,
+              [0.9,0.92,1], 0.35);                                       // faixa da pista
+      const rampX = cx + side * 84;                                      // rampa de acesso
+      addBeam([cx + side * 57, deckY - 0.4, bz],
+              [rampX, sampleH(rampX, bz) + 0.7, bz], 11.5, 1.3, deckCol, 0);
+      addBeam([cx + side * 57, deckY + 0.5, bz + 5.35],
+              [rampX, sampleH(rampX, bz) + 1.6, bz + 5.35], 0.6, 0.35, nc, 1);
+      addBeam([cx + side * 57, deckY + 0.5, bz - 5.35],
+              [rampX, sampleH(rampX, bz) + 1.6, bz - 5.35], 0.6, 0.35, nc, 1);
+    }
+    for (const tx of [-27, 27]) {                                        // torres + cabos
+      const towerX = cx + tx;
+      addBox(towerX, (deckY + 30) / 2 - 2, bz, 2.6, deckY + 34, 2.6, 0,
+             [0.17,0.15,0.30], 0);
+      addBox(towerX, deckY + 31.5, bz, 1.1, 1.1, 1.1, 0.5, nc, 1);
+      for (let k = 1; k <= 5; k++) {
+        const top = [towerX, deckY + 13 + k * 3.6, bz];
+        addBeam(top, [towerX + Math.sign(tx) * k * 11, deckY + 0.8, bz], 0.22, 0.22, nc, 0.8);
+        addBeam(top, [towerX - Math.sign(tx) * k * 9.5, deckY + 0.8, bz], 0.22, 0.22, nc, 0.8);
+      }
+    }
+    for (const px of [-44, -13, 13, 44])                                 // pilares na água
+      addBox(cx + px, 2.2, bz, 3.2, 13, 7.5, 0, [0.15,0.14,0.24], 0);
+  });
+}
+
+/* ---------- WebGL: shaders próprios ---------- */
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl2") || canvas.getContext("webgl");
+if (!gl) {
+  document.getElementById("counts").textContent = "WebGL não disponível neste navegador.";
+  throw new Error("sem WebGL");
+}
+canvas.addEventListener("webglcontextlost", e => {
+  e.preventDefault();
+  document.getElementById("counts").textContent = "O contexto WebGL caiu — recarrega a página que a cidade volta.";
+});
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+/* índice de 32 bits: nativo no WebGL2, extensão no WebGL1; sem nenhum dos dois,
+   a cidade é desenhada em pedaços com índice de 16 bits (ver solidChunks) */
+const IS_GL2 = !!(window.WebGL2RenderingContext && gl instanceof window.WebGL2RenderingContext);
+const HAS_UINT_INDEX = IS_GL2 || !!gl.getExtension("OES_element_index_uint");
+
+function makeProgram(vsSrc, fsSrc) {
+  function sh(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      throw new Error("shader: " + gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+    throw new Error("link: " + gl.getProgramInfoLog(p));
+  return p;
+}
+const FOG = [0.235, 0.13, 0.315];
+const SUN_DIR = (() => { const v = [-0.52, 0.20, -0.83];
+  const l = Math.hypot(v[0], v[1], v[2]); return [v[0]/l, v[1]/l, v[2]/l]; })();
+
+const solidProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCol; attribute float aGlow;
+  uniform mat4 uMVP;
+  varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vGlow;
+  void main() {
+    vCol = aCol; vNor = aNor; vWorld = aPos; vGlow = aGlow;
+    gl_Position = uMVP * vec4(aPos, 1.0);
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  uniform vec3 uSunDir; uniform vec3 uCam; uniform vec3 uFog;
+  varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vGlow;
+  void main() {
+    vec3 n = normalize(vNor);
+    float diff = max(dot(n, uSunDir), 0.0);
+    vec3 amb = mix(vec3(0.30,0.24,0.42), vec3(0.42,0.36,0.58), n.y * 0.5 + 0.5);
+    vec3 lit = vCol * (amb + diff * vec3(1.05,0.52,0.48));
+    vec3 col = mix(lit, vCol * (0.92 + vGlow * 0.55), step(0.01, vGlow));
+    float dist = length(vWorld - uCam);
+    float fogF = 1.0 - exp(-dist * dist * 0.0000021);
+    gl_FragColor = vec4(mix(col, uFog, fogF), 1.0);
+  }`);
+
+const waterProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute vec2 aUv;
+  uniform mat4 uMVP; uniform float uTime;
+  varying vec2 vUv; varying vec3 vWorld;
+  void main() {
+    vec3 p = aPos;
+    p.y += sin(aUv.y * 22.0 + uTime * 1.7 + aUv.x * 9.0) * 0.09;
+    vUv = aUv; vWorld = p;
+    gl_Position = uMVP * vec4(p, 1.0);
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  uniform float uTime; uniform vec3 uCam; uniform vec3 uFog;
+  varying vec2 vUv; varying vec3 vWorld;
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+  void main() {
+    vec3 deep = vec3(0.035,0.10,0.20);
+    vec3 shallow = vec3(0.10,0.24,0.34);
+    float edgeD = min(vUv.x, 1.0 - vUv.x);
+    vec3 col = mix(shallow, deep, smoothstep(0.0, 0.42, edgeD));
+    float flow = vUv.y * 16.0 - uTime * 0.55;
+    float streakM = pow(0.5 + 0.5 * sin(flow + sin(vUv.x * 26.0) * 2.2), 7.0);
+    float streakC = pow(0.5 + 0.5 * sin(flow * 0.8 + 2.4 + sin(vUv.x * 19.0 + 4.0) * 2.0), 7.0);
+    col += vec3(0.95,0.20,0.80) * streakM * 0.34 * (1.0 - edgeD * 1.4);  // reflexo magenta
+    col += vec3(0.10,0.85,1.0) * streakC * 0.30 * (1.0 - edgeD * 1.4);   // reflexo ciano
+    vec2 cell = vec2(floor(vUv.x * 60.0), floor(vUv.y * 130.0 - uTime * 2.6));
+    col += vec3(0.9,0.75,0.8) * step(0.965, hash(cell)) * 0.5;            // brilho da correnteza
+    float foamBand = 1.0 - smoothstep(0.015, 0.13, edgeD);
+    float foamWave = 0.5 + 0.5 * sin(vUv.y * 95.0 - uTime * 2.4 + sin(vUv.x * 44.0) * 2.6);
+    float foam = foamBand * smoothstep(0.38, 0.85, foamWave);
+    col = mix(col, vec3(0.92,0.94,1.0), foam * 0.85);                     // espuma na margem
+    float dist = length(vWorld - uCam);
+    float fogF = 1.0 - exp(-dist * dist * 0.0000021);
+    gl_FragColor = vec4(mix(col, uFog, fogF), 0.95);
+  }`);
+
+const skyProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos;
+  uniform mat4 uMVP; uniform vec3 uCam;
+  varying vec3 vDir;
+  void main() {
+    vDir = aPos;
+    gl_Position = uMVP * vec4(aPos + uCam, 1.0);
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  uniform vec3 uSunDir;
+  varying vec3 vDir;
+  float hash(vec3 p) { return fract(sin(dot(p, vec3(127.1,311.7,74.7))) * 43758.5453); }
+  void main() {
+    vec3 d = normalize(vDir);
+    float h = clamp(d.y, -0.08, 1.0);
+    vec3 col = mix(vec3(0.98,0.42,0.38), vec3(0.42,0.16,0.48), smoothstep(0.0,0.20,h));
+    col = mix(col, vec3(0.055,0.05,0.20), smoothstep(0.16,0.62,h));
+    col = mix(vec3(0.235,0.13,0.315), col, smoothstep(-0.08,0.015,d.y));
+    float sunAmt = max(dot(d, uSunDir), 0.0);
+    col += vec3(1.0,0.45,0.30) * pow(sunAmt, 14.0) * 0.55;                // brilho do pôr do sol
+    col += vec3(1.0,0.72,0.45) * smoothstep(0.9993,0.9997,sunAmt) * 1.6;  // disco do sol
+    float moonAmt = max(dot(d, normalize(vec3(0.48, 0.62, 0.34))), 0.0);
+    col += vec3(0.92, 0.94, 1.0) * smoothstep(0.99955, 0.99985, moonAmt) * 0.9;
+    col += vec3(0.55, 0.60, 0.95) * pow(moonAmt, 220.0) * 0.35;
+    float star = step(0.9985, hash(floor(d * 220.0)));
+    col += vec3(0.9,0.93,1.0) * star * smoothstep(0.18,0.55,d.y) * 0.8;
+    gl_FragColor = vec4(col, 1.0);
+  }`);
+
+const pointProg = makeProgram(`
+  precision highp float;
+  attribute vec3 aPos; attribute vec3 aCol;
+  uniform mat4 uMVP; uniform float uScale;
+  varying vec3 vCol;
+  void main() {
+    vCol = aCol;
+    vec4 mv = uMVP * vec4(aPos, 1.0);
+    gl_PointSize = clamp(uScale / max(mv.w, 1.0), 1.0, 9.0);
+    gl_Position = mv;
+  }`, `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+  varying vec3 vCol;
+  void main() {
+    vec2 q = gl_PointCoord - 0.5;
+    if (dot(q, q) > 0.25) discard;
+    gl_FragColor = vec4(vCol, 0.92);
+  }`);
+
+/* ---------- buffers ---------- */
+function makeBuffer(data, itemSize) {
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return { buf, itemSize, count: data.length / itemSize };
+}
+buildTerrain(); buildCity(); buildBridges();
+const solid = {
+  pos: makeBuffer(P, 3), nor: makeBuffer(N, 3),
+  col: makeBuffer(C, 3), glow: makeBuffer(G, 1)
+};
+/* pedaços de desenho: um só com índice 32b, ou vários com 16b rebaseados */
+const solidChunks = [];
+if (HAS_UINT_INDEX) {
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(I), gl.STATIC_DRAW);
+  solidChunks.push({ idx: b, count: I.length, base: 0, type: gl.UNSIGNED_INT });
+} else {
+  let start = 0;
+  while (start < I.length) {
+    let lo = Infinity, hi = -Infinity, end = start;
+    while (end < I.length) {
+      const a = I[end], bb = I[end + 1], c = I[end + 2];
+      const nlo = Math.min(lo, a, bb, c), nhi = Math.max(hi, a, bb, c);
+      if (nhi - nlo > 65535 && end > start) break;
+      lo = nlo; hi = nhi; end += 3;
+    }
+    const sub = new Uint16Array(end - start);
+    for (let i = start; i < end; i++) sub[i - start] = I[i] - lo;
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sub, gl.STATIC_DRAW);
+    solidChunks.push({ idx: b, count: end - start, base: lo, type: gl.UNSIGNED_SHORT });
+    start = end;
+  }
+}
+document.getElementById("counts").textContent =
+  "seed " + SEED + " · terreno " + GRID + "×" + GRID + " · " +
+  buildingCount + " prédios · " + windowCount + " janelas acesas · " +
+  treeCount + " árvores · " + lampCount + " postes · " + signCount + " letreiros neon";
+
+// faixa do rio (ribbon seguindo a curva)
+const waterPos = [], waterUv = [], waterIdx = [];
+const WSEG = 170;
+for (let s = 0; s <= WSEG; s++) {
+  const z = -HALF - 6 + (WORLD + 12) * s / WSEG;
+  const cx = riverX(z);
+  waterPos.push(cx - 23, WATER_Y, z, cx + 23, WATER_Y, z);
+  waterUv.push(0, z * 0.05, 1, z * 0.05);
+  if (s < WSEG) { const a = s * 2; waterIdx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
+}
+const water = { pos: makeBuffer(waterPos, 3), uv: makeBuffer(waterUv, 2),
+  idx: (() => { const b = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(waterIdx), gl.STATIC_DRAW);
+    return b; })(), idxCount: waterIdx.length };
+
+// cúpula do céu
+const skyPos = [], skyIdx = [];
+for (let j = 0; j <= 18; j++) {
+  const phi = j / 18 * Math.PI;
+  for (let i = 0; i <= 36; i++) {
+    const th = i / 36 * Math.PI * 2;
+    skyPos.push(Math.sin(phi) * Math.cos(th) * 880, Math.cos(phi) * 880,
+                Math.sin(phi) * Math.sin(th) * 880);
+  }
+}
+for (let j = 0; j < 18; j++) for (let i = 0; i < 36; i++) {
+  const a = j * 37 + i; skyIdx.push(a, a + 37, a + 1, a + 1, a + 37, a + 38);
+}
+const sky = { pos: makeBuffer(skyPos, 3),
+  idx: (() => { const b = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(skyIdx), gl.STATIC_DRAW);
+    return b; })(), idxCount: skyIdx.length };
+
+// carros (pontos luminosos) nas pontes e avenidas + chuva fina
+const CARS = 430, carData = [];
+for (let i = 0; i < CARS; i++) {
+  const onBridge = i < 170;
+  carData.push({
+    bridge: onBridge,
+    lane: onBridge ? (rng() * BRIDGES_Z.length) | 0 : -170 + 34 * ((rng() * 11) | 0),
+    off: (rng() < 0.5 ? -2.7 : 2.7),
+    t: rng(), speed: 0.014 + rng() * 0.02,
+    col: rng() < 0.55 ? [1,0.9,0.75] : rng() < 0.5 ? [1,0.2,0.25] : [0.4,0.95,1]
+  });
+}
+const carPos = new Float32Array(CARS * 3), carCol = new Float32Array(CARS * 3);
+carData.forEach((c, i) => carCol.set(c.col, i * 3));
+const carPosBuf = gl.createBuffer(), carColBuf = makeBuffer(carCol, 3);
+const RAIN = REDUCED ? 0 : 700;
+const rainPos = new Float32Array(RAIN * 3), rainCol = new Float32Array(RAIN * 3);
+for (let i = 0; i < RAIN; i++) {
+  rainPos.set([(rng() - 0.5) * 260, rng() * 130, (rng() - 0.5) * 260], i * 3);
+  rainCol.set([0.55, 0.65, 0.95], i * 3);
+}
+const rainPosBuf = gl.createBuffer(), rainColBuf = makeBuffer(rainCol, 3);
+
+/* ---------- câmera, voo livre e tour ---------- */
+const HOME = { pos: [-188, 108, 228], yaw: 0.64, pitch: -0.31 };
+const cam = { pos: HOME.pos.slice(), yaw: HOME.yaw, pitch: HOME.pitch };
+let tour = false, tourT = 0, speedMul = 1;
+const keys = new Set();
+const tourBtn = document.getElementById("tourBtn");
+function setTour(on) {
+  tour = on && !REDUCED;
+  tourBtn.textContent = tour ? "⏸ parar o tour" : "▶ tour automático";
+}
+tourBtn.addEventListener("click", () => setTour(!tour));
+document.getElementById("resetBtn").addEventListener("click", () => {
+  setTour(false);
+  cam.pos = HOME.pos.slice(); cam.yaw = HOME.yaw; cam.pitch = HOME.pitch;
+});
+let dragging = null;
+canvas.addEventListener("pointerdown", e => {
+  dragging = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId); setTour(false);
+});
+canvas.addEventListener("pointermove", e => {
+  if (!dragging) return;
+  cam.yaw += (e.clientX - dragging.x) * 0.0042;
+  cam.pitch = clamp(cam.pitch - (e.clientY - dragging.y) * 0.0042, -1.35, 1.35);
+  dragging = { x: e.clientX, y: e.clientY };
+});
+canvas.addEventListener("pointerup", () => dragging = null);
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  speedMul = clamp(speedMul * (e.deltaY < 0 ? 1.18 : 0.85), 0.25, 4);
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  keys.add(k);
+  if (["w","a","s","d","q","e","arrowup","arrowdown","arrowleft","arrowright"].includes(k)) setTour(false);
+});
+window.addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+function clearKeys() { keys.clear(); dragging = null; }
+window.addEventListener("blur", clearKeys);
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearKeys(); });
+
+function updateCamera(dt, time) {
+  if (tour) {
+    tourT += dt * 0.045;
+    const a = tourT;
+    cam.pos = [Math.sin(a) * 238, 92 + Math.sin(a * 2.3) * 30, Math.cos(a) * 238];
+    const tz = Math.sin(a * 0.7) * 110;
+    const target = [riverX(tz) * 0.5, 12, tz];
+    const dx = target[0] - cam.pos[0], dy = target[1] - cam.pos[1],
+          dz = target[2] - cam.pos[2];
+    const len = Math.hypot(dx, dy, dz);
+    cam.yaw = Math.atan2(dx, -dz);
+    cam.pitch = Math.asin(dy / len);
+    return;
+  }
+  const sp = (keys.has("shift") ? 135 : 52) * speedMul * dt;
+  const fwd = [Math.sin(cam.yaw), 0, -Math.cos(cam.yaw)];
+  const right = [Math.cos(cam.yaw), 0, Math.sin(cam.yaw)];
+  const move = (v, s) => { cam.pos[0] += v[0] * s; cam.pos[2] += v[2] * s; };
+  if (keys.has("w") || keys.has("arrowup")) move(fwd, sp);
+  if (keys.has("s") || keys.has("arrowdown")) move(fwd, -sp);
+  if (keys.has("d") || keys.has("arrowright")) move(right, sp);
+  if (keys.has("a") || keys.has("arrowleft")) move(right, -sp);
+  if (keys.has("e")) cam.pos[1] += sp;
+  if (keys.has("q")) cam.pos[1] -= sp;
+  cam.pos[0] = clamp(cam.pos[0], -330, 330);
+  cam.pos[2] = clamp(cam.pos[2], -330, 330);
+  const ground = sampleH(cam.pos[0], cam.pos[2]) + 3.2;
+  cam.pos[1] = clamp(cam.pos[1], Math.max(ground, WATER_Y + 2.4), 260);
+}
+function mvpMatrix(aspect) {
+  const f = 1 / Math.tan(1.02 / 2), near = 0.5, far = 1900;
+  const proj = [f / aspect,0,0,0, 0,f,0,0,
+    0,0,(far + near) / (near - far),-1, 0,0,2 * far * near / (near - far),0];
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const fwd = [Math.sin(cam.yaw) * cp, sp, -Math.cos(cam.yaw) * cp];
+  const right = [Math.cos(cam.yaw), 0, Math.sin(cam.yaw)];
+  const up = [right[1] * fwd[2] - right[2] * fwd[1],
+              right[2] * fwd[0] - right[0] * fwd[2],
+              right[0] * fwd[1] - right[1] * fwd[0]];
+  const dot = v => v[0] * cam.pos[0] + v[1] * cam.pos[1] + v[2] * cam.pos[2];
+  const view = [right[0], up[0], -fwd[0], 0,
+                right[1], up[1], -fwd[1], 0,
+                right[2], up[2], -fwd[2], 0,
+                -dot(right), -dot(up), dot(fwd), 1];
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += proj[k * 4 + r] * view[c * 4 + k];
+    out[c * 4 + r] = s;
+  }
+  return out;
+}
+
+/* ---------- minimapa ---------- */
+const mini = document.getElementById("mini").getContext("2d");
+function drawMini() {
+  const S = 150, k = S / 450;
+  const px = x => S / 2 + x * k, pz = z => S / 2 + z * k;
+  mini.fillStyle = "#0d0a20"; mini.fillRect(0, 0, S, S);
+  mini.fillStyle = "rgba(140,120,255,0.55)";
+  for (let i = 0; i < buildingDots.length; i += 2)
+    mini.fillRect(px(buildingDots[i]), pz(buildingDots[i + 1]), 1.6, 1.6);
+  mini.strokeStyle = "#22d3ee"; mini.lineWidth = 5; mini.beginPath();
+  for (let z = -210; z <= 210; z += 10) {
+    const X = px(riverX(z)), Y = pz(z);
+    z === -210 ? mini.moveTo(X, Y) : mini.lineTo(X, Y);
+  }
+  mini.stroke();
+  mini.strokeStyle = "#ff4fd8"; mini.lineWidth = 2;
+  for (const bz of BRIDGES_Z) {
+    mini.beginPath();
+    mini.moveTo(px(riverX(bz) - 58), pz(bz));
+    mini.lineTo(px(riverX(bz) + 58), pz(bz));
+    mini.stroke();
+  }
+  const cx = px(cam.pos[0]), cy = pz(cam.pos[2]);
+  mini.strokeStyle = "#ffffff"; mini.lineWidth = 2; mini.beginPath();
+  mini.moveTo(cx, cy);
+  mini.lineTo(cx + Math.sin(cam.yaw) * 13, cy - Math.cos(cam.yaw) * 13);
+  mini.stroke();
+  mini.fillStyle = "#ffffff";
+  mini.beginPath(); mini.arc(cx, cy, 3.2, 0, 7); mini.fill();
+}
+
+/* ---------- laço principal ---------- */
+function resetAttribs() { for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i); }
+function bindAttr(prog, name, buffer, offsetBytes) {
+  const loc = gl.getAttribLocation(prog, name);
+  if (loc < 0) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer.buf || buffer);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, buffer.itemSize || 3, gl.FLOAT, false, 0, offsetBytes || 0);
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  const w = Math.floor(innerWidth * dpr), h = Math.floor(innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", resize);
+resize();
+
+let last = performance.now(), frame = 0;
+function render(now) {
+  requestAnimationFrame(render);
+  if (document.hidden || !gl) { last = now; return; }
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  const time = now / 1000;
+  resize();
+  updateCamera(dt, time);
+  const mvp = mvpMatrix(canvas.width / canvas.height);
+
+  gl.clearColor(FOG[0], FOG[1], FOG[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+
+  gl.useProgram(skyProg);                       // céu
+  gl.depthMask(false);
+  gl.uniformMatrix4fv(gl.getUniformLocation(skyProg, "uMVP"), false, mvp);
+  gl.uniform3fv(gl.getUniformLocation(skyProg, "uCam"), cam.pos);
+  gl.uniform3fv(gl.getUniformLocation(skyProg, "uSunDir"), SUN_DIR);
+  resetAttribs();
+  bindAttr(skyProg, "aPos", sky.pos);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sky.idx);
+  gl.drawElements(gl.TRIANGLES, sky.idxCount, gl.UNSIGNED_SHORT, 0);
+  gl.depthMask(true);
+
+  gl.useProgram(solidProg);                     // terreno + cidade + pontes
+  gl.uniformMatrix4fv(gl.getUniformLocation(solidProg, "uMVP"), false, mvp);
+  gl.uniform3fv(gl.getUniformLocation(solidProg, "uSunDir"), SUN_DIR);
+  gl.uniform3fv(gl.getUniformLocation(solidProg, "uCam"), cam.pos);
+  gl.uniform3fv(gl.getUniformLocation(solidProg, "uFog"), FOG);
+  for (const chunk of solidChunks) {
+    resetAttribs();
+    bindAttr(solidProg, "aPos", solid.pos, chunk.base * 12);
+    bindAttr(solidProg, "aNor", solid.nor, chunk.base * 12);
+    bindAttr(solidProg, "aCol", solid.col, chunk.base * 12);
+    bindAttr(solidProg, "aGlow", solid.glow, chunk.base * 4);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.idx);
+    gl.drawElements(gl.TRIANGLES, chunk.count, chunk.type, 0);
+  }
+
+  gl.useProgram(waterProg);                     // rio animado
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.uniformMatrix4fv(gl.getUniformLocation(waterProg, "uMVP"), false, mvp);
+  gl.uniform1f(gl.getUniformLocation(waterProg, "uTime"), REDUCED ? 0 : time);
+  gl.uniform3fv(gl.getUniformLocation(waterProg, "uCam"), cam.pos);
+  gl.uniform3fv(gl.getUniformLocation(waterProg, "uFog"), FOG);
+  resetAttribs();
+  bindAttr(waterProg, "aPos", water.pos);
+  bindAttr(waterProg, "aUv", water.uv);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, water.idx);
+  gl.drawElements(gl.TRIANGLES, water.idxCount, gl.UNSIGNED_SHORT, 0);
+
+  // carros em movimento
+  for (let i = 0; i < CARS; i++) {
+    const c = carData[i];
+    const dir = c.off > 0 ? 1 : -1;
+    const tt = ((c.t + time * c.speed * dir) % 1 + 1) % 1;
+    if (c.bridge) {
+      const bz = BRIDGES_Z[c.lane];
+      carPos.set([riverX(bz) - 76 + tt * 152, 10.75, bz + c.off], i * 3);
+    } else {
+      const z = -196 + tt * 392, x = c.lane + c.off;
+      carPos.set([x, sampleH(x, z) + 0.85, z], i * 3);
+    }
+  }
+  gl.useProgram(pointProg);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  gl.uniformMatrix4fv(gl.getUniformLocation(pointProg, "uMVP"), false, mvp);
+  gl.uniform1f(gl.getUniformLocation(pointProg, "uScale"), canvas.height * 0.62);
+  gl.bindBuffer(gl.ARRAY_BUFFER, carPosBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, carPos, gl.DYNAMIC_DRAW);
+  resetAttribs();
+  bindAttr(pointProg, "aPos", { buf: carPosBuf, itemSize: 3 });
+  bindAttr(pointProg, "aCol", carColBuf);
+  gl.drawArrays(gl.POINTS, 0, CARS);
+
+  if (RAIN > 0) {                               // chuva fina ao redor da câmera
+    for (let i = 0; i < RAIN; i++) {
+      rainPos[i * 3 + 1] -= dt * 58;
+      if (rainPos[i * 3 + 1] < cam.pos[1] - 45) {
+        rainPos[i * 3] = cam.pos[0] + (Math.random() - 0.5) * 260;
+        rainPos[i * 3 + 1] = cam.pos[1] + 55 + Math.random() * 40;
+        rainPos[i * 3 + 2] = cam.pos[2] + (Math.random() - 0.5) * 260;
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, rainPosBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, rainPos, gl.DYNAMIC_DRAW);
+    resetAttribs();
+    bindAttr(pointProg, "aPos", { buf: rainPosBuf, itemSize: 3 });
+    bindAttr(pointProg, "aCol", rainColBuf);
+    gl.drawArrays(gl.POINTS, 0, RAIN);
+  }
+  gl.disable(gl.BLEND);
+  if ((frame++ & 7) === 0) drawMini();
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

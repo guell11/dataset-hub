@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Raposa do Outono</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#2a1608;font-family:Georgia,'Times New Roman',serif}
+  #glcanvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+  .hud{position:fixed;top:14px;left:14px;z-index:5;display:flex;gap:10px;flex-wrap:wrap;pointer-events:none}
+  .card{background:#241205;border:2px solid #8a5a24;border-radius:12px;color:#f7e3c2;padding:8px 14px;min-width:104px;box-shadow:0 4px 14px rgba(0,0,0,.45)}
+  .card .rotulo{display:block;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#d9a45b}
+  .card .valor{display:block;font-size:24px;font-weight:bold;line-height:1.15;color:#fff3dd}
+  #objetivo{position:fixed;top:14px;right:14px;z-index:5;background:#241205;border:2px solid #8a5a24;border-radius:12px;color:#f7e3c2;padding:9px 14px;max-width:270px;font-size:14px;line-height:1.4;box-shadow:0 4px 14px rgba(0,0,0,.45);pointer-events:none}
+  #objetivo b{color:#ffc46b}
+  #msg{position:fixed;inset:0;z-index:8;display:none;align-items:center;justify-content:center;background:rgba(20,9,2,.55)}
+  #msg .caixa{background:#2b1707;border:3px solid #a96f2a;border-radius:18px;color:#f7e3c2;padding:30px 38px;text-align:center;max-width:min(440px,90vw);box-shadow:0 12px 40px rgba(0,0,0,.6)}
+  #msgTitle{font-size:34px;color:#ffc46b;margin-bottom:10px}
+  #msgText{font-size:16px;line-height:1.5;margin-bottom:20px}
+  #restartBtn{background:#c65a1e;border:2px solid #ffb066;border-radius:12px;color:#fff7ea;font-family:inherit;font-size:18px;font-weight:bold;padding:12px 30px;cursor:pointer}
+  #restartBtn:hover{background:#e06c26}
+  #touch{position:fixed;left:0;right:0;bottom:0;z-index:6;display:none;justify-content:space-between;padding:0 16px 18px;pointer-events:none}
+  .grupo{display:flex;gap:12px;pointer-events:auto}
+  .tbtn{width:66px;height:66px;border-radius:16px;background:#241205;border:2px solid #a96f2a;color:#ffd9a0;font-size:26px;font-family:inherit;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none}
+  .tbtn:active{background:#7a3c10}
+  @media (pointer:coarse){#touch{display:flex}#objetivo{display:none}}
+  @media (max-width:720px){#objetivo{display:none}.card{min-width:88px;padding:6px 10px}.card .valor{font-size:19px}}
+  @media (max-width:430px){.hud{gap:6px;left:8px;top:8px}.card{min-width:0;padding:5px 8px}.card .rotulo{font-size:9px;letter-spacing:1px}.card .valor{font-size:16px}}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div class="hud">
+  <div class="card"><span class="rotulo">Bolotas douradas</span><span class="valor" id="hudAcorns">0 / 15</span></div>
+  <div class="card"><span class="rotulo">Tempo</span><span class="valor" id="hudTime">100</span></div>
+  <div class="card"><span class="rotulo">Ritmo</span><span class="valor" id="hudSpeed">0</span></div>
+</div>
+<div id="objetivo">Colete as <b>15 bolotas douradas</b> pela trilha antes do tempo acabar. <b>W</b> acelera, <b>S</b> freia, <b>A/D</b> viram, <b>espaço</b> pula, <b>R</b> reinicia.</div>
+<div id="msg"><div class="caixa"><div id="msgTitle"></div><div id="msgText"></div><button id="restartBtn">Correr de novo</button></div></div>
+<div id="touch">
+  <div class="grupo"><button class="tbtn" data-k="left">&#9664;</button><button class="tbtn" data-k="right">&#9654;</button></div>
+  <div class="grupo"><button class="tbtn" data-k="down">&#9660;</button><button class="tbtn" data-k="jump">&#10548;</button><button class="tbtn" data-k="up">&#9650;</button></div>
+</div>
+<script>
+"use strict";
+/* Raposa do Outono - WebGL puro, offline, zero biblioteca.
+   Camera atras da raposa olhando para a frente do movimento.
+   Convencao: heading=0 olha para -Z; forward=(-sin(heading),0,-cos(heading)).
+   A (esquerda da tela) aumenta heading e leva forward.x para negativo;
+   D (direita da tela) diminui heading e leva forward.x para positivo. */
+const WORLD = 112, ACORN_TOTAL = 15, TIME_LIMIT = 100;
+const POND = { x: 36, z: -30, r: 13 };
+const canvas = document.getElementById("glcanvas");
+const gl = canvas.getContext("webgl", { antialias: true }) || canvas.getContext("experimental-webgl");
+if (!gl) {
+  document.getElementById("msgTitle").textContent = "Sem WebGL por aqui";
+  document.getElementById("msgText").textContent = "Este navegador nao liberou WebGL, entao a raposa nao consegue correr. Tente um navegador atualizado.";
+  document.getElementById("msg").style.display = "flex";
+  throw new Error("WebGL indisponivel");
+}
+const instExt = gl.getExtension("ANGLE_instanced_arrays");
+
+/* ---------- ruido e terreno ---------- */
+function hash2(x, y) { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y) {
+  let s = 0, amp = 0.55, f = 1;
+  for (let i = 0; i < 5; i++) { s += amp * vnoise(x * f, y * f); f *= 2.13; amp *= 0.52; }
+  return s;
+}
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smoothstep(a, b, x) { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function pathX(z) { return Math.sin(z * 0.018) * 16 + Math.sin(z * 0.005 + 1.3) * 10; }
+function terrainH(x, z) {
+  let h = (fbm(x * 0.022 + 7, z * 0.022 + 3) - 0.52) * 7.5;
+  h += (fbm(x * 0.09, z * 0.09) - 0.5) * 1.1;
+  const dPath = Math.abs(x - pathX(z));
+  const hPath = (fbm(3.1, z * 0.012) - 0.5) * 2.4;
+  h = lerp(hPath, h, smoothstep(4.5, 15, dPath));
+  const dPond = Math.hypot(x - POND.x, z - POND.z);
+  h = lerp(-1.7, h, smoothstep(POND.r - 3, POND.r + 7, dPond));
+  const r = Math.hypot(x, z);
+  h += smoothstep(80, WORLD, r) * 16;
+  return h;
+}
+let seed = 1234567;
+function rand() { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; }
+
+/* ---------- matrizes (column-major) ---------- */
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  return [f / aspect,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0];
+}
+function lookAt(eye, center, up) {
+  let zx = eye[0] - center[0], zy = eye[1] - center[1], zz = eye[2] - center[2];
+  let l = Math.hypot(zx, zy, zz); zx /= l; zy /= l; zz /= l;
+  let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  return [xx,yx,zx,0, xy,yy,zy,0, xz,yz,zz,0,
+    -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+    -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+    -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1];
+}
+function mul(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  }
+  return o;
+}
+function rotX(a){const c=Math.cos(a),s=Math.sin(a);return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1];}
+function rotY(a){const c=Math.cos(a),s=Math.sin(a);return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1];}
+function rotZ(a){const c=Math.cos(a),s=Math.sin(a);return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1];}
+function compose(x, y, z, rx, ry, rz, sx, sy, sz) {
+  const m = mul(rotY(ry), mul(rotX(rx), rotZ(rz)));
+  m[0] *= sx; m[1] *= sx; m[2] *= sx;
+  m[4] *= sy; m[5] *= sy; m[6] *= sy;
+  m[8] *= sz; m[9] *= sz; m[10] *= sz;
+  m[12] = x; m[13] = y; m[14] = z;
+  return m;
+}
+
+/* ---------- shaders ---------- */
+const SUN_DIR = [-0.52, 0.40, -0.75];
+const FOG_COLOR = [0.96, 0.72, 0.47];
+function makeProgram(vsSrc, fsSrc) {
+  function sh(type, src) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const p = gl.createProgram();
+  gl.attachShader(p, sh(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  const u = {}, a = {};
+  const nu = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < nu; i++) { const info = gl.getActiveUniform(p, i); u[info.name] = gl.getUniformLocation(p, info.name); }
+  const na = gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES);
+  for (let i = 0; i < na; i++) { const info = gl.getActiveAttrib(p, i); a[info.name] = gl.getAttribLocation(p, info.name); }
+  return { prog: p, u: u, a: a };
+}
+const ACES_GLSL = `
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
+vec3 finish(vec3 c){ return pow(aces(c*1.12), vec3(0.4545)); }`;
+const meshProg = makeProgram(`
+attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCol; attribute float aSway;
+attribute vec4 aInst; attribute vec4 aInst2; attribute vec3 aTint;
+uniform mat4 uVP; uniform mat4 uModel; uniform float uTime;
+varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vSway;
+void main(){
+  float c = cos(aInst2.x), s = sin(aInst2.x);
+  vec3 p = aPos * aInst.w;
+  p = vec3(c*p.x + s*p.z, p.y, -s*p.x + c*p.z) + aInst.xyz;
+  vec3 n = vec3(c*aNor.x + s*aNor.z, aNor.y, -s*aNor.x + c*aNor.z);
+  vec4 world = uModel * vec4(p, 1.0);
+  float vento = sin(uTime*1.6 + world.x*0.32 + world.z*0.26) + 0.5*sin(uTime*3.1 + world.z*0.7);
+  world.x += vento * aSway * 0.13;
+  world.z += vento * aSway * 0.06;
+  vWorld = world.xyz;
+  vNor = normalize(mat3(uModel) * n);
+  vCol = aCol * aTint;
+  vSway = aSway;
+  gl_Position = uVP * world;
+}`, `
+precision mediump float;
+varying vec3 vCol; varying vec3 vNor; varying vec3 vWorld; varying float vSway;
+uniform vec3 uSunDir; uniform vec3 uCamPos; uniform vec3 uFogColor;
+uniform float uAlpha; uniform float uShadowMode; uniform float uEmissive;
+` + ACES_GLSL + `
+void main(){
+  if (uShadowMode > 0.5) { gl_FragColor = vec4(vec3(0.10,0.05,0.02), uAlpha * vSway); return; }
+  vec3 n = normalize(vNor);
+  vec3 l = normalize(uSunDir);
+  float wrap = clamp((dot(n,l) + 0.55) / 1.55, 0.0, 1.0);
+  vec3 hemi = mix(vec3(0.36,0.22,0.13), vec3(0.55,0.62,0.78), n.y*0.5+0.5);
+  vec3 col = vCol * (hemi*0.85 + vec3(1.25,0.92,0.62)*wrap*1.05);
+  vec3 v = normalize(uCamPos - vWorld);
+  vec3 hv = normalize(l + v);
+  col += vec3(1.0,0.8,0.55) * pow(max(dot(n,hv),0.0), 42.0) * 0.16;
+  col += vCol * uEmissive;
+  float dist = length(uCamPos - vWorld);
+  float fog = 1.0 - exp(-dist*dist*0.000055);
+  col = mix(col, uFogColor, clamp(fog,0.0,1.0));
+  gl_FragColor = vec4(finish(col), uAlpha);
+}`);
+const skyProg = makeProgram(`
+attribute vec3 aPos; uniform mat4 uVP; uniform vec3 uCamPos;
+varying vec3 vDir;
+void main(){ vDir = aPos; gl_Position = uVP * vec4(aPos*380.0 + uCamPos, 1.0); }`, `
+precision mediump float;
+varying vec3 vDir; uniform vec3 uSunDir; uniform vec3 uFogColor;
+` + ACES_GLSL + `
+void main(){
+  vec3 d = normalize(vDir);
+  float h = clamp(d.y, -0.08, 1.0);
+  vec3 col = mix(uFogColor, vec3(0.36,0.55,0.82), pow(max(h,0.0), 0.55));
+  col = mix(col, vec3(0.98,0.62,0.34), pow(1.0-max(h,0.0), 6.0)*0.55);
+  float sd = max(dot(d, normalize(uSunDir)), 0.0);
+  col += vec3(1.0,0.72,0.42) * pow(sd, 90.0) * 0.85;
+  col += vec3(1.3,0.95,0.65) * smoothstep(0.9993, 0.9997, sd) * 2.4;
+  gl_FragColor = vec4(finish(col), 1.0);
+}`);
+const waterProg = makeProgram(`
+attribute vec3 aPos; attribute vec2 aUv;
+uniform mat4 uVP; uniform float uTime;
+varying vec3 vWorld; varying vec2 vUv;
+void main(){
+  vec3 p = aPos;
+  p.y += sin(uTime*1.8 + p.x*0.9 + p.z*0.7) * 0.035;
+  vWorld = p; vUv = aUv;
+  gl_Position = uVP * vec4(p, 1.0);
+}`, `
+precision mediump float;
+varying vec3 vWorld; varying vec2 vUv;
+uniform vec3 uSunDir; uniform vec3 uCamPos; uniform vec3 uFogColor; uniform float uTime;
+` + ACES_GLSL + `
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+void main(){
+  vec3 v = normalize(uCamPos - vWorld);
+  vec3 n = normalize(vec3(
+    sin(vWorld.x*1.7 + uTime*1.6)*0.09 + sin(vWorld.z*2.6 - uTime*1.1)*0.05, 1.0,
+    cos(vWorld.z*1.9 - uTime*1.4)*0.09 + cos(vWorld.x*2.3 + uTime)*0.05));
+  float fres = pow(1.0 - max(dot(v,n),0.0), 3.0);
+  vec3 col = mix(vec3(0.10,0.23,0.26), vec3(0.75,0.62,0.48), 0.18 + fres*0.75);
+  vec3 hv = normalize(normalize(uSunDir) + v);
+  col += vec3(1.0,0.75,0.45) * pow(max(dot(n,hv),0.0), 90.0) * 0.9;
+  float raso = 1.0 - vUv.y;
+  float espuma = smoothstep(0.45, 0.92, raso + (hash(floor(vWorld.xz*2.4))-0.5)*0.22
+                 + sin(uTime*1.3 + vUv.x*30.0)*0.05);
+  col = mix(col, vec3(0.96,0.92,0.84), espuma*0.8);
+  float dist = length(uCamPos - vWorld);
+  col = mix(col, uFogColor, clamp(1.0-exp(-dist*dist*0.000055),0.0,1.0));
+  gl_FragColor = vec4(finish(col), 0.94 * smoothstep(0.0, 0.25, vUv.y + 0.12));
+}`);
+const pointsProg = makeProgram(`
+attribute vec3 aPos; attribute vec3 aCol; attribute float aSize;
+uniform mat4 uVP;
+varying vec3 vCol;
+void main(){
+  vCol = aCol;
+  vec4 mv = uVP * vec4(aPos, 1.0);
+  gl_Position = mv;
+  gl_PointSize = clamp(aSize * 130.0 / max(mv.w, 1.0), 1.5, 4.0);
+}`, `
+precision mediump float;
+varying vec3 vCol;
+` + ACES_GLSL + `
+void main(){
+  vec2 q = gl_PointCoord - 0.5;
+  if (abs(q.x) + abs(q.y) > 0.5) discard;
+  gl_FragColor = vec4(finish(vCol*1.1), 0.5);
+}`);
+
+/* ---------- construtor de malhas ---------- */
+function newBuilder() { return { pos: [], nor: [], col: [], sway: [], idx: [] }; }
+function hexRgb(h) { return [((h >> 16) & 255) / 255, ((h >> 8) & 255) / 255, (h & 255) / 255]; }
+function pushVert(b, p, n, color, sway) {
+  b.pos.push(p[0], p[1], p[2]); b.nor.push(n[0], n[1], n[2]);
+  b.col.push(color[0], color[1], color[2]); b.sway.push(sway || 0);
+  return b.pos.length / 3 - 1;
+}
+function xform(m, p) {
+  return [m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12],
+          m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13],
+          m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]];
+}
+function xformDir(m, p) {
+  /* normal = cofatores da parte 3x3 (inversa transposta a menos de escala):
+     elipsoide achatado ganha normal certa, nao enviesada pelo eixo maior */
+  const c00 = m[5]*m[10] - m[9]*m[6],  c01 = m[9]*m[2] - m[1]*m[10],  c02 = m[1]*m[6] - m[5]*m[2];
+  const c10 = m[8]*m[6] - m[4]*m[10],  c11 = m[0]*m[10] - m[8]*m[2],  c12 = m[4]*m[2] - m[0]*m[6];
+  const c20 = m[4]*m[9] - m[8]*m[5],   c21 = m[8]*m[1] - m[0]*m[9],   c22 = m[0]*m[5] - m[4]*m[1];
+  const v = [c00*p[0] + c10*p[1] + c20*p[2],
+             c01*p[0] + c11*p[1] + c21*p[2],
+             c02*p[0] + c12*p[1] + c22*p[2]];
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0]/l, v[1]/l, v[2]/l];
+}
+/* elipsoide de normais suaves, chanfro natural das partes organicas */
+function addEllipsoid(b, m, color, seg, rings, sway, jitter) {
+  seg = seg || 14; rings = rings || 10;
+  const base = b.pos.length / 3;
+  for (let r = 0; r <= rings; r++) {
+    const phi = (r / rings) * Math.PI, sp = Math.sin(phi), cp = Math.cos(phi);
+    for (let s = 0; s <= seg; s++) {
+      const th = (s / seg) * Math.PI * 2;
+      let p = [sp * Math.cos(th), cp, sp * Math.sin(th)];
+      if (jitter) {
+        const j = 1 + (fbm(p[0] * 2.2 + 9, p[1] * 2.2 + p[2] * 1.7) - 0.5) * jitter;
+        p = [p[0] * j, p[1] * j, p[2] * j];
+      }
+      pushVert(b, xform(m, p), xformDir(m, p), color, sway);
+    }
+  }
+  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
+    const a = base + r * (seg + 1) + s, c = a + seg + 1;
+    b.idx.push(a, a + 1, c, a + 1, c + 1, c);
+  }
+}
+/* tronco/perna/focinho: cilindro afunilado que entorta, tampas arredondadas */
+function addTaper(b, m, color, seg, bend, sway, caps) {
+  seg = seg || 9; bend = bend || 0;
+  const rings = 5, base = b.pos.length / 3;
+  for (let r = 0; r <= rings; r++) {
+    const t = r / rings, y = t - 0.5;
+    const rad = lerp(0.5, 0.30, t) * (1 + Math.sin(t * Math.PI) * 0.10);
+    const off = bend * t * t;
+    for (let s = 0; s <= seg; s++) {
+      const th = (s / seg) * Math.PI * 2, cx = Math.cos(th), sz = Math.sin(th);
+      pushVert(b, xform(m, [cx * rad + off, y, sz * rad]),
+               xformDir(m, [cx, 0.22, sz]), color, (sway || 0) * t);
+    }
+  }
+  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
+    const a = base + r * (seg + 1) + s, c = a + seg + 1;
+    b.idx.push(a, c, a + 1, a + 1, c, c + 1);
+  }
+  if (caps !== false) {
+    addEllipsoid(b, mul(m, compose(bend, 0.5, 0, 0, 0, 0, 0.30, 0.16, 0.30)), color, seg, 5, sway);
+    addEllipsoid(b, mul(m, compose(0, -0.5, 0, 0, 0, 0, 0.5, 0.18, 0.5)), color, seg, 5, 0);
+  }
+}
+/* caixa chanfrada: nucleo + faces deslocadas, cantos macios */
+function addBevelBox(b, m, color, sway) {
+  const c = 0.72;
+  addEllipsoid(b, mul(m, compose(0, 0, 0, 0, 0, 0, 0.5, 0.5, 0.5)), color, 10, 8, sway);
+  const faces = [[0.5*c,0,0],[ -0.5*c,0,0],[0,0.5*c,0],[0,-0.5*c,0],[0,0,0.5*c],[0,0,-0.5*c]];
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    const sc = [0.5, 0.5, 0.5];
+    if (f[0]) sc[0] = 0.20; if (f[1]) sc[1] = 0.20; if (f[2]) sc[2] = 0.20;
+    addEllipsoid(b, mul(m, compose(f[0], f[1], f[2], 0, 0, 0, sc[0], sc[1], sc[2])), color, 10, 8, sway);
+  }
+}
+function upload(b) {
+  function buf(data, itemSize) {
+    const id = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, id);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    return { id: id, size: itemSize };
+  }
+  const idx = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idx);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(b.idx), gl.STATIC_DRAW); /* maior malha tem 22801 vertices */
+  return { pos: buf(b.pos, 3), nor: buf(b.nor, 3), col: buf(b.col, 3), sway: buf(b.sway, 1),
+           idx: idx, count: b.idx.length };
+}
+function makeInstances(list) {
+  /* list: {x,y,z,scale,rot,tint:[r,g,b]} */
+  const a = new Float32Array(list.length * 4), b2 = new Float32Array(list.length * 4),
+        t = new Float32Array(list.length * 3);
+  list.forEach(function (it, i) {
+    a.set([it.x, it.y, it.z, it.scale], i * 4);
+    b2.set([it.rot || 0, 0, 0, 0], i * 4);
+    t.set(it.tint || [1, 1, 1], i * 3);
+  });
+  function buf(data, size) {
+    const id = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, id);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    return { id: id, size: size };
+  }
+  return { a: buf(a, 4), b: buf(b2, 4), tint: buf(t, 3), count: list.length };
+}
+let vpMat = null, camPos = [0, 4, 10], timeNow = 0;
+function bindAttr(loc, buf) {
+  if (loc < 0) return;
+  gl.enableVertexAttribArray(loc);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf.id);
+  gl.vertexAttribPointer(loc, buf.size, gl.FLOAT, false, 0, 0);
+  if (instExt) instExt.vertexAttribDivisorANGLE(loc, 0);
+}
+function drawMesh(mesh, model, opts) {
+  opts = opts || {};
+  const P = meshProg;
+  gl.useProgram(P.prog);
+  gl.uniformMatrix4fv(P.u.uVP, false, vpMat);
+  gl.uniformMatrix4fv(P.u.uModel, false, model);
+  gl.uniform1f(P.u.uTime, timeNow);
+  gl.uniform3fv(P.u.uSunDir, SUN_DIR);
+  gl.uniform3fv(P.u.uCamPos, camPos);
+  gl.uniform3fv(P.u.uFogColor, FOG_COLOR);
+  gl.uniform1f(P.u.uAlpha, opts.alpha === undefined ? 1 : opts.alpha);
+  gl.uniform1f(P.u.uShadowMode, opts.shadow ? 1 : 0);
+  gl.uniform1f(P.u.uEmissive, opts.emissive || 0);
+  bindAttr(P.a.aPos, mesh.pos); bindAttr(P.a.aNor, mesh.nor);
+  bindAttr(P.a.aCol, mesh.col); bindAttr(P.a.aSway, mesh.sway);
+  const inst = opts.instances;
+  if (inst && instExt) {
+    bindAttr(P.a.aInst, inst.a); bindAttr(P.a.aInst2, inst.b); bindAttr(P.a.aTint, inst.tint);
+    instExt.vertexAttribDivisorANGLE(P.a.aInst, 1);
+    instExt.vertexAttribDivisorANGLE(P.a.aInst2, 1);
+    instExt.vertexAttribDivisorANGLE(P.a.aTint, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idx);
+    instExt.drawElementsInstancedANGLE(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0, inst.count);
+    instExt.vertexAttribDivisorANGLE(P.a.aInst, 0);
+    instExt.vertexAttribDivisorANGLE(P.a.aInst2, 0);
+    instExt.vertexAttribDivisorANGLE(P.a.aTint, 0);
+    gl.disableVertexAttribArray(P.a.aInst);
+    gl.disableVertexAttribArray(P.a.aInst2);
+    gl.disableVertexAttribArray(P.a.aTint);
+  } else if (inst) {
+    /* reserva sem extensao: atributo constante por instancia */
+    gl.disableVertexAttribArray(P.a.aInst);
+    gl.disableVertexAttribArray(P.a.aInst2);
+    gl.disableVertexAttribArray(P.a.aTint);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idx);
+    for (let i = 0; i < inst.count; i++) {
+      const it = opts.instanceList[i];
+      gl.vertexAttrib4f(P.a.aInst, it.x, it.y, it.z, it.scale);
+      gl.vertexAttrib4f(P.a.aInst2, it.rot || 0, 0, 0, 0);
+      const tn = it.tint || [1, 1, 1];
+      gl.vertexAttrib3f(P.a.aTint, tn[0], tn[1], tn[2]);
+      gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+    }
+  } else {
+    gl.disableVertexAttribArray(P.a.aInst);
+    gl.disableVertexAttribArray(P.a.aInst2);
+    gl.disableVertexAttribArray(P.a.aTint);
+    gl.vertexAttrib4f(P.a.aInst, 0, 0, 0, 1);
+    gl.vertexAttrib4f(P.a.aInst2, 0, 0, 0, 0);
+    gl.vertexAttrib3f(P.a.aTint, 1, 1, 1);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idx);
+    gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+  }
+}
+const IDENT = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+
+/* ---------- cenario ---------- */
+function buildTerrain() {
+  const N = 150, SIZE = WORLD * 2 + 30, b = newBuilder();
+  const cGrass = hexRgb(0x7a7a33), cMoss = hexRgb(0x55682c), cLeaf = hexRgb(0xa85a24),
+        cDirt = hexRgb(0x8a6238), cDirt2 = hexRgb(0x6f4a28), cRock = hexRgb(0x7d7268),
+        cSand = hexRgb(0xc9a86a);
+  for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+    const x = (i / N - 0.5) * SIZE, z = (j / N - 0.5) * SIZE;
+    const h = terrainH(x, z), e = 1.4;
+    const dx = terrainH(x + e, z) - terrainH(x - e, z);
+    const dz = terrainH(x, z + e) - terrainH(x, z - e);
+    let n = [-dx / (2 * e), 1, -dz / (2 * e)];
+    const nl = Math.hypot(n[0], n[1], n[2]); n = [n[0]/nl, n[1]/nl, n[2]/nl];
+    const umido = fbm(x * 0.05 + 20, z * 0.05);
+    let col = [lerp(cMoss[0], cGrass[0], umido), lerp(cMoss[1], cGrass[1], umido), lerp(cMoss[2], cGrass[2], umido)];
+    const litter = smoothstep(0.52, 0.78, fbm(x * 0.16 + 40, z * 0.16));
+    col = [lerp(col[0], cLeaf[0], litter * 0.75), lerp(col[1], cLeaf[1], litter * 0.75), lerp(col[2], cLeaf[2], litter * 0.75)];
+    const dPath = Math.abs(x - pathX(z));
+    const onPath = 1 - smoothstep(2.6, 4.6, dPath);
+    const dirtMix = fbm(x * 0.35, z * 0.35);
+    const dirt = [lerp(cDirt2[0], cDirt[0], dirtMix), lerp(cDirt2[1], cDirt[1], dirtMix), lerp(cDirt2[2], cDirt[2], dirtMix)];
+    col = [lerp(col[0], dirt[0], onPath), lerp(col[1], dirt[1], onPath), lerp(col[2], dirt[2], onPath)];
+    const dPond = Math.hypot(x - POND.x, z - POND.z);
+    const sand = (1 - smoothstep(POND.r - 1, POND.r + 4.5, dPond)) * smoothstep(-1.9, -0.4, h);
+    col = [lerp(col[0], cSand[0], sand), lerp(col[1], cSand[1], sand), lerp(col[2], cSand[2], sand)];
+    const slope = 1 - n[1];
+    const rock = smoothstep(0.16, 0.42, slope) + smoothstep(9, 15, h) * 0.7;
+    col = [lerp(col[0], cRock[0], clamp(rock, 0, 1)), lerp(col[1], cRock[1], clamp(rock, 0, 1)), lerp(col[2], cRock[2], clamp(rock, 0, 1))];
+    pushVert(b, [x, h, z], n, col, 0);
+  }
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const a = j * (N + 1) + i, c = a + N + 1;
+    b.idx.push(a, c, a + 1, a + 1, c, c + 1);
+  }
+  return upload(b);
+}
+function buildSky() {
+  const b = newBuilder();
+  addEllipsoid(b, IDENT, [1, 1, 1], 24, 14, 0);
+  return upload(b);
+}
+function buildWater() {
+  /* disco passa da margem e mergulha sob o terreno: a linha dagua e onde
+     o terreno cruza -0.85, e a espuma segue a profundidade real do vertice */
+  const seg = 48, rings = 14, pos = [], uv = [], idx = [];
+  for (let r = 0; r <= rings; r++) for (let s = 0; s <= seg; s++) {
+    const t = r / rings, th = (s / seg) * Math.PI * 2;
+    const x = POND.x + Math.cos(th) * t * (POND.r + 5.5);
+    const z = POND.z + Math.sin(th) * t * (POND.r + 5.5);
+    pos.push(x, -0.85, z);
+    uv.push(t, clamp((-0.85 - terrainH(x, z)) / 0.45, 0, 1));
+  }
+  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
+    const a = r * (seg + 1) + s, c = a + seg + 1;
+    idx.push(a, a + 1, c, a + 1, c + 1, c);
+  }
+  function buf(data, size) {
+    const id = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, id);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    return { id: id, size: size };
+  }
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  return { pos: buf(pos, 3), uv: buf(uv, 2), idx: ib, count: idx.length };
+}
+/* arvore caprichada: tronco que afina e entorta com casca procedural,
+   copa irregular em tres camadas com variacao de cor por vertice */
+function buildTrunk() {
+  const b = newBuilder(), bark = hexRgb(0x5d3d24), bark2 = hexRgb(0x77522f);
+  addTaper(b, compose(0, 2.1, 0, 0, 0, 0.05, 0.85, 4.4, 0.85), bark, 9, 0.35, 0.15);
+  addTaper(b, compose(0.55, 3.9, 0.1, 0, 0, -0.65, 0.34, 2.0, 0.34), bark2, 7, 0.3, 0.5);
+  addTaper(b, compose(-0.5, 4.15, -0.15, 0.3, 0, 0.6, 0.30, 1.8, 0.30), bark2, 7, 0.3, 0.5);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + 0.4;
+    addEllipsoid(b, compose(Math.cos(a) * 0.42, 0.12, Math.sin(a) * 0.42, 0, -a, 0.5, 0.55, 0.20, 0.24), bark, 8, 6, 0);
+  }
+  return upload(b);
+}
+function buildCanopy() {
+  const b = newBuilder();
+  const blobs = [
+    [0, 5.6, 0, 2.5, 2.1, 2.5], [1.5, 4.7, 0.5, 1.7, 1.45, 1.7], [-1.45, 4.85, -0.4, 1.6, 1.4, 1.6],
+    [0.4, 6.7, -0.7, 1.75, 1.5, 1.75], [-0.6, 6.45, 0.85, 1.5, 1.3, 1.5], [0.9, 5.3, -1.35, 1.35, 1.15, 1.35]
+  ];
+  blobs.forEach(function (bl, i) {
+    const tone = 0.82 + (i % 3) * 0.14;
+    addEllipsoid(b, compose(bl[0], bl[1], bl[2], 0, i * 1.1, 0, bl[3], bl[4], bl[5]),
+                 [tone, tone, tone], 13, 10, 1.0, 0.34);
+  });
+  return upload(b);
+}
+function buildBush() {
+  const b = newBuilder();
+  addEllipsoid(b, compose(0, 0.55, 0, 0, 0.4, 0, 0.95, 0.62, 0.95), [0.9, 0.9, 0.9], 11, 8, 0.7, 0.4);
+  addEllipsoid(b, compose(0.55, 0.42, 0.3, 0, 1.2, 0, 0.62, 0.45, 0.62), [0.75, 0.75, 0.75], 10, 8, 0.7, 0.4);
+  addEllipsoid(b, compose(-0.5, 0.45, -0.25, 0, 2.1, 0, 0.58, 0.42, 0.58), [1.02, 1.02, 1.02], 10, 8, 0.7, 0.4);
+  return upload(b);
+}
+function buildRock() {
+  const b = newBuilder();
+  addEllipsoid(b, compose(0, 0.32, 0, 0.15, 0.7, 0.1, 0.85, 0.55, 0.7), hexRgb(0x847a6e), 11, 9, 0, 0.5);
+  addEllipsoid(b, compose(0.45, 0.18, 0.3, 0, 2.0, 0.2, 0.42, 0.3, 0.38), hexRgb(0x6f6459), 9, 7, 0, 0.5);
+  return upload(b);
+}
+function buildMushroom() {
+  const b = newBuilder();
+  addTaper(b, compose(0, 0.16, 0, 0, 0, 0.06, 0.16, 0.34, 0.16), hexRgb(0xf0dfc4), 8, 0.1, 0);
+  addEllipsoid(b, compose(0, 0.36, 0, 0, 0, 0, 0.34, 0.20, 0.34), hexRgb(0xb63c22), 12, 8, 0.25);
+  addEllipsoid(b, compose(0.12, 0.50, 0.08, 0, 0, 0, 0.07, 0.045, 0.07), hexRgb(0xf7ecd8), 7, 5, 0.25);
+  addEllipsoid(b, compose(-0.15, 0.47, -0.06, 0, 0, 0, 0.055, 0.04, 0.055), hexRgb(0xf7ecd8), 7, 5, 0.25);
+  return upload(b);
+}
+function buildGrassTuft() {
+  const b = newBuilder();
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const lean = 0.35 + (i % 3) * 0.14;
+    addTaper(b, compose(Math.cos(a) * 0.10, 0.30, Math.sin(a) * 0.10,
+                        Math.sin(a) * lean, 0, -Math.cos(a) * lean, 0.075, 0.62, 0.075),
+             [0.85 + (i % 3) * 0.12, 0.85 + (i % 3) * 0.12, 0.85], 4, 0.5, 1.0, false);
+  }
+  return upload(b);
+}
+function buildLeafDisc() {
+  const b = newBuilder();
+  addEllipsoid(b, compose(0, 0.015, 0, 0, 0.5, 0, 0.30, 0.02, 0.22), [1, 1, 1], 9, 4, 0);
+  return upload(b);
+}
+function buildBlobShadow() {
+  const b = newBuilder(), seg = 20;
+  pushVert(b, [0, 0, 0], [0, 1, 0], [0, 0, 0], 1);
+  for (let s = 0; s <= seg; s++) {
+    const th = (s / seg) * Math.PI * 2;
+    pushVert(b, [Math.cos(th) * 1.45, 0, Math.sin(th)], [0, 1, 0], [0, 0, 0], 0);
+  }
+  for (let s = 0; s < seg; s++) b.idx.push(0, s + 2, s + 1);
+  return upload(b);
+}
+function buildAcorn() {
+  const b = newBuilder();
+  addEllipsoid(b, compose(0, -0.08, 0, 0, 0, 0, 0.30, 0.42, 0.30), hexRgb(0xf2b33d), 14, 11, 0);
+  addEllipsoid(b, compose(0, 0.30, 0, 0, 0, 0, 0.36, 0.20, 0.36), hexRgb(0x7a4a20), 14, 8, 0);
+  addTaper(b, compose(0.05, 0.55, 0, 0, 0, -0.4, 0.07, 0.30, 0.07), hexRgb(0x5d3a1a), 6, 0.3, 0);
+  return upload(b);
+}
+
+/* ---------- raposa modelada por partes chanfradas (focinho para -Z) ---------- */
+const FUR = hexRgb(0xd96a26), FUR_DARK = hexRgb(0xb34e18), CREAM = hexRgb(0xf6e3c8),
+      DARK = hexRgb(0x40260f), NOSE = hexRgb(0x1d120a);
+function buildFoxParts() {
+  const parts = {};
+  let b = newBuilder(); /* corpo alongado com peito e quadril */
+  addEllipsoid(b, compose(0, 0, 0.05, 0.06, 0, 0, 0.46, 0.50, 0.95), FUR, 18, 13, 0);
+  addEllipsoid(b, compose(0, 0.06, -0.62, 0, 0, 0, 0.44, 0.48, 0.5), FUR, 16, 12, 0);
+  addEllipsoid(b, compose(0, 0.10, 0.72, 0, 0, 0, 0.47, 0.52, 0.52), FUR_DARK, 16, 12, 0);
+  addEllipsoid(b, compose(0, -0.30, -0.42, 0.25, 0, 0, 0.36, 0.34, 0.62), CREAM, 14, 10, 0);
+  addEllipsoid(b, compose(0, 0.34, -0.78, 0.5, 0, 0, 0.34, 0.42, 0.42), FUR, 14, 11, 0); /* pescoco */
+  parts.body = upload(b);
+  b = newBuilder(); /* cabeca: cranio, bochechas, focinho afunilado */
+  addEllipsoid(b, compose(0, 0.05, 0.08, 0, 0, 0, 0.40, 0.38, 0.44), FUR, 18, 13, 0);
+  addEllipsoid(b, compose(0.30, -0.14, -0.10, 0, 0.3, 0.25, 0.24, 0.30, 0.34), CREAM, 12, 10, 0);
+  addEllipsoid(b, compose(-0.30, -0.14, -0.10, 0, -0.3, -0.25, 0.24, 0.30, 0.34), CREAM, 12, 10, 0);
+  addTaper(b, compose(0, -0.10, -0.55, Math.PI / 2 + 0.10, 0, 0, 0.42, 0.62, 0.34), FUR, 12, 0, 0);
+  addEllipsoid(b, compose(0, -0.24, -0.52, 0.15, 0, 0, 0.20, 0.16, 0.34), CREAM, 12, 9, 0);
+  parts.head = upload(b);
+  b = newBuilder(); addEllipsoid(b, compose(0, 0, 0, 0, 0, 0, 0.13, 0.10, 0.11), NOSE, 12, 9, 0);
+  parts.nose = upload(b);
+  b = newBuilder(); /* orelha pontuda com interior claro e ponta escura */
+  addTaper(b, compose(0, 0.30, 0, -0.12, 0, 0, 0.34, 0.72, 0.20), FUR_DARK, 10, 0.12, 0);
+  addEllipsoid(b, compose(0, 0.30, -0.075, -0.12, 0, 0, 0.17, 0.34, 0.07), CREAM, 10, 8, 0);
+  addEllipsoid(b, compose(0.03, 0.66, 0, 0, 0, 0, 0.10, 0.16, 0.09), DARK, 9, 7, 0);
+  parts.ear = upload(b);
+  b = newBuilder(); addEllipsoid(b, compose(0, 0, 0, 0, 0, 0, 0.075, 0.09, 0.06), NOSE, 10, 8, 0);
+  parts.eye = upload(b);
+  function leg(front) {
+    const lb = newBuilder();
+    addEllipsoid(lb, compose(0, -0.22, front ? 0 : 0.06, front ? 0 : -0.35, 0, 0,
+                              front ? 0.17 : 0.24, front ? 0.34 : 0.44, front ? 0.20 : 0.30), FUR, 13, 10, 0);
+    addTaper(lb, compose(0, -0.62, front ? 0 : -0.05, 0, 0, 0, 0.20, 0.55, 0.20), DARK, 9, 0.08, 0);
+    addEllipsoid(lb, compose(0, -0.94, -0.07, 0, 0, 0, 0.13, 0.09, 0.22), DARK, 11, 8, 0); /* pata */
+    return upload(lb);
+  }
+  parts.legFront = leg(true);
+  parts.legBack = leg(false);
+  b = newBuilder(); /* segmento da cauda felpuda */
+  addEllipsoid(b, compose(0, 0, 0.30, 0, 0, 0, 0.30, 0.32, 0.42), FUR, 15, 11, 0);
+  parts.tailSeg = upload(b);
+  b = newBuilder();
+  addEllipsoid(b, compose(0, 0, 0.30, 0, 0, 0, 0.27, 0.29, 0.40), CREAM, 15, 11, 0);
+  parts.tailTip = upload(b);
+  return parts;
+}
+
+/* ---------- distribuicao da floresta ---------- */
+const AUTUMN = [hexRgb(0xc75b21), hexRgb(0xd97c2b), hexRgb(0xb63c22), hexRgb(0xe0a13a),
+                hexRgb(0xa8481f), hexRgb(0xcf8a2e), hexRgb(0x9c5a24)];
+const colliders = [];
+function placeScatter(count, minPath, minPond, scaleMin, scaleMax, palette, collideR, collideTop) {
+  const list = [];
+  let guard = 0;
+  while (list.length < count && guard++ < count * 40) {
+    const a = rand() * Math.PI * 2, r = Math.sqrt(rand()) * 100;
+    const x = Math.cos(a) * r, z = Math.sin(a) * r;
+    if (Math.abs(x - pathX(z)) < minPath) continue;
+    if (Math.hypot(x - POND.x, z - POND.z) < minPond) continue;
+    if (Math.hypot(x - pathX(92), z - 92) < 7) continue;
+    const scale = scaleMin + rand() * (scaleMax - scaleMin);
+    const tint = palette ? palette[Math.floor(rand() * palette.length)] : [1, 1, 1];
+    list.push({ x: x, y: terrainH(x, z) - 0.08, z: z, scale: scale, rot: rand() * Math.PI * 2, tint: tint });
+    if (collideR) colliders.push({ x: x, z: z, r: collideR * scale, top: terrainH(x, z) + (collideTop || 99) * scale });
+  }
+  return list;
+}
+const treeList = placeScatter(150, 7.5, POND.r + 4, 0.85, 1.55, AUTUMN, 0.62, 99);
+const bushList = placeScatter(90, 5.2, POND.r + 2, 0.8, 1.7, AUTUMN, 0);
+const rockList = placeScatter(46, 5.6, POND.r - 2, 0.7, 2.1, null, 0.8, 0.95);
+const mushList = placeScatter(70, 4.6, POND.r + 1, 0.8, 1.6, null, 0);
+const grassPalette = [hexRgb(0x8a7a2e), hexRgb(0xa8842f), hexRgb(0x6f7a30), hexRgb(0xb06a28)];
+const grassList = placeScatter(900, 2.2, POND.r - 1, 0.8, 1.5, grassPalette, 0);
+const leafPalette = [hexRgb(0xc75b21), hexRgb(0xe0a13a), hexRgb(0xb63c22), hexRgb(0xd97c2b)];
+const leafList = placeScatter(500, 0.4, POND.r - 1, 0.8, 1.8, leafPalette, 0);
+leafList.forEach(function (it) { it.y = terrainH(it.x, it.z) + 0.03; });
+const shadowList = treeList.map(function (t) {
+  /* alongada para longe do sol baixo: direcao (+0.57,+0.82) no plano xz */
+  return { x: t.x + 1.9 * t.scale, y: terrainH(t.x, t.z) + 0.06, z: t.z + 1.5 * t.scale,
+           scale: 3.1 * t.scale, rot: -0.96, tint: [1, 1, 1] };
+});
+const terrainMesh = buildTerrain(), skyMesh = buildSky(), waterMesh = buildWater();
+const trunkMesh = buildTrunk(), canopyMesh = buildCanopy(), bushMesh = buildBush(),
+      rockMesh = buildRock(), mushMesh = buildMushroom(), grassMesh = buildGrassTuft(),
+      leafMesh = buildLeafDisc(), shadowMesh = buildBlobShadow(), acornMesh = buildAcorn();
+const foxParts = buildFoxParts();
+const treeInst = makeInstances(treeList), bushInst = makeInstances(bushList),
+      rockInst = makeInstances(rockList), mushInst = makeInstances(mushList),
+      grassInst = makeInstances(grassList), leafInst = makeInstances(leafList),
+      shadowInst = makeInstances(shadowList);
+
+/* ---------- folhas caindo (particulas pequenas, alpha baixo) ---------- */
+const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const LEAF_COUNT = reducedMotion ? 0 : 220;
+const leafPos = new Float32Array(LEAF_COUNT * 3), leafCol = new Float32Array(LEAF_COUNT * 3),
+      leafSize = new Float32Array(LEAF_COUNT), leafSeed = new Float32Array(LEAF_COUNT);
+for (let i = 0; i < LEAF_COUNT; i++) {
+  leafPos.set([(rand() - 0.5) * 70, rand() * 14, (rand() - 0.5) * 70], i * 3);
+  const c = leafPalette[i % leafPalette.length];
+  leafCol.set(c, i * 3);
+  leafSize[i] = 0.55 + rand() * 0.8;
+  leafSeed[i] = rand() * 100;
+}
+function dynBuf(data, size) {
+  const id = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, id);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  return { id: id, size: size };
+}
+const leafPosBuf = dynBuf(leafPos, 3), leafColBuf = dynBuf(leafCol, 3), leafSizeBuf = dynBuf(leafSize, 1);
+
+/* ---------- estado do jogo ---------- */
+let foxX = 0, foxY = 0, foxZ = 92, heading = 0, speed = 0, vy = 0, grounded = true;
+let legPhase = 0, gameState = "correndo", timeLeft = TIME_LIMIT, collected = 0;
+let camHeading = 0;
+const acorns = [];
+function reset() {
+  foxX = pathX(92); foxZ = 92; heading = 0; camHeading = 0;
+  speed = 0; vy = 0; grounded = true;
+  foxY = terrainH(foxX, foxZ);
+  gameState = "correndo"; timeLeft = TIME_LIMIT; collected = 0;
+  acorns.length = 0;
+  for (let i = 0; i < ACORN_TOTAL; i++) {
+    const z = 78 - i * 12.4 + (rand() - 0.5) * 5;
+    const off = (i % 3 - 1) * 4.6 + (rand() - 0.5) * 2.4;
+    let x = pathX(z) + off;
+    for (let ci = 0; ci < colliders.length; ci++) {
+      const c = colliders[ci], need = c.r + 2.4;
+      if (Math.abs(z - c.z) < need && Math.abs(x - c.x) < need)
+        x = c.x + (x >= c.x ? need : -need);
+    }
+    acorns.push({ x: x, z: z, y: terrainH(x, z) + 1.05, taken: false, phase: rand() * 6.28 });
+  }
+  document.getElementById("msg").style.display = "none";
+  updateHud();
+}
+function endGame(win) {
+  gameState = win ? "vitoria" : "derrota";
+  const t = document.getElementById("msgTitle"), x = document.getElementById("msgText");
+  if (win) {
+    t.textContent = "Despensa cheia!";
+    x.textContent = "A raposa juntou as 15 bolotas douradas com " + Math.ceil(timeLeft) +
+      " segundos de sobra. O inverno pode vir.";
+  } else {
+    t.textContent = "O sol se pos...";
+    x.textContent = "Faltaram " + (ACORN_TOTAL - collected) + " bolotas. Aperte R ou o botao e tente um caminho mais direto pela trilha.";
+  }
+  document.getElementById("msg").style.display = "flex";
+}
+function updateHud() {
+  document.getElementById("hudAcorns").textContent = collected + " / " + ACORN_TOTAL;
+  document.getElementById("hudTime").textContent = Math.max(0, Math.ceil(timeLeft));
+  document.getElementById("hudSpeed").textContent = Math.round(Math.abs(speed) * 3.2) + " km/h";
+}
+
+/* ---------- entrada ---------- */
+const keys = { left: false, right: false, up: false, down: false, jump: false };
+const KEYMAP = { KeyA: "left", ArrowLeft: "left", KeyD: "right", ArrowRight: "right",
+                 KeyW: "up", ArrowUp: "up", KeyS: "down", ArrowDown: "down", Space: "jump" };
+window.addEventListener("keydown", function (e) {
+  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if (e.code === "KeyR") reset();
+});
+window.addEventListener("keyup", function (e) { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
+document.querySelectorAll(".tbtn").forEach(function (btn) {
+  const k = btn.getAttribute("data-k");
+  function on(e) { keys[k] = true; e.preventDefault(); }
+  function off(e) { keys[k] = false; e.preventDefault(); }
+  btn.addEventListener("pointerdown", on);
+  btn.addEventListener("pointerup", off);
+  btn.addEventListener("pointerleave", off);
+  btn.addEventListener("pointercancel", off);
+});
+document.getElementById("restartBtn").addEventListener("click", reset);
+
+/* ---------- fisica arcade ---------- */
+function step(dt) {
+  if (gameState !== "correndo") { speed = lerp(speed, 0, dt * 2); }
+  else {
+    timeLeft -= dt;
+    if (timeLeft <= 0) { timeLeft = 0; endGame(false); }
+    const accel = keys.up ? 13 : 0;
+    const brake = keys.down ? 16 : 0;
+    speed += accel * dt;
+    speed -= brake * dt * (speed > 0 ? 1 : 0.35);
+    if (!keys.up && !keys.down) speed = lerp(speed, 4.2, dt * 0.55); /* trote natural */
+    speed = clamp(speed, -3.5, 15.5);
+    const turnRate = 2.05 * clamp(Math.abs(speed) / 6, 0.3, 1) * (speed < 0 ? -1 : 1); /* raio de curva ~7.6 no galope, ~2.9 no trote */
+    if (keys.left) heading += turnRate * dt;   /* A: esquerda da tela */
+    if (keys.right) heading -= turnRate * dt;  /* D: direita da tela */
+    if (keys.jump && grounded) { vy = 7.6; grounded = false; }
+  }
+  const fx = -Math.sin(heading), fz = -Math.cos(heading);
+  foxX += fx * speed * dt;
+  foxZ += fz * speed * dt;
+  /* colisao com troncos e rochas: empurra para fora e perde ritmo */
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (foxY > c.top) continue; /* pulou por cima da rocha baixa */
+    const dx = foxX - c.x, dz = foxZ - c.z;
+    const rr = c.r + 0.55, d2 = dx * dx + dz * dz;
+    if (d2 < rr * rr && d2 > 0.0001) {
+      const d = Math.sqrt(d2), nx = dx / d, nz = dz / d;
+      foxX = c.x + nx * rr;
+      foxZ = c.z + nz * rr;
+      /* desliza: fica so a componente tangencial da velocidade, uma vez
+         por impacto geometrico - nada de multiplicar por frame raspando */
+      const vx = fx * speed, vz = fz * speed, vn = vx * nx + vz * nz;
+      if (vn < 0) {
+        const tx = vx - vn * nx, tz = vz - vn * nz;
+        const ts = Math.hypot(tx, tz);
+        if (ts > 1.2) { speed = ts; heading = Math.atan2(-tx, -tz); }
+        else { speed = Math.max(ts, 1.6); heading += (fx * nz - fz * nx >= 0 ? 0.5 : -0.5); }
+      }
+    }
+  }
+  const rWorld = Math.hypot(foxX, foxZ);
+  if (rWorld > 102) { foxX *= 102 / rWorld; foxZ *= 102 / rWorld; }
+  const groundY = terrainH(foxX, foxZ);
+  const floatY = Math.max(groundY, -1.62); /* corpo flutuando no lago */
+  if (grounded && groundY < -0.95) speed = lerp(speed, clamp(speed, -2, 5), clamp(dt * 2.2, 0, 1));
+  if (!grounded) {
+    vy -= 21 * dt;
+    foxY += vy * dt;
+    if (foxY <= floatY) { foxY = floatY; vy = 0; grounded = true; }
+  } else {
+    foxY = lerp(foxY, floatY, clamp(dt * 14, 0, 1));
+  }
+  legPhase += dt * (2.2 + Math.abs(speed) * 1.15) * (grounded ? 1 : 0.25);
+  if (gameState === "correndo") {
+    for (let i = 0; i < acorns.length; i++) {
+      const a = acorns[i];
+      if (!a.taken && Math.hypot(foxX - a.x, foxZ - a.z) < 2.0 && Math.abs(foxY + 1.2 - a.y) < 2.0) {
+        a.taken = true; collected++;
+        timeLeft = Math.min(timeLeft + 2, TIME_LIMIT);
+        if (collected >= ACORN_TOTAL) endGame(true);
+      }
+    }
+  }
+  /* camera atras, suavizada, olhando para a frente do movimento */
+  let dh = heading - camHeading;
+  while (dh > Math.PI) dh -= Math.PI * 2;
+  while (dh < -Math.PI) dh += Math.PI * 2;
+  camHeading += dh * clamp(dt * 3.4, 0, 1);
+  updateHud();
+}
+function updateLeaves(dt) {
+  for (let i = 0; i < LEAF_COUNT; i++) {
+    const s = leafSeed[i];
+    leafPos[i * 3] += (Math.sin(timeNow * 0.9 + s) * 0.9 + 0.7) * dt;
+    leafPos[i * 3 + 1] -= (0.55 + (s % 1) * 0.5) * dt;
+    leafPos[i * 3 + 2] += Math.cos(timeNow * 0.7 + s * 1.3) * 0.8 * dt;
+    let dx = leafPos[i * 3] - foxX, dz = leafPos[i * 3 + 2] - foxZ;
+    if (leafPos[i * 3 + 1] < terrainH(leafPos[i * 3], leafPos[i * 3 + 2]) + 0.15 || Math.abs(dx) > 38 || Math.abs(dz) > 38) {
+      leafPos[i * 3] = foxX + (rand() - 0.5) * 64;
+      leafPos[i * 3 + 2] = foxZ + (rand() - 0.5) * 64;
+      leafPos[i * 3 + 1] = terrainH(leafPos[i * 3], leafPos[i * 3 + 2]) + 6 + rand() * 9;
+    }
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, leafPosBuf.id);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, leafPos);
+}
+
+/* ---------- desenho ---------- */
+function drawFox() {
+  const gallop = clamp(Math.abs(speed) / 15, 0, 1);
+  const bob = grounded ? Math.abs(Math.sin(legPhase)) * 0.10 * (0.4 + gallop) : 0.05;
+  const pitch = grounded ? Math.sin(legPhase) * 0.07 * gallop : clamp(-vy * 0.035, -0.3, 0.35);
+  const lean = (keys.left ? 0.13 : 0) + (keys.right ? -0.13 : 0);
+  const base = compose(foxX, foxY + 1.40 + bob, foxZ, pitch, heading, lean, 1, 1, 1);
+  drawMesh(foxParts.body, base);
+  const headM = mul(base, compose(0, 0.52 + Math.sin(legPhase * 1.0) * 0.03, -0.95,
+                                  -0.08 + Math.sin(legPhase) * 0.04, Math.sin(timeNow * 0.6) * 0.06, 0, 1, 1, 1));
+  drawMesh(foxParts.head, headM);
+  drawMesh(foxParts.nose, mul(headM, compose(0, -0.16, -0.92, 0, 0, 0, 1, 1, 1)));
+  drawMesh(foxParts.ear, mul(headM, compose(0.24, 0.34, 0.16, 0, 0, -0.20, 1, 1, 1)));
+  drawMesh(foxParts.ear, mul(headM, compose(-0.24, 0.34, 0.16, 0, 0, 0.20, 1, 1, 1)));
+  drawMesh(foxParts.eye, mul(headM, compose(0.20, 0.12, -0.36, 0, 0.5, 0, 1, 1, 1)));
+  drawMesh(foxParts.eye, mul(headM, compose(-0.20, 0.12, -0.36, 0, -0.5, 0, 1, 1, 1)));
+  const swing = grounded ? Math.sin(legPhase) * (0.35 + gallop * 0.55) : 0.55;
+  const swingB = grounded ? Math.sin(legPhase + Math.PI) * (0.35 + gallop * 0.55) : -0.5;
+  drawMesh(foxParts.legFront, mul(base, compose(0.27, -0.42, -0.62, swing, 0, 0, 1, 1, 1)));
+  drawMesh(foxParts.legFront, mul(base, compose(-0.27, -0.42, -0.62, swingB, 0, 0, 1, 1, 1)));
+  drawMesh(foxParts.legBack, mul(base, compose(0.29, -0.40, 0.68, swingB, 0, 0, 1, 1, 1)));
+  drawMesh(foxParts.legBack, mul(base, compose(-0.29, -0.40, 0.68, swing, 0, 0, 1, 1, 1)));
+  let tailM = mul(base, compose(0, 0.22, 1.05, 0.55 + Math.sin(legPhase) * 0.10, Math.sin(timeNow * 2.2) * 0.16, 0, 1, 1, 1));
+  drawMesh(foxParts.tailSeg, tailM);
+  tailM = mul(tailM, compose(0, 0.05, 0.62, 0.38, Math.sin(timeNow * 2.2 + 0.7) * 0.20, 0, 0.92, 0.92, 0.92));
+  drawMesh(foxParts.tailSeg, tailM);
+  tailM = mul(tailM, compose(0, 0.02, 0.60, 0.30, Math.sin(timeNow * 2.2 + 1.4) * 0.22, 0, 0.85, 0.85, 0.85));
+  drawMesh(foxParts.tailTip, tailM);
+  /* sombra de contato suave sob a raposa */
+  const shY = terrainH(foxX, foxZ) + 0.05;
+  const airH = clamp(foxY - terrainH(foxX, foxZ), 0, 4);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  drawMesh(shadowMesh, compose(foxX + 0.55, shY, foxZ + 0.8, 0, -0.96, 0, 1.05, 1, 1.35),
+           { shadow: true, alpha: 0.42 * (1 - airH / 5) });
+  gl.depthMask(true); gl.disable(gl.BLEND);
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", resize);
+resize();
+let lastT = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min((now - lastT) / 1000, 0.05);
+  lastT = now;
+  if (document.hidden) return;
+  timeNow += dt;
+  step(dt);
+  updateLeaves(dt);
+  const cfx = -Math.sin(camHeading), cfz = -Math.cos(camHeading);
+  const camDist = 9.5 + Math.abs(speed) * 0.14;
+  camPos = [foxX - cfx * camDist, foxY + 4.1, foxZ - cfz * camDist];
+  const camGround = terrainH(camPos[0], camPos[2]) + 1.1;
+  if (camPos[1] < camGround) camPos[1] = camGround;
+  const look = [foxX + cfx * 7, foxY + 1.7, foxZ + cfz * 7];
+  const proj = perspective(1.05, canvas.width / canvas.height, 0.5, 500);
+  vpMat = mul(proj, lookAt(camPos, look, [0, 1, 0]));
+  gl.clearColor(FOG_COLOR[0], FOG_COLOR[1], FOG_COLOR[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK);
+  /* ceu (esfera vista por dentro: sem cull) */
+  gl.disable(gl.CULL_FACE);
+  gl.depthMask(false);
+  gl.useProgram(skyProg.prog);
+  gl.uniformMatrix4fv(skyProg.u.uVP, false, vpMat);
+  gl.uniform3fv(skyProg.u.uCamPos, camPos);
+  gl.uniform3fv(skyProg.u.uSunDir, SUN_DIR);
+  gl.uniform3fv(skyProg.u.uFogColor, FOG_COLOR);
+  bindAttr(skyProg.a.aPos, skyMesh.pos);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, skyMesh.idx);
+  gl.drawElements(gl.TRIANGLES, skyMesh.count, gl.UNSIGNED_SHORT, 0);
+  gl.depthMask(true);
+  gl.enable(gl.CULL_FACE);
+  /* terreno e vegetacao instanciada */
+  drawMesh(terrainMesh, IDENT);
+  drawMesh(trunkMesh, IDENT, { instances: treeInst, instanceList: treeList });
+  drawMesh(canopyMesh, IDENT, { instances: treeInst, instanceList: treeList });
+  drawMesh(bushMesh, IDENT, { instances: bushInst, instanceList: bushList });
+  drawMesh(rockMesh, IDENT, { instances: rockInst, instanceList: rockList });
+  drawMesh(mushMesh, IDENT, { instances: mushInst, instanceList: mushList });
+  drawMesh(grassMesh, IDENT, { instances: grassInst, instanceList: grassList });
+  drawMesh(leafMesh, IDENT, { instances: leafInst, instanceList: leafList });
+  /* sombras suaves das arvores e das bolotas (transparente depois do opaco) */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  drawMesh(shadowMesh, IDENT, { instances: shadowInst, instanceList: shadowList, shadow: true, alpha: 0.30 });
+  for (let i = 0; i < acorns.length; i++) {
+    const a = acorns[i];
+    if (a.taken) continue;
+    drawMesh(shadowMesh, compose(a.x + 0.3, terrainH(a.x, a.z) + 0.04, a.z + 0.45, 0, -0.96, 0, 0.5, 1, 0.65),
+             { shadow: true, alpha: 0.32 });
+  }
+  gl.depthMask(true); gl.disable(gl.BLEND);
+  /* bolotas douradas girando e flutuando */
+  for (let i = 0; i < acorns.length; i++) {
+    const a = acorns[i];
+    if (a.taken) continue;
+    const bobY = a.y + Math.sin(timeNow * 2.4 + a.phase) * 0.18;
+    drawMesh(acornMesh, compose(a.x, bobY, a.z, 0.15, timeNow * 2.0 + a.phase, 0, 1.25, 1.25, 1.25),
+             { emissive: 0.35 });
+  }
+  drawFox();
+  /* lago por ultimo entre os transparentes: mistura sobre pernas vadeando,
+     sem escrever profundidade e sem cull (visto de cima e de rasante) */
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(waterProg.prog);
+  gl.uniformMatrix4fv(waterProg.u.uVP, false, vpMat);
+  gl.uniform1f(waterProg.u.uTime, timeNow);
+  gl.uniform3fv(waterProg.u.uSunDir, SUN_DIR);
+  gl.uniform3fv(waterProg.u.uCamPos, camPos);
+  gl.uniform3fv(waterProg.u.uFogColor, FOG_COLOR);
+  bindAttr(waterProg.a.aPos, waterMesh.pos);
+  bindAttr(waterProg.a.aUv, waterMesh.uv);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, waterMesh.idx);
+  gl.drawElements(gl.TRIANGLES, waterMesh.count, gl.UNSIGNED_SHORT, 0);
+  gl.enable(gl.CULL_FACE);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+  /* folhas caindo: pontos pequenos, alpha baixo, nunca cobrem a cena */
+  if (LEAF_COUNT > 0) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.useProgram(pointsProg.prog);
+    gl.uniformMatrix4fv(pointsProg.u.uVP, false, vpMat);
+    bindAttr(pointsProg.a.aPos, leafPosBuf);
+    bindAttr(pointsProg.a.aCol, leafColBuf);
+    bindAttr(pointsProg.a.aSize, leafSizeBuf);
+    gl.drawArrays(gl.POINTS, 0, LEAF_COUNT);
+    gl.depthMask(true); gl.disable(gl.BLEND);
+  }
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

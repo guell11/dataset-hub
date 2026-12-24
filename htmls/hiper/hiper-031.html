@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concha de madrepérola na areia molhada</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0d1b22;
+    font-family:Georgia,'Times New Roman',serif;color:#f4ead8}
+  #cena{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #cena:active{cursor:grabbing}
+  /* HUD em bloco sólido opaco: nada de vidro translúcido sobre a foto */
+  #hud{position:fixed;left:18px;bottom:18px;max-width:min(340px,calc(100vw - 36px));
+    background:#10181c;border:1px solid #3d4a4a;border-left:4px solid #d8b98a;
+    padding:14px 16px 12px;box-sizing:border-box}
+  #hud h1{margin:0 0 4px;font-size:19px;font-weight:normal;letter-spacing:.02em;color:#f7efdd}
+  #hud p{margin:0 0 10px;font-size:13px;line-height:1.45;color:#c9beb0;
+    font-family:Verdana,Geneva,sans-serif}
+  #hud .linha{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  #hud button{background:#22333a;color:#f0e4cf;border:1px solid #57686a;
+    padding:7px 12px;font-size:12.5px;font-family:Verdana,Geneva,sans-serif;cursor:pointer}
+  #hud button:hover{background:#2e454e}
+  #hud button:focus-visible{outline:2px solid #e8cfa0;outline-offset:2px}
+  #hud label{font-size:12px;color:#c9beb0;font-family:Verdana,Geneva,sans-serif}
+  #hud input[type=range]{width:104px;accent-color:#d8b98a}
+  #dica{position:fixed;right:18px;top:16px;background:#10181c;border:1px solid #3d4a4a;
+    padding:8px 12px;font-size:12px;color:#d8cfc0;font-family:Verdana,Geneva,sans-serif;
+    max-width:calc(100vw - 36px);box-sizing:border-box}
+  @media (max-width:560px){
+    #hud{left:10px;bottom:10px;padding:11px 12px 10px}
+    #hud h1{font-size:16px}
+    #dica{display:none}
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Concha de madrepérola aberta sobre areia molhada, com a espuma do mar chegando por trás"></canvas>
+<div id="dica">arraste para orbitar &middot; role o mouse para aproximar</div>
+<div id="hud">
+  <h1>Madrepérola na areia molhada</h1>
+  <p>Nácar iridescente em camadas, areia com grão e brilho de água,
+     espuma rendada avançando e recuando sobre a praia.</p>
+  <div class="linha">
+    <button id="btnPausa" type="button">Pausar órbita</button>
+    <button id="btnMare" type="button">Maré apressada</button>
+    <label for="exp">Luz
+      <input id="exp" type="range" min="70" max="145" value="112">
+    </label>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ============================================================
+   Concha de madrepérola na areia molhada — WebGL puro, offline.
+   Uma só passagem de fragment shader com raymarching SDF:
+   a concha é uma taça oval de espessura real, com lábio ondulado,
+   linhas de crescimento e poça de água no fundo; a areia é um
+   plano com grão procedural, filme de água e espuma animada.
+   Materiais PBR próprios: GGX + Fresnel de Schlick + ambiente
+   procedural com cartões brilhantes (céu, horizonte, sol) para a
+   reflexão ter borda definida. Iridescência por filme fino:
+   a cor do F0 do nácar gira com o ângulo de vista e com a
+   espessura local das camadas. ACES + gama no fim.
+   ============================================================ */
+
+var canvas = document.getElementById('cena');
+var gl = canvas.getContext('webgl', { antialias: false, alpha: false }) ||
+         canvas.getContext('experimental-webgl');
+if (!gl) {
+  document.getElementById('hud').innerHTML =
+    '<h1>Sem WebGL</h1><p>Este navegador não abriu um contexto WebGL.</p>';
+  throw new Error('webgl indisponivel');
+}
+
+var VERT = [
+  'attribute vec2 aPos;',
+  'void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }'
+].join('\n');
+
+var FRAG = [
+'precision highp float;',
+'uniform vec2  uRes;',
+'uniform float uTempo;      // segundos de maré/espuma',
+'uniform float uAzimute;    // órbita da câmera (rad)',
+'uniform float uElevacao;   // altura da câmera (rad)',
+'uniform float uRaio;       // distância ao alvo',
+'uniform float uExposicao;  // exposição antes do ACES',
+'',
+'const float PI = 3.14159265;',
+'/* Sol baixo sobre o mar (mar fica em -z), quente, da esquerda. */',
+'const vec3 SOL_DIR = normalize(vec3(-0.52, 0.62, -0.58));',
+'const vec3 SOL_COR = vec3(3.4, 2.75, 2.05);',
+'const vec3 CEU_ALTO = vec3(0.10, 0.30, 0.56);',
+'const vec3 CEU_BAIXO = vec3(0.40, 0.60, 0.78);',
+'',
+'/* ---------- ruído procedural (sem texturas) ---------- */',
+'float hash21(vec2 p){',
+'  p = fract(p * vec2(234.34, 435.345));',
+'  p += dot(p, p + 34.23);',
+'  return fract(p.x * p.y);',
+'}',
+'float ruido2(vec2 p){',
+'  vec2 i = floor(p), f = fract(p);',
+'  f = f * f * (3.0 - 2.0 * f);',
+'  float a = hash21(i), b = hash21(i + vec2(1.0, 0.0));',
+'  float c = hash21(i + vec2(0.0, 1.0)), d = hash21(i + vec2(1.0, 1.0));',
+'  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);',
+'}',
+'float fbm2(vec2 p){',
+'  float v = 0.0, amp = 0.55;',
+'  for (int i = 0; i < 5; i++){',
+'    v += amp * ruido2(p);',
+'    p = p * 2.03 + vec2(17.3, 9.1);',
+'    amp *= 0.5;',
+'  }',
+'  return v;',
+'}',
+'float hash31(vec3 p){',
+'  p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13));',
+'  p *= 17.0;',
+'  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));',
+'}',
+'float ruido3(vec3 p){',
+'  vec3 i = floor(p), f = fract(p);',
+'  f = f * f * (3.0 - 2.0 * f);',
+'  return mix(',
+'    mix(mix(hash31(i), hash31(i + vec3(1,0,0)), f.x),',
+'        mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),',
+'    mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),',
+'        mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),',
+'    f.z);',
+'}',
+'float fbm3(vec3 p){',
+'  float v = 0.0, amp = 0.55;',
+'  for (int i = 0; i < 4; i++){',
+'    v += amp * ruido3(p);',
+'    p = p * 2.07 + vec3(11.3, 7.9, 5.2);',
+'    amp *= 0.5;',
+'  }',
+'  return v;',
+'}',
+'',
+'/* ---------- ambiente procedural com cartões ----------',
+'   Céu em gradiente, faixa clara do horizonte, disco do sol e',
+'   rebatimento escuro da areia em baixo. São as bordas destes',
+'   cartões que aparecem refletidas no nácar e na água: sem eles',
+'   a reflexão vira borrão de plástico. */',
+'vec3 ambiente(vec3 d){',
+'  float h = clamp(d.y, -1.0, 1.0);',
+'  vec3 ceu = mix(CEU_BAIXO, CEU_ALTO, pow(clamp(h, 0.0, 1.0), 0.55));',
+'  /* nuvens finas e rasgadas perto do horizonte */',
+'  if (d.y > 0.015){',
+'    vec2 uv = d.xz / (d.y + 0.18);',
+'    float nuv = fbm2(uv * 1.35 + vec2(uTempo * 0.006, 0.0));',
+'    float mascara = smoothstep(0.52, 0.78, nuv) * (1.0 - smoothstep(0.12, 0.55, d.y));',
+'    ceu = mix(ceu, vec3(0.92, 0.93, 0.94), mascara * 0.55);',
+'  }',
+'  /* cartão brilhante do horizonte sobre o mar */',
+'  float horizonte = exp(-abs(d.y - 0.015) * 14.0);',
+'  ceu += vec3(0.34, 0.38, 0.36) * horizonte * (0.35 + 0.65 * clamp(-d.z, 0.0, 1.0));',
+'  /* disco do sol + halo apertado */',
+'  float s = clamp(dot(d, SOL_DIR), 0.0, 1.0);',
+'  ceu += SOL_COR * (pow(s, 900.0) * 6.0 + pow(s, 90.0) * 0.55 + pow(s, 8.0) * 0.10);',
+'  /* chão: areia molhada escura rebatendo de baixo */',
+'  vec3 chao = mix(vec3(0.30, 0.24, 0.17), vec3(0.10, 0.13, 0.14), clamp(-d.z, 0.0, 1.0));',
+'  return mix(chao, ceu, smoothstep(-0.06, 0.045, d.y));',
+'}',
+'',
+'/* ---------- PBR: GGX + Schlick + Smith ---------- */',
+'float D_GGX(float nDotH, float rug){',
+'  float a = rug * rug;',
+'  float a2 = a * a;',
+'  float d = nDotH * nDotH * (a2 - 1.0) + 1.0;',
+'  return a2 / max(PI * d * d, 1e-5);',
+'}',
+'float G_Smith(float nDotV, float nDotL, float rug){',
+'  float k = (rug + 1.0) * (rug + 1.0) / 8.0;',
+'  float gv = nDotV / max(nDotV * (1.0 - k) + k, 1e-5);',
+'  float gl2 = nDotL / max(nDotL * (1.0 - k) + k, 1e-5);',
+'  return gv * gl2;',
+'}',
+'vec3 F_Schlick(float cosT, vec3 f0){',
+'  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);',
+'}',
+'/* Filme fino do nácar: interferência entre as camadas de',
+'   aragonita. A fase depende do ângulo e da espessura local,',
+'   por isso o rosa/verde/ciano/violeta anda quando a câmera',
+'   orbita — é o sinal que separa madrepérola de plástico. */',
+'vec3 filmeFino(float cosT, float espessura){',
+'  float fase = espessura * (0.35 + 0.65 * cosT);',
+'  vec3 paleta = 0.5 + 0.5 * cos(6.28318 * (fase * vec3(1.0, 0.92, 0.84)',
+'                                + vec3(0.00, 0.33, 0.67)));',
+'  return mix(vec3(0.92, 0.90, 0.88), paleta, 0.85);',
+'}',
+'vec3 iluminar(vec3 P, vec3 N, vec3 V, vec3 albedo, float rug, vec3 f0,',
+'              float sombra, float ao){',
+'  float nDotV = clamp(dot(N, V), 0.0, 1.0);',
+'  float nDotL = clamp(dot(N, SOL_DIR), 0.0, 1.0);',
+'  vec3 H = normalize(SOL_DIR + V);',
+'  float nDotH = clamp(dot(N, H), 0.0, 1.0);',
+'  float vDotH = clamp(dot(V, H), 0.0, 1.0);',
+'  vec3 F = F_Schlick(vDotH, f0);',
+'  vec3 especular = D_GGX(nDotH, rug) * G_Smith(nDotV, nDotL, rug) * F',
+'                 / max(4.0 * nDotV * nDotL, 0.02);',
+'  vec3 difuso = albedo * (1.0 - F) / PI;',
+'  vec3 direto = (difuso + especular) * SOL_COR * nDotL * sombra;',
+'  /* ambiente: reflexão borrada pela rugosidade + difuso do céu */',
+'  vec3 R = reflect(-V, N);',
+'  vec3 reflexo = ambiente(R) * F_Schlick(nDotV, f0)',
+'               * (1.0 - rug * 0.72);',
+'  vec3 ceuDifuso = mix(vec3(0.13, 0.11, 0.09), vec3(0.30, 0.42, 0.54),',
+'                       N.y * 0.5 + 0.5) * albedo * 0.85;',
+'  /* rebatimento quente da areia molhada, de baixo */',
+'  ceuDifuso += vec3(0.30, 0.22, 0.14) * albedo * clamp(-N.y, 0.0, 1.0) * 0.6;',
+'  return (direto + reflexo + ceuDifuso) * ao;',
+'}',
+'',
+'/* ---------- geometria: SDF da cena ---------- */',
+'mat3 rotX(float a){ float c = cos(a), s = sin(a);',
+'  return mat3(1,0,0, 0,c,s, 0,-s,c); }',
+'mat3 rotZ(float a){ float c = cos(a), s = sin(a);',
+'  return mat3(c,s,0, -s,c,0, 0,0,1); }',
+'',
+'/* Concha assentada na areia, inclinada para a câmera ver o',
+'   interior. Taça oval (a=1.22, b=0.90), lábio de trás mais alto,',
+'   borda ondulada, espessura que afina para a margem. */',
+'const vec3 CONCHA_C = vec3(0.0, 0.31, 0.0);',
+'vec3 conchaLocal(vec3 p){',
+'  return rotZ(0.07) * rotX(-0.13) * (p - CONCHA_C);',
+'}',
+'float alturaConcha(vec3 q, float r, float theta){',
+'  float onda = 0.024 * sin(theta * 7.0 + 0.7) * smoothstep(0.6, 1.0, r);',
+'  float labioTras = 0.11 * smoothstep(0.1, 1.0, -q.z / 0.90) * r * r;',
+'  return -0.30 + 0.58 * pow(r, 2.4) + onda + labioTras;',
+'}',
+'float sdConcha(vec3 p){',
+'  vec3 q = conchaLocal(p);',
+'  float u = q.x / 1.22, v = q.z / 0.90;',
+'  float r = length(vec2(u, v));',
+'  float theta = atan(q.z, q.x);',
+'  float limite = 1.0 + 0.020 * sin(theta * 9.0 + 1.3)',
+'                     + 0.010 * sin(theta * 17.0 + 4.0);',
+'  float h = alturaConcha(q, r, theta);',
+'  float espessura = 0.135 - 0.045 * r;',
+'  /* linhas de crescimento concêntricas + costelas radiais finas */',
+'  float relevo = 0.005 * sin(r * 44.0 + 1.5 * sin(theta * 3.0))',
+'               + 0.004 * sin(theta * 34.0) * r;',
+'  float d = max(abs(q.y - h) - espessura * 0.5 + relevo,',
+'                (r - limite) * 0.82) - 0.016;',
+'  /* charneira: calo espesso atrás, onde as valvas se ligavam */',
+'  vec3 qc = (q - vec3(0.0, 0.16, -0.86)) / vec3(0.34, 0.15, 0.20);',
+'  float charneira = (length(qc) - 1.0) * 0.15;',
+'  return min(d, charneira);',
+'}',
+'float sdElipsoide(vec3 p, vec3 c, vec3 raios){',
+'  vec3 q = (p - c) / raios;',
+'  return (length(q) - 1.0) * min(raios.x, min(raios.y, raios.z));',
+'}',
+'/* Poça de água parada no fundo da taça. */',
+'float sdPoca(vec3 p){',
+'  vec3 q = conchaLocal(p);',
+'  float r = length(vec2(q.x / 1.22, q.z / 0.90));',
+'  return max(abs(q.y + 0.075) - 0.010, (r - 0.47) * 0.82);',
+'}',
+'/* ids: 1 concha, 2 seixo, 3 fragmento, 4 poça, 5 alga */',
+'vec2 cena(vec3 p){',
+'  vec2 res = vec2(sdConcha(p), 1.0);',
+'  float d;',
+'  d = sdElipsoide(p, vec3(1.55, 0.02, 0.55), vec3(0.30, 0.13, 0.22));',
+'  if (d < res.x) res = vec2(d, 2.0);',
+'  d = sdElipsoide(p, vec3(-1.48, 0.01, 0.78), vec3(0.22, 0.10, 0.17));',
+'  if (d < res.x) res = vec2(d, 2.0);',
+'  d = sdElipsoide(p, vec3(1.18, 0.015, -0.72), vec3(0.17, 0.08, 0.13));',
+'  if (d < res.x) res = vec2(d, 2.0);',
+'  /* fragmentos de concha partida, meio enterrados */',
+'  d = sdElipsoide(p, vec3(-1.05, 0.02, -0.55), vec3(0.26, 0.045, 0.18));',
+'  if (d < res.x) res = vec2(d, 3.0);',
+'  d = sdElipsoide(p, vec3(0.72, 0.015, 1.05), vec3(0.19, 0.04, 0.14));',
+'  if (d < res.x) res = vec2(d, 3.0);',
+'  d = sdPoca(p);',
+'  if (d < res.x) res = vec2(d, 4.0);',
+'  /* fita de alga escura trazida pela maré */',
+'  vec3 pa = p - vec3(-0.95, 0.012, 1.20);',
+'  pa.xz = mat2(0.8, -0.6, 0.6, 0.8) * pa.xz;',
+'  d = sdElipsoide(pa, vec3(0.0), vec3(0.55, 0.020, 0.13));',
+'  if (d < res.x) res = vec2(d, 5.0);',
+'  return res;',
+'}',
+'vec3 normalCena(vec3 p){',
+'  float e = 0.0016;',
+'  vec2 k = vec2(1.0, -1.0);',
+'  return normalize(k.xyy * cena(p + k.xyy * e).x +',
+'                   k.yyx * cena(p + k.yyx * e).x +',
+'                   k.yxy * cena(p + k.yxy * e).x +',
+'                   k.xxx * cena(p + k.xxx * e).x);',
+'}',
+'/* Sombra suave da concha sobre a areia: marcha curta ao sol. */',
+'float sombraSol(vec3 p){',
+'  float res = 1.0, t = 0.03;',
+'  for (int i = 0; i < 20; i++){',
+'    float h = sdConcha(p + SOL_DIR * t);',
+'    res = min(res, 14.0 * h / t);',
+'    t += clamp(h, 0.02, 0.22);',
+'    if (res < 0.02 || t > 3.2) break;',
+'  }',
+'  return clamp(res, 0.0, 1.0);',
+'}',
+'/* Perturba a normal com o gradiente de um campo de altura,',
+'   para grão, crosta e bolhas sem geometria extra. */',
+'vec3 perturbar(vec3 N, vec3 P, float escala, float forca, float semente){',
+'  float e = 0.012;',
+'  float h0 = ruido3(P * escala + semente) + 0.5 * ruido3(P * escala * 2.7 + semente);',
+'  float hx = ruido3((P + vec3(e, 0.0, 0.0)) * escala + semente) + 0.5 * ruido3((P + vec3(e, 0.0, 0.0)) * escala * 2.7 + semente);',
+'  float hz = ruido3((P + vec3(0.0, 0.0, e)) * escala + semente) + 0.5 * ruido3((P + vec3(0.0, 0.0, e)) * escala * 2.7 + semente);',
+'  vec3 grad = vec3(hx - h0, 0.0, hz - h0) / e;',
+'  grad -= N * dot(N, grad);',
+'  return normalize(N - grad * forca);',
+'}',
+'',
+'/* ---------- materiais ---------- */',
+'vec3 matConcha(vec3 P, vec3 N, vec3 V, float sombra){',
+'  vec3 q = conchaLocal(P);',
+'  float u = q.x / 1.22, v = q.z / 0.90;',
+'  float r = length(vec2(u, v));',
+'  float theta = atan(q.z, q.x);',
+'  float h = alturaConcha(q, r, theta);',
+'  float interior = smoothstep(-0.012, 0.012, q.y - h);',
+'  float cosT = clamp(dot(N, V), 0.0, 1.0);',
+'',
+'  /* --- interior: nácar em camadas ---',
+'     Base marfim com bandas pastel que seguem o crescimento,',
+'     nunca arco-íris saturado: a cor forte vive só no reflexo. */',
+'  float bandas = sin(r * 22.0 + fbm2(vec2(theta * 2.2, r * 5.0)) * 2.6);',
+'  vec3 nacar = vec3(0.93, 0.90, 0.85);',
+'  nacar = mix(nacar, vec3(0.96, 0.85, 0.85), 0.30 + 0.16 * bandas);',
+'  nacar = mix(nacar, vec3(0.82, 0.92, 0.88),',
+'              0.30 * smoothstep(0.2, 0.9, sin(r * 21.0 - 1.2)));',
+'  nacar = mix(nacar, vec3(0.86, 0.84, 0.94),',
+'              0.26 * smoothstep(0.3, 1.0, sin(theta * 2.0 + r * 9.0)));',
+'  /* manchas de areia e grãos presos no fundo da taça */',
+'  float areiaPresa = smoothstep(0.62, 0.8, fbm2(P.xz * 9.0 + 4.0))',
+'                   * (1.0 - smoothstep(0.3, 0.75, r));',
+'  nacar = mix(nacar, vec3(0.55, 0.45, 0.32), areiaPresa * 0.55);',
+'  float grao = step(0.93, hash21(floor(P.xz * 160.0)));',
+'  nacar = mix(nacar, vec3(0.42, 0.34, 0.24), grao * areiaPresa * 0.8);',
+'  /* riscos finos e desgaste: rugosidade varia de verdade */',
+'  float risco = fbm2(vec2(theta * 26.0, r * 60.0));',
+'  float rugNacar = 0.10 + 0.20 * fbm3(P * 7.0) + 0.14 * smoothstep(0.6, 0.9, risco);',
+'  rugNacar = mix(rugNacar, 0.42, areiaPresa);',
+'  /* espessura do filme muda com as camadas: faixas de cor */',
+'  float espessura = 2.1 + 0.75 * bandas + 0.7 * fbm2(vec2(theta * 3.0, r * 8.0));',
+'  vec3 f0Nacar = filmeFino(cosT, espessura) * 0.62;',
+'  /* véu iridescente extra em ângulo rasante, como na foto macro */',
+'  vec3 veu = filmeFino(cosT, espessura + 1.7) * pow(1.0 - cosT, 2.2) * 0.35;',
+'',
+'  /* --- exterior: crosta áspera, incrustada, sem brilho --- */',
+'  float crosta = fbm3(P * 6.5);',
+'  float manchas = fbm3(P * 13.0 + 31.0);',
+'  vec3 fora = mix(vec3(0.32, 0.26, 0.19), vec3(0.52, 0.47, 0.38), crosta);',
+'  fora = mix(fora, vec3(0.30, 0.36, 0.26), smoothstep(0.55, 0.8, manchas) * 0.6);',
+'  fora = mix(fora, vec3(0.78, 0.76, 0.70),',
+'             smoothstep(0.68, 0.85, fbm3(P * 22.0 + 7.0)) * 0.7);',
+'  fora *= 0.72 + 0.28 * sin(r * 44.0 + 1.5 * sin(theta * 3.0));',
+'  float rugFora = 0.62 + 0.30 * manchas;',
+'',
+'  /* margem: camadas cortadas aparecem em listras finas */',
+'  float margem = smoothstep(0.90, 0.985, r);',
+'  vec3 listras = mix(vec3(0.76, 0.67, 0.58), vec3(0.50, 0.41, 0.34),',
+'                     0.5 + 0.5 * sin(q.y * 160.0 + r * 20.0));',
+'',
+'  vec3 albedo = mix(fora, nacar, interior);',
+'  albedo = mix(albedo, listras, margem * 0.65);',
+'  float rug = mix(rugFora, rugNacar, interior);',
+'  rug = mix(rug, 0.38, margem * 0.6);',
+'  vec3 f0 = mix(vec3(0.045), f0Nacar, interior);',
+'  f0 = mix(f0, vec3(0.10), margem * 0.5);',
+'',
+'  /* normal: interior quase liso, exterior com crosta em relevo */',
+'  vec3 N2 = perturbar(N, P, 26.0, mix(0.055, 0.006, interior), 3.7);',
+'  /* oclusão no fundo da taça e junto à charneira */',
+'  float ao = mix(0.82, 1.0, smoothstep(0.0, 0.85, r));',
+'  ao *= 0.88 + 0.12 * smoothstep(-0.9, -0.2, q.z);',
+'  vec3 cor = iluminar(P, N2, V, albedo, rug, f0, sombra, ao);',
+'  cor += veu * interior * (0.35 + 0.65 * sombra);',
+'  return cor;',
+'}',
+'',
+'vec3 matPoca(vec3 P, vec3 N, vec3 V, float sombra){',
+'  /* água parada: espelho do céu com ondulação mínima do vento */',
+'  vec3 N2 = perturbar(N, P + vec3(uTempo * 0.03, 0.0, 0.0), 9.0, 0.010, 8.1);',
+'  vec3 cor = iluminar(P, N2, V, vec3(0.10, 0.16, 0.17), 0.045,',
+'                      vec3(0.028), sombra, 1.0);',
+'  /* brilho do nácar atravessando a água rasa */',
+'  float cosT = clamp(dot(N2, V), 0.0, 1.0);',
+'  cor += ambiente(reflect(-V, N2)) * (0.06 + 0.26 * pow(1.0 - cosT, 2.0));',
+'  cor += filmeFino(cosT, 3.4) * 0.08 * (1.0 - cosT);',
+'  return cor;',
+'}',
+'',
+'vec3 matSimples(vec3 P, vec3 N, vec3 V, float id, float sombra){',
+'  vec3 albedo; float rug; vec3 f0 = vec3(0.04); float ao = 0.92;',
+'  if (id < 2.5){            /* seixo molhado, liso e escuro */',
+'    float m = fbm3(P * 8.0);',
+'    albedo = mix(vec3(0.16, 0.15, 0.14), vec3(0.38, 0.35, 0.31), m);',
+'    albedo = mix(albedo, vec3(0.45, 0.38, 0.30),',
+'                 smoothstep(0.6, 0.85, fbm3(P * 18.0 + 5.0)) * 0.5);',
+'    rug = 0.22 + 0.30 * m;',
+'  } else if (id < 3.5){     /* fragmento de concha partida */',
+'    float m = fbm3(P * 14.0 + 9.0);',
+'    albedo = mix(vec3(0.80, 0.70, 0.62), vec3(0.93, 0.86, 0.80), m);',
+'    albedo = mix(albedo, vec3(0.85, 0.68, 0.62),',
+'                 smoothstep(0.55, 0.8, fbm3(P * 7.0)) * 0.55);',
+'    rug = 0.30 + 0.25 * m;',
+'    f0 = vec3(0.09, 0.08, 0.085);',
+'  } else {                  /* alga: verde quase preto, lustrosa */',
+'    float m = fbm3(P * 11.0 + 2.0);',
+'    albedo = mix(vec3(0.05, 0.10, 0.05), vec3(0.14, 0.22, 0.10), m);',
+'    rug = 0.28 + 0.22 * m;',
+'  }',
+'  vec3 N2 = perturbar(N, P, 30.0, 0.03, id * 1.7);',
+'  return iluminar(P, N2, V, albedo, rug, f0, sombra, ao);',
+'}',
+'',
+'/* ---------- areia, filme de água e espuma ---------- */',
+'/* A linha da espuma avança e recua: ciclo lento de maré, com',
+'   dedos de ruído para a borda nunca ser uma régua. */',
+'float linhaEspuma(vec2 xz){',
+'  float ciclo = 0.5 + 0.5 * sin(uTempo * 0.42 - 1.1);',
+'  float avanco = -2.05 + 1.85 * pow(ciclo, 1.35);',
+'  float dedos = (fbm2(xz * vec2(0.85, 0.35) + vec2(0.0, uTempo * 0.05)) - 0.5) * 1.15;',
+'  return avanco + dedos;',
+'}',
+'vec3 matAreia(vec3 P, vec3 V, float sombra){',
+'  float dist = length(P.xz);',
+'  /* grão: cada célula é um grão com tom próprio */',
+'  vec2 celula = floor(P.xz * 95.0);',
+'  float g1 = hash21(celula);',
+'  float g2 = hash21(celula + 47.0);',
+'  vec3 graoCor = mix(vec3(0.47, 0.38, 0.26), vec3(0.68, 0.58, 0.43), g1);',
+'  graoCor = mix(graoCor, vec3(0.28, 0.23, 0.18), step(0.94, g2) * 0.7);',
+'  graoCor = mix(graoCor, vec3(0.85, 0.82, 0.76), step(g2, 0.04) * 0.6);',
+'  /* manchas grandes: areia mais escura onde a água já passou */',
+'  float mancha = fbm2(P.xz * 0.55 + 3.0);',
+'  vec3 albedo = graoCor * (0.78 + 0.38 * mancha);',
+'  /* ondulações de maré (ripples) atravessadas */',
+'  float ripple = sin(P.z * 9.0 + fbm2(P.xz * 1.4) * 7.0 + P.x * 1.2);',
+'  albedo *= 0.95 + 0.05 * ripple;',
+'',
+'  float borda = linhaEspuma(P.xz);',
+'  float molhado = 1.0 - smoothstep(borda + 0.1, borda + 1.5, P.z);',
+'  molhado = max(molhado, (1.0 - smoothstep(0.6, 2.6, dist)) * 0.55);',
+'  /* areia molhada escurece e satura: é o contraste da foto */',
+'  albedo *= mix(1.0, 0.46, molhado);',
+'  albedo = mix(albedo, albedo * vec3(0.92, 0.85, 0.78), molhado);',
+'',
+'  vec3 N = vec3(0.0, 1.0, 0.0);',
+'  N.xz += vec2(ripple * 0.045, cos(P.z * 9.0 + P.x * 1.2) * 0.06)',
+'        * (1.0 - molhado * 0.6);',
+'  N = perturbar(normalize(N), P, 48.0, 0.012 * (1.0 - molhado * 0.7), 1.3);',
+'',
+'  float rug = mix(0.78, 0.16, molhado);',
+'  rug += 0.10 * fbm2(P.xz * 6.0);',
+'  /* sombra de contato dura sob a concha e os seixos */',
+'  float elipse = length(vec2(P.x / 1.38, P.z / 1.05));',
+'  float contato = mix(0.38, 1.0, smoothstep(0.82, 1.28, elipse));',
+'  float ao = contato * (0.86 + 0.14 * ripple);',
+'  vec3 cor = iluminar(P, N, V, albedo, rug, vec3(0.035), sombra, ao);',
+'',
+'  /* cintilação de grãos de quartzo ao sol */',
+'  vec3 R = reflect(-V, N);',
+'  float cintila = step(0.985, g2) * pow(clamp(dot(R, SOL_DIR), 0.0, 1.0), 24.0);',
+'  cor += SOL_COR * cintila * 0.55 * sombra;',
+'',
+'  /* lâmina de água atrás da espuma: espelho raso sobre a areia */',
+'  float lamina = 1.0 - smoothstep(borda - 0.55, borda + 0.12, P.z);',
+'  if (lamina > 0.003){',
+'    vec3 Nw = perturbar(vec3(0.0, 1.0, 0.0),',
+'                        P + vec3(0.0, 0.0, -uTempo * 0.14), 3.4, 0.016, 6.4);',
+'    vec3 agua = iluminar(P, Nw, V, vec3(0.03, 0.09, 0.11), 0.06,',
+'                         vec3(0.028), sombra, 1.0);',
+'    /* fundo de areia aparecendo através da água rasa */',
+'    agua += albedo * vec3(0.30, 0.38, 0.36) * 0.42;',
+'    cor = mix(cor, agua, lamina * 0.88);',
+'  }',
+'',
+'  /* espuma rendada: rede de bolhas na borda e atrás dela */',
+'  float faixa = 1.0 - smoothstep(borda - 0.05, borda + 0.55, P.z);',
+'  if (faixa > 0.003){',
+'    vec2 fp = P.xz * 7.5 + vec2(0.0, uTempo * 0.55);',
+'    float rede = fbm2(fp);',
+'    float bolhas = fbm2(P.xz * 15.0 - vec2(0.0, uTempo * 0.9));',
+'    float renda = smoothstep(0.44, 0.68, rede + 0.20 * bolhas);',
+'    /* a franja da frente é quase só renda; atrás, manto cheio */',
+'    float manto = 1.0 - smoothstep(borda - 1.1, borda - 0.15, P.z);',
+'    float cobertura = faixa * clamp(renda * 0.90 + manto * 0.26, 0.0, 1.0);',
+'    /* linhas de espuma velha mais ao largo */',
+'    float linhas = smoothstep(0.75, 0.95,',
+'      sin(P.z * 1.9 + uTempo * 0.5 + fbm2(P.xz * 0.8) * 3.0))',
+'      * (1.0 - smoothstep(-6.0, -2.5, P.z));',
+'    cobertura = max(cobertura, linhas * 0.55 * renda);',
+'    cobertura *= mix(1.0, 0.45, smoothstep(3.0, 9.0, dist));',
+'    vec3 Nf = perturbar(vec3(0.0, 1.0, 0.0), P, 22.0, 0.030, 4.9);',
+'    vec3 espumaCor = iluminar(P, Nf, V,',
+'      mix(vec3(0.74, 0.80, 0.83), vec3(0.92, 0.94, 0.94), mix(bolhas, 0.5, smoothstep(2.5, 8.0, dist))),',
+'      0.42, vec3(0.03), sombra, 0.96);',
+'    cor = mix(cor, espumaCor, cobertura);',
+'  }',
+'',
+'  /* ao longe a praia vira mar: funde com a água funda */',
+'  float mar = 1.0 - smoothstep(-13.0, -5.5, P.z);',
+'  if (mar > 0.003){',
+'    vec3 Nm = perturbar(vec3(0.0, 1.0, 0.0),',
+'                        P + vec3(uTempo * 0.05, 0.0, -uTempo * 0.10),',
+'                        1.6, 0.09, 9.2);',
+'    vec3 marCor = iluminar(P, Nm, V, vec3(0.015, 0.09, 0.13), 0.10,',
+'                           vec3(0.028), 1.0, 1.0);',
+'    cor = mix(cor, marCor, mar);',
+'  }',
+'  return cor;',
+'}',
+'',
+'/* ---------- câmera e marcha ---------- */',
+'vec3 aces(vec3 x){',
+'  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),',
+'               0.0, 1.0);',
+'}',
+'void main(){',
+'  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;',
+'  vec3 alvo = vec3(0.0, 0.22, 0.0);',
+'  float ce = cos(uElevacao), se = sin(uElevacao);',
+'  vec3 olho = alvo + uRaio * vec3(ce * sin(uAzimute), se, ce * cos(uAzimute));',
+'  vec3 frente = normalize(alvo - olho);',
+'  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));',
+'  vec3 cima = cross(direita, frente);',
+'  vec3 dir = normalize(frente * 1.55 + uv.x * direita + uv.y * cima);',
+'  vec3 V = -dir;',
+'',
+'  /* marcha SDF até os objetos; o plano da areia entra como',
+'     candidato analítico para a espuma ter onde pousar */',
+'  float t = 0.05;',
+'  float id = 0.0;',
+'  float tAreia = (dir.y < -0.0001) ? -olho.y / dir.y : 1e5;',
+'  bool bateu = false;',
+'  for (int i = 0; i < 84; i++){',
+'    vec3 P = olho + dir * t;',
+'    vec2 hit = cena(P);',
+'    if (hit.x < 0.0012 * t){ id = hit.y; bateu = true; break; }',
+'    t += hit.x * 0.62;',
+'    if (t > tAreia || t > 40.0) break;',
+'  }',
+'',
+'  vec3 cor;',
+'  if (bateu && t < tAreia){',
+'    vec3 P = olho + dir * t;',
+'    vec3 N = normalCena(P);',
+'    float sombra = 0.35 + 0.65 * sombraSol(P + N * 0.02);',
+'    if (id < 1.5)      cor = matConcha(P, N, V, sombra);',
+'    else if (id > 3.5 && id < 4.5) cor = matPoca(P, N, V, sombra);',
+'    else               cor = matSimples(P, N, V, id, sombra);',
+'    /* névoa de maresia só ao longe, sem lavar o primeiro plano */',
+'    cor = mix(cor, vec3(0.38, 0.54, 0.70), smoothstep(9.0, 26.0, t) * 0.30);',
+'  } else if (tAreia < 60.0){',
+'    vec3 P = olho + dir * tAreia;',
+'    float sombra = (length(P.xz) < 3.4) ? sombraSol(P + vec3(0.0, 0.02, 0.0)) : 1.0;',
+'    cor = matAreia(P, V, sombra);',
+'    cor = mix(cor, vec3(0.38, 0.54, 0.70), smoothstep(10.0, 34.0, tAreia) * 0.40);',
+'  } else {',
+'    cor = ambiente(dir);',
+'  }',
+'',
+'  cor = aces(cor * uExposicao);',
+'  cor = pow(cor, vec3(1.0 / 2.2));',
+'  /* vinheta fotográfica e grão de sensor discreto */',
+'  float vin = 1.0 - 0.30 * dot(uv * vec2(0.62, 0.85), uv * vec2(0.62, 0.85));',
+'  cor *= clamp(vin, 0.55, 1.0);',
+'  cor += (hash21(gl_FragCoord.xy + fract(uTempo) * 91.0) - 0.5) * 0.012;',
+'  gl_FragColor = vec4(cor, 1.0);',
+'}'
+].join('\n');
+
+function compilar(tipo, fonte) {
+  var sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+var prog = gl.createProgram();
+gl.attachShader(prog, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  throw new Error(gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+
+var buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER,
+  new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+var aPos = gl.getAttribLocation(prog, 'aPos');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+var U = {};
+['uRes', 'uTempo', 'uAzimute', 'uElevacao', 'uRaio', 'uExposicao']
+  .forEach(function (nome) { U[nome] = gl.getUniformLocation(prog, nome); });
+
+/* Estado: órbita lenta, maré própria, respeitando o reduced-motion. */
+var reduzido = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+var azimute = 0.55, elevacao = 0.44, raio = 3.55;
+var azAlvo = azimute, elAlvo = elevacao, raioAlvo = raio;
+var orbitando = !reduzido;
+var mareRapida = false;
+var tempoMare = reduzido ? 6.4 : 0.0;   /* quadro bom se estiver parado */
+var exposicao = 1.12;
+var arrastando = false, ultimoX = 0, ultimoY = 0;
+var ultimoInstante = performance.now();
+var visivel = true;
+
+function redimensionar() {
+  var dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+  var w = Math.floor(canvas.clientWidth * dpr);
+  var h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w; canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener('resize', redimensionar);
+
+canvas.addEventListener('pointerdown', function (e) {
+  arrastando = true; ultimoX = e.clientX; ultimoY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', function (e) {
+  if (!arrastando) return;
+  azAlvo -= (e.clientX - ultimoX) * 0.0055;
+  elAlvo += (e.clientY - ultimoY) * 0.0042;
+  elAlvo = Math.max(0.14, Math.min(1.18, elAlvo));
+  ultimoX = e.clientX; ultimoY = e.clientY;
+});
+function soltar() { arrastando = false; }
+canvas.addEventListener('pointerup', soltar);
+canvas.addEventListener('pointercancel', soltar);
+canvas.addEventListener('wheel', function (e) {
+  e.preventDefault();
+  raioAlvo *= (e.deltaY > 0) ? 1.09 : 0.92;
+  raioAlvo = Math.max(2.4, Math.min(7.5, raioAlvo));
+}, { passive: false });
+
+var btnPausa = document.getElementById('btnPausa');
+btnPausa.textContent = orbitando ? 'Pausar órbita' : 'Retomar órbita';
+btnPausa.addEventListener('click', function () {
+  orbitando = !orbitando;
+  btnPausa.textContent = orbitando ? 'Pausar órbita' : 'Retomar órbita';
+});
+var btnMare = document.getElementById('btnMare');
+btnMare.addEventListener('click', function () {
+  mareRapida = !mareRapida;
+  btnMare.textContent = mareRapida ? 'Maré normal' : 'Maré apressada';
+});
+document.getElementById('exp').addEventListener('input', function (e) {
+  exposicao = Number(e.target.value) / 100;
+});
+document.addEventListener('visibilitychange', function () {
+  visivel = !document.hidden;
+  ultimoInstante = performance.now();
+});
+
+function quadro(agora) {
+  requestAnimationFrame(quadro);
+  var dt = Math.min((agora - ultimoInstante) / 1000, 0.05);
+  ultimoInstante = agora;
+  if (!visivel) return;
+  if (!reduzido) tempoMare += dt * (mareRapida ? 2.6 : 1.0);
+  if (orbitando && !arrastando) azAlvo += dt * 0.055;
+  /* suavização: a câmera desliza, nunca salta */
+  var k = 1 - Math.exp(-dt * 7.0);
+  azimute += (azAlvo - azimute) * k;
+  elevacao += (elAlvo - elevacao) * k;
+  raio += (raioAlvo - raio) * k;
+  redimensionar();
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uTempo, tempoMare);
+  gl.uniform1f(U.uAzimute, azimute);
+  gl.uniform1f(U.uElevacao, elevacao);
+  gl.uniform1f(U.uRaio, raio);
+  gl.uniform1f(U.uExposicao, exposicao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+redimensionar();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

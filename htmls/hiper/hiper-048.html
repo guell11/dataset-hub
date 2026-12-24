@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caverna de cristal — transmissão de verdade</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #05070a; overflow: hidden; }
+  body { font-family: Georgia, "Times New Roman", serif; color: #e8e2d4; }
+  #cena { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  #cena:active { cursor: grabbing; }
+  #painel {
+    position: fixed; left: 18px; bottom: 18px; max-width: 300px;
+    background: #0d0f12; border: 1px solid #2b2f36; border-radius: 6px;
+    padding: 14px 16px 12px; box-shadow: 0 10px 32px rgba(0,0,0,.55);
+  }
+  #painel h1 { margin: 0 0 4px; font-size: 19px; font-weight: normal; letter-spacing: .02em; }
+  #painel p { margin: 0 0 10px; font-size: 12.5px; line-height: 1.45; color: #b9b2a2; }
+  #painel label { display: block; font-size: 12px; color: #cfc8b8; margin-bottom: 4px; }
+  #painel input[type="range"] { width: 100%; accent-color: #d9a441; margin: 0 0 10px; }
+  #pausa {
+    background: #1a1e24; color: #e8e2d4; border: 1px solid #3a404a; border-radius: 4px;
+    padding: 6px 14px; font-family: inherit; font-size: 12.5px; cursor: pointer;
+  }
+  #pausa:hover { background: #232932; }
+  #dica { font-size: 11.5px; color: #8d8778; margin-top: 9px; }
+  #erro {
+    position: fixed; inset: 0; display: none; place-items: center; padding: 24px;
+    background: #0d0f12; color: #e8e2d4; text-align: center; font-size: 15px; line-height: 1.6;
+  }
+  @media (max-width: 560px) {
+    #painel { left: 10px; right: 10px; bottom: 10px; max-width: none; padding: 10px 12px; }
+    #painel h1 { font-size: 16px; }
+    #painel p { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="cena" aria-label="Caverna escura com cristais grandes de ametista e água-marinha, feixe de luz pela fenda do teto e lago subterrâneo refletindo a cena"></canvas>
+<section id="painel">
+  <h1>Caverna de cristal</h1>
+  <p>Ametista e água-marinha com refração de verdade: a luz entra, atravessa a pedra absorvendo cor pelo caminho e sai do outro lado. Basalto molhado, feixe com poeira e lago espelhado.</p>
+  <label for="feixe">Força do feixe</label>
+  <input id="feixe" type="range" min="25" max="170" value="100">
+  <button id="pausa" type="button">Pausar</button>
+  <div id="dica">Arrasta pra olhar em volta · roda aproxima · duplo clique volta</div>
+</section>
+<div id="erro">Este aparelho não abriu WebGL, então a caverna não acende aqui.<br>Tenta num navegador com aceleração gráfica ligada.</div>
+
+<script>
+"use strict";
+/* Caverna de cristal em WebGL puro, sem nada externo.
+   O cristal NÃO é cor saturada com brilho por cima: o raio refrata na
+   entrada (IOR 1.54, quartzo), marcha por dentro do prisma medindo o
+   caminho, integra absorção Beer-Lambert por canal com zonação e
+   inclusões amostradas ao longo do trajeto, refrata na saída (com
+   reflexão interna total quando o ângulo manda) e só então procura o
+   que está atrás da pedra. Reflexo e brilho direto usam GGX + Smith +
+   Fresnel de Schlick com F0 derivado do IOR. Sem bloom: o contraste
+   vem do ACES e da rocha quase preta. */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false }) ||
+           canvas.getContext("experimental-webgl");
+if (!gl) {
+  document.getElementById("erro").style.display = "grid";
+  document.getElementById("painel").style.display = "none";
+  throw new Error("sem WebGL");
+}
+
+const VERT = `
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() { vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const FRAG = `
+precision highp float;
+varying vec2 vUv;
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec3  uCamPos;
+uniform vec3  uCamRight;
+uniform vec3  uCamUp;
+uniform vec3  uCamFwd;
+uniform float uBeam;        /* força do feixe, slider 0.25..1.70 */
+
+/* ---------- constantes físicas ---------- */
+const float IOR = 1.54;                       /* quartzo: ametista e água-marinha */
+const float F0_CRYSTAL = 0.0452;              /* ((1.54-1)/(1.54+1))^2 */
+const vec3  BEAM_ORIGIN = vec3(1.9, 4.05, -1.8);   /* fenda no teto */
+const vec3  BEAM_DIR = vec3(-0.269, -0.962, -0.048); /* já normalizado */
+const vec3  SUN_COLOR = vec3(1.0, 0.86, 0.66);
+const float LAKE_Y = -1.68;
+
+/* ---------- ruído ---------- */
+float hash1(vec3 p) {
+  p = fract(p * 0.3183099 + vec3(0.1, 0.17, 0.13));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float noise3(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash1(i),                 hash1(i + vec3(1,0,0)), f.x),
+                 mix(hash1(i + vec3(0,1,0)),   hash1(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash1(i + vec3(0,0,1)),   hash1(i + vec3(1,0,1)), f.x),
+                 mix(hash1(i + vec3(0,1,1)),   hash1(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 4; i++) { s += a * noise3(p); p = p * 2.03 + 11.7; a *= 0.5; }
+  return s;
+}
+
+/* ---------- cristais: poucos e grandes ---------- */
+/* fam: 0 ametista, 1 água-marinha, 2 quartzo fumê */
+void crystalDef(float id, out vec3 base, out vec3 axis, out float len,
+                out float rad, out float fam) {
+  if (id < 0.5)      { base = vec3(-2.55, -1.95, -2.30); axis = normalize(vec3( 0.26, 1.0,  0.10)); len = 3.55; rad = 0.63; fam = 0.0; }
+  else if (id < 1.5) { base = vec3(-3.45, -1.95, -1.15); axis = normalize(vec3( 0.10, 1.0, -0.06)); len = 2.55; rad = 0.47; fam = 0.0; }
+  else if (id < 2.5) { base = vec3(-1.65, -1.95, -3.25); axis = normalize(vec3( 0.44, 1.0,  0.24)); len = 2.30; rad = 0.41; fam = 0.0; }
+  else if (id < 3.5) { base = vec3( 1.50, -1.95, -2.60); axis = normalize(vec3(-0.17, 1.0,  0.07)); len = 3.75; rad = 0.59; fam = 1.0; }
+  else if (id < 4.5) { base = vec3( 2.70, -1.95, -1.45); axis = normalize(vec3(-0.34, 1.0, -0.10)); len = 2.65; rad = 0.45; fam = 1.0; }
+  else if (id < 5.5) { base = vec3( 0.80, -1.95, -3.45); axis = normalize(vec3( 0.04, 1.0,  0.29)); len = 2.35; rad = 0.43; fam = 1.0; }
+  else               { base = vec3(-0.95, -1.95, -0.55); axis = normalize(vec3( 0.52, 1.0,  0.34)); len = 1.55; rad = 0.35; fam = 2.0; }
+}
+/* coordenadas locais: y ao longo do eixo (0 na base, len na ponta) */
+vec3 crystalLocal(float id, vec3 p, out float len, out float rad, out float fam) {
+  vec3 base, axis;
+  crystalDef(id, base, axis, len, rad, fam);
+  vec3 tang = normalize(cross(axis, vec3(0.0, 0.0, 1.0)));
+  vec3 bitan = cross(axis, tang);
+  vec3 q = p - base;
+  return vec3(dot(q, tang), dot(q, axis), dot(q, bitan));
+}
+/* prisma hexagonal de aresta viva: sem smooth-min, a faceta é plana
+   e a quina entre facetas é uma linha, como cristal de verdade.
+   Fuste afunila 16% e a ponta fecha nos últimos 26% do comprimento. */
+float crystalSDF(float id, vec3 p) {
+  float len, rad, fam;
+  vec3 lp = crystalLocal(id, p, len, rad, fam);
+  float t = clamp(lp.y / len, 0.0, 1.0);
+  float rEff = rad * (1.0 - 0.16 * t);
+  rEff *= 1.0 - 0.84 * smoothstep(0.74, 1.0, t);
+  vec2 q = abs(lp.xz);
+  float hex = max(dot(q, vec2(0.8660254, 0.5)), q.x) - rEff;
+  float ends = max(-lp.y, lp.y - len);
+  return max(hex, ends) * 0.92;   /* aproximação segura p/ marcha */
+}
+vec3 crystalNormal(float id, vec3 p) {
+  /* gradiente tetraédrico: 4 avaliações, faceta plana continua plana */
+  float e = 0.0016;
+  vec3 k1 = vec3(1.0, -1.0, -1.0), k2 = vec3(-1.0, -1.0, 1.0);
+  vec3 k3 = vec3(-1.0, 1.0, -1.0), k4 = vec3(1.0, 1.0, 1.0);
+  return normalize(k1 * crystalSDF(id, p + k1 * e) +
+                   k2 * crystalSDF(id, p + k2 * e) +
+                   k3 * crystalSDF(id, p + k3 * e) +
+                   k4 * crystalSDF(id, p + k4 * e));
+}
+/* coeficiente de absorção por canal (1/metro de caminho interno).
+   Ametista come o verde; água-marinha come o vermelho; fumê come tudo
+   por igual. É isto, integrado no caminho, que tinge a pedra. */
+vec3 sigmaOf(float fam) {
+  if (fam < 0.5) return vec3(0.42, 1.55, 0.62);
+  if (fam < 1.5) return vec3(1.30, 0.36, 0.30);
+  return vec3(0.62, 0.66, 0.70);
+}
+
+/* ---------- rocha ---------- */
+float rockCone(vec3 p, vec3 a, vec3 b, float ra, float rb) {
+  vec3 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h) - mix(ra, rb, h);
+}
+/* cena: vec4(distância, material, id cristal, família)
+   material 0 rocha, 1 cristal, 2 lago */
+vec4 scene(vec3 p) {
+  vec4 best = vec4(1e5, 0.0, -1.0, 0.0);
+  /* casca da caverna: elipsoide invertido deslocado por ruído */
+  vec3 c = vec3(0.0, 0.35, -1.6);
+  vec3 q = (p - c) / vec3(8.4, 4.8, 7.2);
+  float shell = (1.0 - length(q)) * 3.4;
+  /* longe da parede, limite inferior barato basta pra marcha */
+  if (shell < 0.95)
+    shell += (fbm(p * 0.55) - 0.5) * 1.15 + (noise3(p * 2.6) - 0.5) * 0.22;
+  else shell -= 0.75;
+  /* fenda: subtrai esfera no ponto de onde o feixe nasce */
+  shell = max(shell, -(length(p - BEAM_ORIGIN) - 0.92));
+  best.x = shell;
+  /* chão de basalto, achatado onde o lago assenta */
+  float lakeMask = 1.0 - smoothstep(0.75, 1.05,
+      length(vec2(p.x / 3.5, (p.z + 1.15) / 2.3)));
+  float floorD = p.y + 1.78;
+  if (floorD < 0.85)
+    floorD -= (fbm(p * 0.8) - 0.5) * 0.55 * (1.0 - lakeMask)
+            + (noise3(p * 3.1) - 0.5) * 0.10 * (1.0 - lakeMask);
+  else floorD -= 0.36;
+  if (floorD < best.x) best = vec4(floorD, 0.0, -1.0, 0.0);
+  /* lago: disco elíptico fino em LAKE_Y */
+  float ell = length(vec2(p.x / 3.5, (p.z + 1.15) / 2.3)) - 1.0;
+  float lakeD = max(p.y - LAKE_Y, ell * 2.0);
+  lakeD = max(lakeD, LAKE_Y - 0.05 - p.y);
+  if (lakeD < best.x) best = vec4(lakeD, 2.0, -1.0, 0.0);
+  /* estalactites grossas longe do centro */
+  float st = rockCone(p, vec3(-4.4, 3.6, -3.4), vec3(-4.1, 0.9, -3.2), 0.85, 0.16);
+  st = min(st, rockCone(p, vec3(4.6, 3.8, -3.8), vec3(4.3, 1.3, -3.6), 0.95, 0.20));
+  st = min(st, rockCone(p, vec3(-3.6, 3.9, 0.6),  vec3(-3.4, 1.8, 0.7),  0.70, 0.14));
+  st = min(st, rockCone(p, vec3(3.9, 4.0, 0.9),   vec3(3.7, 2.1, 1.0),   0.65, 0.13));
+  if (st < 0.45) st += (noise3(p * 2.2) - 0.5) * 0.16; else st -= 0.09;
+  if (st < best.x) best = vec4(st, 0.0, -1.0, 0.0);
+  /* cristais com esfera envolvente barata antes do SDF exato */
+  for (int i = 0; i < 7; i++) {
+    float id = float(i);
+    vec3 base, axis; float len, rad, fam;
+    crystalDef(id, base, axis, len, rad, fam);
+    vec3 center = base + axis * (len * 0.5);
+    float bound = length(p - center) - (len * 0.5 + rad);
+    if (bound > best.x) continue;
+    float d = crystalSDF(id, p);
+    if (d < best.x) best = vec4(d, 1.0, id, fam);
+  }
+  return best;
+}
+vec3 sceneNormal(vec3 p) {
+  float e = 0.0022;
+  vec3 k1 = vec3(1.0, -1.0, -1.0), k2 = vec3(-1.0, -1.0, 1.0);
+  vec3 k3 = vec3(-1.0, 1.0, -1.0), k4 = vec3(1.0, 1.0, 1.0);
+  return normalize(k1 * scene(p + k1 * e).x + k2 * scene(p + k2 * e).x +
+                   k3 * scene(p + k3 * e).x + k4 * scene(p + k4 * e).x);
+}
+/* marcha: devolve vec4(t, material, id, família); t<0 = escapou */
+vec4 trace(vec3 ro, vec3 rd, float maxDist, int steps) {
+  float t = 0.02;
+  for (int i = 0; i < 80; i++) {
+    if (i >= steps) break;
+    vec3 p = ro + rd * t;
+    vec4 s = scene(p);
+    if (s.x < 0.0012 + 0.0009 * t) return vec4(t, s.y, s.z, s.w);
+    t += max(s.x * 0.82, 0.008);
+    if (t > maxDist) break;
+  }
+  return vec4(-1.0, 0.0, -1.0, 0.0);
+}
+
+/* ---------- PBR de verdade: GGX + Smith + Schlick ---------- */
+float D_GGX(float ndh, float rough) {
+  float a = rough * rough;
+  float a2 = a * a;
+  float d = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (3.14159265 * d * d);
+}
+float G_Smith(float ndv, float ndl, float rough) {
+  float k = rough * rough * 0.5;
+  float gv = ndv / (ndv * (1.0 - k) + k);
+  float gl = ndl / (ndl * (1.0 - k) + k);
+  return gv * gl;
+}
+vec3 F_Schlick(vec3 f0, float cosT) {
+  return f0 + (1.0 - f0) * pow(1.0 - cosT, 5.0);
+}
+/* especular direto completo, sem atalho de pow */
+vec3 ggxDirect(vec3 n, vec3 v, vec3 l, vec3 f0, float rough, vec3 lightCol) {
+  vec3 h = normalize(v + l);
+  float ndv = max(dot(n, v), 0.0);
+  float ndl = max(dot(n, l), 0.0);
+  float ndh = max(dot(n, h), 0.0);
+  float vdh = max(dot(v, h), 0.0);
+  vec3 F = F_Schlick(f0, vdh);
+  float spec = D_GGX(ndh, rough) * G_Smith(ndv, ndl, rough) /
+               max(4.0 * ndv * ndl, 0.001);
+  return spec * F * ndl * lightCol;
+}
+
+/* ---------- ambiente procedural com borda ----------
+   Cartão brilhante da fenda (retângulo de aresta definida, que borra
+   e perde força com o roughness), cartão frio à esquerda e rebote
+   quente do chão. É isto que o reflexo mostra: desenho, não degradê. */
+vec3 envColor(vec3 dir, float rough) {
+  vec3 col = mix(vec3(0.012, 0.016, 0.026), vec3(0.05, 0.07, 0.10),
+                 clamp(dir.y * 0.5 + 0.5, 0.0, 1.0));
+  vec3 fissureDir = normalize(BEAM_ORIGIN - vec3(0.0, -0.2, -1.4));
+  vec3 t1 = normalize(cross(fissureDir, vec3(0.0, 1.0, 0.0)));
+  vec3 t2 = cross(fissureDir, t1);
+  vec2 uv = vec2(dot(dir, t1), dot(dir, t2)) / max(dot(dir, fissureDir), 0.05);
+  vec2 halfSize = vec2(0.16, 0.30) + rough * vec2(0.55, 0.70);
+  vec2 edge = 1.0 - smoothstep(halfSize * 0.55, halfSize, abs(uv));
+  float card = edge.x * edge.y * step(0.0, dot(dir, fissureDir));
+  col += SUN_COLOR * card * (7.0 / (1.0 + rough * 9.0)) * uBeam;
+  vec3 coolDir = normalize(vec3(-0.75, 0.30, -0.35));
+  float cool = pow(max(dot(dir, coolDir), 0.0), mix(90.0, 6.0, rough));
+  col += vec3(0.35, 0.50, 0.75) * cool * 0.55;
+  col += vec3(0.10, 0.07, 0.04) * pow(clamp(-dir.y, 0.0, 1.0), 2.0);
+  return col;
+}
+
+/* ---------- feixe: cone, sombra tingida, contato ---------- */
+float beamSpot(vec3 p) {
+  vec3 rel = p - BEAM_ORIGIN;
+  float along = dot(rel, BEAM_DIR);
+  if (along < 0.0) return 0.0;
+  float distAxis = length(rel - BEAM_DIR * along);
+  float radius = 0.55 + along * 0.21;
+  float cone = 1.0 - smoothstep(radius * 0.55, radius, distAxis);
+  return cone * exp(-along * 0.045);
+}
+/* sombra marchada até à fenda: rocha bloqueia, cristal atenua tingido
+   (a luz que atravessa a pedra chega colorida ao chão, não some) */
+vec3 shadowTransmittance(vec3 p) {
+  vec3 l = -BEAM_DIR;
+  vec3 trans = vec3(1.0);
+  float t = 0.05, penumbra = 1.0;
+  for (int i = 0; i < 24; i++) {
+    vec4 s = scene(p + l * t);
+    if (s.x < 0.004) {
+      if (s.y > 0.5 && s.y < 1.5) {
+        trans *= exp(-sigmaOf(s.w) * 0.85);   /* travessia típica */
+        t += 0.85;                              /* salta o cristal */
+        continue;
+      }
+      return vec3(0.035);
+    }
+    penumbra = min(penumbra, 14.0 * s.x / t);
+    t += max(s.x * 0.85, 0.03);
+    if (t > 8.5) break;
+  }
+  return trans * clamp(penumbra, 0.06, 1.0);
+}
+float ambientOcclusion(vec3 p, vec3 n) {
+  float occ = 0.0, scale = 1.0;
+  for (int i = 1; i <= 4; i++) {
+    float h = 0.06 * float(i);
+    occ += (h - scene(p + n * h).x) * scale;
+    scale *= 0.72;
+  }
+  return clamp(1.0 - occ * 1.6, 0.0, 1.0);
+}
+/* sombra de contato dura colada à base de cada cristal */
+float contactShadow(vec3 p) {
+  float dark = 1.0;
+  for (int i = 0; i < 7; i++) {
+    vec3 base, axis; float len, rad, fam;
+    crystalDef(float(i), base, axis, len, rad, fam);
+    vec2 d = (p.xz - base.xz) / (rad * 2.1);
+    dark *= 1.0 - 0.62 * exp(-dot(d, d)) *
+            (1.0 - smoothstep(0.4, 1.6, p.y + 1.78));
+  }
+  return dark;
+}
+vec3 beamLightAt(vec3 p) {
+  return SUN_COLOR * (3.4 * uBeam) * beamSpot(p);
+}
+/* preenchimento frio fraco vindo da esquerda: sem ele a ametista,
+   fora do feixe, morreria preta em vez de roxa escura */
+const vec3 FILL_DIR = vec3(-0.62, 0.55, 0.45);
+vec3 fillLight() { return vec3(0.30, 0.42, 0.68) * 0.55; }
+
+/* ---------- materiais ---------- */
+/* roughness por faceta: cada face tem o seu polimento, estrias ao
+   longo do eixo riscam a face, lascas perto da base rugosizam */
+float crystalRoughness(float id, vec3 p, vec3 n) {
+  float len, rad, fam;
+  vec3 lp = crystalLocal(id, p, len, rad, fam);
+  float facet = hash1(floor(n * 7.0) + id * 13.1);
+  float rough = 0.045 + facet * 0.11;
+  float ang = atan(lp.z, lp.x);
+  rough += 0.045 * (0.5 + 0.5 * sin(ang * 42.0 + lp.y * 3.0)); /* estrias */
+  float chip = smoothstep(0.62, 0.85, noise3(p * 6.5 + id * 7.0));
+  rough += chip * 0.30;
+  float baseWear = 1.0 - smoothstep(0.0, 0.55, lp.y / len);
+  rough += baseWear * 0.22;                     /* base leitosa e gasta */
+  return clamp(rough, 0.04, 0.52);
+}
+vec3 perturbNormal(vec3 n, vec3 p, float amp, float scale) {
+  vec3 g = vec3(noise3(p * scale + 3.1), noise3(p * scale + 7.7),
+                noise3(p * scale + 13.3)) - 0.5;
+  return normalize(n + (g - n * dot(g, n)) * amp);
+}
+vec3 rockShade(vec3 p, vec3 n, vec3 rd, bool full) {
+  float strata = fbm(p * vec3(0.7, 2.4, 0.7));
+  float grain = noise3(p * 14.0);
+  vec3 albedo = mix(vec3(0.028, 0.030, 0.036), vec3(0.075, 0.072, 0.068), strata);
+  albedo *= 0.75 + grain * 0.6;
+  float moss = smoothstep(0.58, 0.78, fbm(p * 1.4 + 31.0)) *
+               (1.0 - smoothstep(-1.2, 0.2, p.y));
+  albedo = mix(albedo, vec3(0.030, 0.055, 0.032), moss * 0.7);
+  /* grão mineral que cintila só em ângulo estreito */
+  float sparkle = step(0.997, hash1(floor(p * 90.0)));
+  float wet = 1.0 - smoothstep(-1.85, -0.55, p.y);
+  float rough = mix(0.92, 0.30, wet) + (grain - 0.5) * 0.18;
+  rough = clamp(rough, 0.16, 0.97);
+  vec3 nn = perturbNormal(n, p, mix(0.55, 0.18, wet), 5.5);
+  vec3 v = -rd;
+  vec3 l = -BEAM_DIR;
+  vec3 light = beamLightAt(p);
+  vec3 shadow = full ? shadowTransmittance(p + nn * 0.03) : vec3(0.55);
+  float ao = full ? ambientOcclusion(p, nn) : 0.8;
+  float contact = contactShadow(p);
+  vec3 col = albedo * (vec3(0.10, 0.13, 0.19) * ao);          /* ambiente frio */
+  col += albedo * light * shadow * max(dot(nn, l), 0.0) / 3.14159265;
+  col += albedo * fillLight() * max(dot(nn, normalize(FILL_DIR)), 0.0) * ao / 3.14159265;
+  col += ggxDirect(nn, v, l, vec3(0.04), rough, light * shadow);
+  vec3 F = F_Schlick(vec3(0.04), max(dot(nn, v), 0.0));
+  col += envColor(reflect(rd, nn), rough) * F * wet * ao;
+  col += sparkle * light * shadow * pow(max(dot(reflect(-l, nn), v), 0.0), 60.0) * 0.6;
+  return col * contact;
+}
+vec3 lakeNormal(vec3 p) {
+  float t = uTime * 0.55;
+  vec2 g = vec2(
+    sin(p.x * 3.1 + t * 1.3) + sin((p.x + p.z) * 5.3 - t),
+    sin(p.z * 2.7 - t * 1.1) + sin((p.x - p.z) * 4.6 + t * 0.8));
+  g += vec2(noise3(vec3(p.xz * 2.2, t * 0.35)) - 0.5,
+            noise3(vec3(p.zx * 2.2 + 9.0, t * 0.35)) - 0.5) * 1.6;
+  return normalize(vec3(g.x * 0.028, 1.0, g.y * 0.028));
+}
+
+/* sombreamento simples p/ raios secundários (reflexo do lago, saída
+   da transmissão): sem recursão, mas com o mesmo GGX/Fresnel */
+vec3 shadeSimple(vec3 p, vec3 rd, vec4 hit) {
+  if (hit.y > 0.5 && hit.y < 1.5) {
+    vec3 n = crystalNormal(hit.z, p);
+    float rough = crystalRoughness(hit.z, p, n);
+    vec3 F = F_Schlick(vec3(F0_CRYSTAL), max(dot(n, -rd), 0.0));
+    vec3 through = envColor(refract(rd, n, 1.0 / IOR), rough + 0.15) *
+                   exp(-sigmaOf(hit.w) * 0.9);
+    vec3 col = F * envColor(reflect(rd, n), rough) + (1.0 - F) * through;
+    col += ggxDirect(n, -rd, -BEAM_DIR, vec3(F0_CRYSTAL), rough,
+                     beamLightAt(p) * 0.7);
+    return col;
+  }
+  if (hit.y > 1.5) {
+    vec3 n = lakeNormal(p);
+    vec3 F = F_Schlick(vec3(0.02), max(dot(n, -rd), 0.0));
+    return mix(vec3(0.008, 0.020, 0.026), envColor(reflect(rd, n), 0.08), F);
+  }
+  return rockShade(p, sceneNormal(p), rd, false);
+}
+
+/* ---------- transmissão a sério ----------
+   Entra refratado, marcha dentro do prisma medindo o caminho e
+   integrando absorção + inclusões amostra a amostra, sai refratado
+   (ou reflete por dentro se houver reflexão interna total) e mostra
+   o que está atrás, tingido por exp(-profundidade ótica). */
+vec3 crystalTransmit(vec3 pEntry, vec3 nEntry, vec3 rd, float id, float fam) {
+  vec3 dirIn = refract(rd, nEntry, 1.0 / IOR);
+  if (dot(dirIn, dirIn) < 0.001) dirIn = rd;
+  vec3 pos = pEntry + dirIn * 0.012;
+  vec3 optical = vec3(0.0);        /* profundidade ótica acumulada */
+  vec3 inscatter = vec3(0.0);      /* luz do feixe espalhada nas inclusões */
+  float pathTotal = 0.0;
+  vec3 exitPos = pos, exitNormal = nEntry, outDir = dirIn;
+  bool escaped = false;
+  for (int seg = 0; seg < 2; seg++) {
+    for (int i = 0; i < 44; i++) {
+      float d = crystalSDF(id, pos);
+      if (d > -0.0025) break;                    /* chegou à parede */
+      float step = min(-d * 0.9 + 0.006, 0.20);
+      vec3 mid = pos + dirIn * (step * 0.5);
+      float len, rad, fam2;
+      vec3 lp = crystalLocal(id, mid, len, rad, fam2);
+      float tAxis = clamp(lp.y / len, 0.0, 1.0);
+      /* zonação: cor mais funda na ponta, camadas fantasma (phantom)
+         em faixas ao longo do eixo, como crescimento real de quartzo */
+      float phantom = 0.5 + 0.5 * sin(tAxis * 34.0 + noise3(mid * 2.0) * 4.0);
+      phantom = smoothstep(0.72, 0.97, phantom);
+      vec3 sigma = sigmaOf(fam) * (0.55 + 0.95 * tAxis + phantom * 0.55);
+      /* inclusões: véus leitosos, agulhas e microbolhas ao longo do caminho */
+      float veil = smoothstep(0.52, 0.82, noise3(mid * 3.4 + id * 5.0) * 0.65 + noise3(mid * 7.1) * 0.35);
+      float needle = pow(1.0 - abs(noise3(mid * vec3(2.0, 9.0, 2.0)) * 2.0 - 1.0), 14.0);
+      float bubble = smoothstep(0.90, 0.99, noise3(mid * 16.0));
+      float density = veil * 0.55 + needle * 0.9 + bubble * 1.4;
+      optical += (sigma + density * 0.35) * step;
+      float phase = 0.35 + 0.65 * pow(max(dot(dirIn, BEAM_DIR), 0.0), 3.0);
+      inscatter += beamLightAt(mid) * density * step * phase *
+                   exp(-optical * 0.6);
+      pathTotal += step;
+      pos += dirIn * step;
+      if (pathTotal > 4.5) break;
+    }
+    exitPos = pos;
+    exitNormal = crystalNormal(id, pos);
+    vec3 refr = refract(dirIn, -exitNormal, IOR);
+    if (dot(refr, refr) > 0.001) { outDir = refr; escaped = true; break; }
+    /* reflexão interna total: reflete e marcha outro trecho */
+    dirIn = reflect(dirIn, exitNormal);
+    pos = exitPos + dirIn * 0.012;
+  }
+  vec3 behind;
+  if (escaped) {
+    vec4 hit = trace(exitPos + exitNormal * 0.02, outDir, 16.0, 48);
+    if (hit.x > 0.0) behind = shadeSimple(exitPos + outDir * hit.x, outDir, hit);
+    else behind = envColor(outDir, 0.10);
+  } else {
+    behind = envColor(dirIn, 0.25);
+  }
+  return behind * exp(-optical) + inscatter;
+}
+
+vec3 crystalShade(vec3 p, vec3 rd, float id, float fam) {
+  vec3 nFlat = crystalNormal(id, p);
+  float rough = crystalRoughness(id, p, nFlat);
+  /* micro-normal só risca o reflexo; a refração usa a faceta plana,
+     senão a aresta viva vira gelatina */
+  vec3 n = perturbNormal(nFlat, p, rough * 0.35, 22.0);
+  vec3 v = -rd;
+  vec3 F = F_Schlick(vec3(F0_CRYSTAL), max(dot(nFlat, v), 0.0));
+  vec3 reflected = envColor(reflect(rd, n), rough);
+  vec3 transmitted = crystalTransmit(p, nFlat, rd, id, fam);
+  vec3 col = F * reflected + (1.0 - F) * transmitted;
+  vec3 shadow = shadowTransmittance(p + nFlat * 0.03);
+  col += ggxDirect(n, v, -BEAM_DIR, vec3(F0_CRYSTAL), rough,
+                   beamLightAt(p) * shadow);
+  col += ggxDirect(n, v, normalize(FILL_DIR), vec3(F0_CRYSTAL), rough,
+                   fillLight());
+  return col;
+}
+
+vec3 lakeShade(vec3 p, vec3 rd) {
+  vec3 n = lakeNormal(p);
+  vec3 v = -rd;
+  vec3 F = F_Schlick(vec3(0.02), max(dot(n, v), 0.0));
+  vec3 rdir = reflect(rd, n);
+  vec4 hit = trace(p + n * 0.02, rdir, 16.0, 48);
+  vec3 reflected = hit.x > 0.0
+      ? shadeSimple(p + rdir * hit.x, rdir, hit)
+      : envColor(rdir, 0.06);
+  /* corpo da água: absorção curta, fundo escuro azul-petróleo */
+  vec3 body = vec3(0.006, 0.022, 0.028) +
+              beamLightAt(p) * vec3(0.010, 0.030, 0.034);
+  vec3 col = mix(body, reflected, clamp(F * 1.6, 0.0, 1.0));
+  col += ggxDirect(n, v, -BEAM_DIR, vec3(0.02), 0.055,
+                   beamLightAt(p) * shadowTransmittance(p + n * 0.03));
+  return col * contactShadow(p);
+}
+
+/* ---------- volume do feixe + poeira no fragmento ---------- */
+vec3 volumetricBeam(vec3 ro, vec3 rd, float hitT) {
+  float maxT = min(hitT, 13.0);
+  vec3 sum = vec3(0.0);
+  float steps = 12.0;
+  float dt = maxT / steps;
+  float jitter = hash1(vec3(gl_FragCoord.xy, 1.0));
+  for (int i = 0; i < 12; i++) {
+    float t = (float(i) + jitter) * dt;
+    vec3 p = ro + rd * t;
+    float spot = beamSpot(p);
+    if (spot < 0.003) continue;
+    float drift = noise3(p * 1.15 + vec3(0.0, uTime * 0.14, uTime * 0.03));
+    float density = spot * (0.35 + 0.85 * drift);
+    /* grão de poeira aceso quando a célula cai dentro do cone */
+    float mote = step(0.9985, hash1(floor(p * 14.0) + floor(uTime * 2.0)));
+    sum += SUN_COLOR * density * dt * 0.16 * uBeam;
+    sum += SUN_COLOR * mote * spot * 0.55 * uBeam;
+  }
+  return sum;
+}
+
+/* ---------- cor final ---------- */
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+               0.0, 1.0);
+}
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;
+  vec3 rd = normalize(uCamFwd * 1.55 + uv.x * uCamRight + uv.y * uCamUp);
+  vec4 hit = trace(uCamPos, rd, 22.0, 76);
+  vec3 col;
+  float hitT = 14.0;
+  if (hit.x > 0.0) {
+    hitT = hit.x;
+    vec3 p = uCamPos + rd * hit.x;
+    if (hit.y > 0.5 && hit.y < 1.5) col = crystalShade(p, rd, hit.z, hit.w);
+    else if (hit.y > 1.5)           col = lakeShade(p, rd);
+    else                            col = rockShade(p, sceneNormal(p), rd, true);
+    /* névoa de caverna curta, só pra profundidade */
+    float fog = 1.0 - exp(-hitT * 0.028);
+    col = mix(col, vec3(0.016, 0.022, 0.034), fog * 0.55);
+  } else {
+    col = envColor(rd, 0.05);   /* pela fenda: céu estourado contido */
+  }
+  col += volumetricBeam(uCamPos, rd, hitT);
+  col = aces(col * 1.18);                       /* exposição, sem bloom */
+  col = pow(col, vec3(0.4545));
+  float vig = 1.0 - 0.34 * smoothstep(0.55, 1.45, length(uv));
+  col *= vig;
+  col += (hash1(vec3(gl_FragCoord.xy, fract(uTime))) - 0.5) * 0.012;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+/* poeira suspensa: pontos só dentro do cone, derivando devagar */
+const DUST_VERT = `
+attribute vec3 aPos;
+attribute float aSeed;
+uniform float uTime;
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uBeam;
+uniform float uAspect;
+varying float vAlpha;
+void main() {
+  vec3 p = aPos;
+  p.x += sin(uTime * 0.22 + aSeed * 40.0) * 0.07;
+  p.y += sin(uTime * 0.16 + aSeed * 71.0) * 0.06 - fract(uTime * 0.008 + aSeed) * 0.25;
+  p.z += cos(uTime * 0.19 + aSeed * 53.0) * 0.07;
+  vec3 rel = p - uCamPos;
+  float z = dot(rel, uCamFwd);
+  vec2 clip = vec2(dot(rel, uCamRight), dot(rel, uCamUp)) / max(z * 1.55, 0.001);
+  gl_Position = vec4(clip.x / uAspect, clip.y, 0.0, 1.0);
+  float twinkle = 0.55 + 0.45 * sin(uTime * (0.7 + aSeed) + aSeed * 90.0);
+  vAlpha = (z > 0.4 ? 1.0 : 0.0) * twinkle * uBeam;
+  gl_PointSize = clamp(26.0 / max(z, 0.5), 1.0, 4.0);
+}`;
+const DUST_FRAG = `
+precision mediump float;
+varying float vAlpha;
+void main() {
+  vec2 d = gl_PointCoord - 0.5;
+  float a = 1.0 - smoothstep(0.05, 0.5, length(d));
+  gl_FragColor = vec4(vec3(1.0, 0.87, 0.64) * a * vAlpha * 0.5, 1.0);
+}`;
+
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+function program(vert, frag) {
+  const pr = gl.createProgram();
+  gl.attachShader(pr, compile(gl.VERTEX_SHADER, vert));
+  gl.attachShader(pr, compile(gl.FRAGMENT_SHADER, frag));
+  gl.linkProgram(pr);
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(pr));
+  }
+  return pr;
+}
+const prog = program(VERT, FRAG);
+const dustProg = program(DUST_VERT, DUST_FRAG);
+const uni = {};
+for (const name of ["uRes", "uTime", "uCamPos", "uCamRight", "uCamUp", "uCamFwd", "uBeam"]) {
+  uni[name] = gl.getUniformLocation(prog, name);
+}
+const dustUni = {};
+for (const name of ["uTime", "uCamPos", "uCamRight", "uCamUp", "uCamFwd", "uBeam", "uAspect"]) {
+  dustUni[name] = gl.getUniformLocation(dustProg, name);
+}
+
+/* triângulo de tela cheia */
+const tri = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, tri);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+
+/* poeira gerada dentro do cone do feixe, semente fixa */
+let seed = 1234567;
+function rand() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+const DUST_N = 650;
+const dustData = new Float32Array(DUST_N * 4);
+{
+  const origin = [1.9, 4.05, -1.8], dir = [-0.269, -0.962, -0.048];
+  for (let i = 0; i < DUST_N; i++) {
+    const along = 0.4 + rand() * 6.2;
+    const radius = (0.55 + along * 0.21) * Math.sqrt(rand()) * 0.9;
+    const ang = rand() * Math.PI * 2;
+    dustData[i * 4 + 0] = origin[0] + dir[0] * along + Math.cos(ang) * radius;
+    dustData[i * 4 + 1] = origin[1] + dir[1] * along + (rand() - 0.5) * radius;
+    dustData[i * 4 + 2] = origin[2] + dir[2] * along + Math.sin(ang) * radius;
+    dustData[i * 4 + 3] = rand();
+  }
+}
+const dustBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, dustBuf);
+gl.bufferData(gl.ARRAY_BUFFER, dustData, gl.STATIC_DRAW);
+
+/* câmera: desliza sozinha, arrastar soma por cima */
+const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const cam = { yaw: 0, pitch: 0.10, radius: 6.1 };
+const HOME = { yaw: 0, pitch: 0.10, radius: 6.1 };
+const TARGET = [0, -0.20, -1.60];
+let beam = 1.0, paused = false, simTime = 0, lastNow = performance.now();
+let dragging = false, lastX = 0, lastY = 0;
+
+canvas.addEventListener("pointerdown", (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  cam.yaw = Math.max(-0.85, Math.min(0.85, cam.yaw - (e.clientX - lastX) * 0.004));
+  cam.pitch = Math.max(-0.12, Math.min(0.55, cam.pitch + (e.clientY - lastY) * 0.003));
+  lastX = e.clientX; lastY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { dragging = false; });
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  cam.radius = Math.max(4.6, Math.min(9.6, cam.radius + Math.sign(e.deltaY) * 0.45));
+}, { passive: false });
+canvas.addEventListener("dblclick", () => Object.assign(cam, HOME));
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft") cam.yaw = Math.max(-0.85, cam.yaw + 0.08);
+  if (e.key === "ArrowRight") cam.yaw = Math.min(0.85, cam.yaw - 0.08);
+  if (e.key === "ArrowUp") cam.pitch = Math.min(0.55, cam.pitch + 0.05);
+  if (e.key === "ArrowDown") cam.pitch = Math.max(-0.12, cam.pitch - 0.05);
+});
+document.getElementById("feixe").addEventListener("input", (e) => {
+  beam = Number(e.target.value) / 100;
+});
+const pausaBtn = document.getElementById("pausa");
+pausaBtn.addEventListener("click", () => {
+  paused = !paused;
+  pausaBtn.textContent = paused ? "Continuar" : "Pausar";
+});
+
+/* resolução adaptativa: raymarch com transmissão é pesado, então a
+   escala desce se o quadro estourar e volta devagar se sobrar folga */
+let scale = Math.min(window.devicePixelRatio || 1, 1.5);
+let emaMs = 16;
+function resize() {
+  canvas.width = Math.max(2, Math.round(canvas.clientWidth * scale));
+  canvas.height = Math.max(2, Math.round(canvas.clientHeight * scale));
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", resize);
+resize();
+
+let hidden = false;
+document.addEventListener("visibilitychange", () => {
+  hidden = document.hidden;
+  lastNow = performance.now();
+});
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (hidden) { lastNow = now; return; }
+  const dtMs = now - lastNow;
+  lastNow = now;
+  emaMs = emaMs * 0.92 + Math.min(dtMs, 100) * 0.08;
+  if (emaMs > 30 && scale > 0.55) { scale = Math.max(0.55, scale * 0.85); resize(); }
+  else if (emaMs < 13 && scale < Math.min(window.devicePixelRatio || 1, 1.5)) {
+    scale = Math.min(Math.min(window.devicePixelRatio || 1, 1.5), scale * 1.04);
+    resize();
+  }
+  if (!paused && !reduced) simTime += Math.min(dtMs, 50) / 1000;
+
+  const drift = reduced ? 0 : Math.sin(simTime * 0.07) * 0.16;
+  const yaw = cam.yaw + drift, pitch = cam.pitch;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const pos = [
+    TARGET[0] + Math.sin(yaw) * cp * cam.radius,
+    TARGET[1] + sp * cam.radius,
+    TARGET[2] + Math.cos(yaw) * cp * cam.radius
+  ];
+  const fwdRaw = [TARGET[0] - pos[0], TARGET[1] - pos[1], TARGET[2] - pos[2]];
+  const fl = Math.hypot(...fwdRaw);
+  const fwd = fwdRaw.map((v) => v / fl);
+  const rightRaw = [fwd[2], 0, -fwd[0]];
+  const rl = Math.hypot(...rightRaw) || 1;
+  const right = rightRaw.map((v) => v / rl);
+  const up = [
+    right[1] * fwd[2] - right[2] * fwd[1],
+    right[2] * fwd[0] - right[0] * fwd[2],
+    right[0] * fwd[1] - right[1] * fwd[0]
+  ];
+
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, tri);
+  const aPos = gl.getAttribLocation(prog, "aPos");
+  gl.enableVertexAttribArray(aPos);
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform2f(uni.uRes, canvas.width, canvas.height);
+  gl.uniform1f(uni.uTime, simTime);
+  gl.uniform3fv(uni.uCamPos, pos);
+  gl.uniform3fv(uni.uCamRight, right);
+  gl.uniform3fv(uni.uCamUp, up);
+  gl.uniform3fv(uni.uCamFwd, fwd);
+  gl.uniform1f(uni.uBeam, beam);
+  gl.disable(gl.BLEND);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.disableVertexAttribArray(aPos);
+
+  /* poeira aditiva por cima, sem escrever profundidade */
+  gl.useProgram(dustProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dustBuf);
+  const aDustPos = gl.getAttribLocation(dustProg, "aPos");
+  const aSeed = gl.getAttribLocation(dustProg, "aSeed");
+  gl.enableVertexAttribArray(aDustPos);
+  gl.enableVertexAttribArray(aSeed);
+  gl.vertexAttribPointer(aDustPos, 3, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribPointer(aSeed, 1, gl.FLOAT, false, 16, 12);
+  gl.uniform1f(dustUni.uTime, simTime);
+  gl.uniform3fv(dustUni.uCamPos, pos);
+  gl.uniform3fv(dustUni.uCamRight, right);
+  gl.uniform3fv(dustUni.uCamUp, up);
+  gl.uniform3fv(dustUni.uCamFwd, fwd);
+  gl.uniform1f(dustUni.uBeam, beam);
+  gl.uniform1f(dustUni.uAspect, canvas.width / canvas.height);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.drawArrays(gl.POINTS, 0, DUST_N);
+  gl.disableVertexAttribArray(aDustPos);
+  gl.disableVertexAttribArray(aSeed);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mel no pote — fio viscoso e transmissão âmbar</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #17100a; }
+  body { font-family: Georgia, "Times New Roman", serif; }
+  #palco { position: fixed; inset: 0; display: block; width: 100%; height: 100%;
+           cursor: grab; touch-action: none; }
+  #palco:active { cursor: grabbing; }
+  /* HUD em bloco sólido opaco: nada de pill translúcida sobre a cena. */
+  #hud {
+    position: fixed; left: 18px; bottom: 18px; z-index: 2; max-width: min(305px, calc(100vw - 36px));
+    background: #201409; color: #f3e2c2; border: 1px solid #6b4a1e; border-left: 6px solid #d98a1f;
+    padding: 14px 16px 12px; box-shadow: 0 14px 34px rgba(0,0,0,.55);
+  }
+  #hud h1 { margin: 0 0 4px; font-size: 21px; line-height: 1.15; font-weight: 600; letter-spacing: .01em; }
+  #hud p { margin: 0; font-size: 13.5px; line-height: 1.45; color: #d9bd8d; }
+  #hud .dica { margin-top: 8px; font-size: 12px; color: #a9854f; letter-spacing: .04em; text-transform: uppercase; }
+  #erro { position: fixed; inset: auto 18px 18px auto; z-index: 3; display: none;
+          background: #3a0f0f; color: #ffd9d0; border: 1px solid #8a3a2a; padding: 12px 14px; font-size: 14px; }
+  @media (max-width: 560px) {
+    #hud { left: 12px; bottom: 12px; padding: 11px 13px 10px; }
+    #hud h1 { font-size: 17px; }
+    #hud p { font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="palco" aria-label="Cena 3D: colher de madeira com mel escorrendo em fio viscoso para dentro de um pote de vidro"></canvas>
+<div id="hud">
+  <h1>Mel escorrendo no pote</h1>
+  <p>Transmissão âmbar com absorção por espessura, menisco na parede do vidro, bolhas presas e fio que afina, engrossa e enrola ao cair.</p>
+  <p class="dica">Arraste para orbitar · role para aproximar</p>
+</div>
+<div id="erro">Seu navegador não liberou WebGL, então a cena não consegue acender.</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   Cena hiper-realista em WebGL puro, offline, sem biblioteca.
+   Técnica: raymarching de SDF (signed distance fields) num único
+   fragment shader. O mel não é "plástico brilhante": a cor vem de
+   transmissão fingida com Beer-Lambert (absorção por espessura),
+   Fresnel de Schlick, GGX para o brilho especular, ambiente
+   procedural com cards de janela de borda definida, ACES + gamma,
+   sombra de contato dura e AO por SDF.
+   ===================================================================== */
+
+const canvas = document.getElementById("palco");
+const gl = canvas.getContext("webgl", { antialias: false, alpha: false, depth: false, stencil: false })
+        || canvas.getContext("experimental-webgl");
+
+/* Constantes planejadas (mesmos nomes no planejamento e no código). */
+const EXPOSICAO = 1.12;          // exposição antes do ACES (uniforme uExposicao)
+const ORBITA_VEL = 0.055;        // rad/s da órbita automática lenta
+const DIST_MIN = 3.4, DIST_MAX = 8.5;
+const PHI_MIN = 0.62, PHI_MAX = 1.42;
+const DPR_MAX = 1.75;
+const TEMPO_CONGELADO = 7.3;     // instante bonito p/ reduced-motion (gota no meio do fio)
+
+let theta = -0.48;               // azimute da câmera
+let phi = 1.24;                  // altura da câmera
+let dist = 4.7;                  // distância ao alvo
+let arrastando = false;
+let ultimoX = 0, ultimoY = 0;
+let tempoCena = 0;
+let ultimoQuadro = performance.now();
+let visivel = !document.hidden;
+const reduzMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+if (!gl) {
+  document.getElementById("erro").style.display = "block";
+  throw new Error("WebGL indisponível");
+}
+
+const VERT = `
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+`;
+
+/* ---------------------------------------------------------------------
+   Fragment shader.
+   Materiais: 1 mel (volume/fio/enrolado), 2 madeira da colher,
+   3 vidro do aro, 4 mesa de madeira escura, 5 mel de revestimento
+   da cabeça da colher (translúcido sobre a madeira).
+   --------------------------------------------------------------------- */
+const FRAG = `
+precision highp float;
+uniform vec2 uRes;
+uniform float uTempo;
+uniform vec3 uCamPos;
+uniform vec3 uCamAlvo;
+uniform float uExposicao;
+
+const float PI = 3.14159265;
+const vec3 LUZ_DIR = normalize(vec3(-0.58, 0.72, 0.38));   // janela à esquerda, alta
+const vec3 LUZ_COR = vec3(1.0, 0.86, 0.68) * 2.55;
+const vec3 PREENCH_DIR = normalize(vec3(0.75, 0.25, -0.45)); // rebatimento frio da direita
+const vec3 PREENCH_COR = vec3(0.55, 0.65, 0.85) * 0.55;
+const float F0_MEL = 0.045;      // IOR ~1.50 do mel
+const float F0_VIDRO = 0.04;     // IOR 1.52
+const float F0_MADEIRA = 0.035;
+const vec3 SIGMA_MEL = vec3(0.55, 1.85, 4.55); // absorção: azul morre primeiro -> âmbar
+const float RAIO_POTE = 1.04;
+const float RAIO_MEL = 0.99;
+const float NIVEL_MEL = 1.16;    // superfície livre (antes do menisco)
+
+/* ---------- utilidades ---------- */
+float hash1(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+vec3 hash3(float n) {
+  return fract(sin(vec3(n * 127.1, n * 311.7, n * 74.7)) * 43758.5453);
+}
+float ruido(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float n = i.x + i.y * 57.0 + i.z * 113.0;
+  return mix(mix(mix(hash1(n), hash1(n + 1.0), f.x),
+                 mix(hash1(n + 57.0), hash1(n + 58.0), f.x), f.y),
+             mix(mix(hash1(n + 113.0), hash1(n + 114.0), f.x),
+                 mix(hash1(n + 170.0), hash1(n + 171.0), f.x), f.y), f.z);
+}
+float fbm(vec3 p) {
+  float v = 0.0, a = 0.55;
+  for (int i = 0; i < 3; i++) { v += a * ruido(p); p = p * 2.13 + 7.7; a *= 0.5; }
+  return v;
+}
+mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
+
+/* ---------- ambiente procedural com cards ----------
+   Cards retangulares brilhantes dão borda definida ao reflexo:
+   é isso que separa vidro/mel de verdade de plástico fosco. */
+vec3 ambiente(vec3 d) {
+  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.055, 0.038, 0.026), vec3(0.30, 0.23, 0.16), pow(h, 1.6));
+  cor += vec3(0.10, 0.055, 0.018) * pow(1.0 - abs(d.y), 6.0); // faixa quente do horizonte da mesa
+  // Card principal: janela à esquerda (borda dura, cruzeta no meio).
+  vec3 centroJanela = normalize(vec3(-0.62, 0.42, 0.30));
+  vec3 eixoU = normalize(cross(vec3(0.0, 1.0, 0.0), centroJanela));
+  vec3 eixoV = cross(centroJanela, eixoU);
+  float frente = dot(d, centroJanela);
+  if (frente > 0.25) {
+    vec2 uv = vec2(dot(d, eixoU), dot(d, eixoV)) / frente;
+    vec2 caixa = vec2(0.42, 0.62);
+    vec2 borda = (1.0 - smoothstep(caixa - vec2(0.035), caixa, abs(uv)));
+    float cruzeta = smoothstep(0.012, 0.030, abs(uv.x)) * smoothstep(0.012, 0.030, abs(uv.y));
+    cor += vec3(1.0, 0.88, 0.70) * 7.5 * borda.x * borda.y * (0.25 + 0.75 * cruzeta);
+  }
+  // Card secundário: faixa fria estreita à direita (recorte no vidro).
+  vec3 centroFaixa = normalize(vec3(0.80, 0.30, -0.35));
+  float f2 = dot(d, centroFaixa);
+  if (f2 > 0.4) {
+    vec2 uv2 = vec2(dot(d, normalize(cross(vec3(0.0,1.0,0.0), centroFaixa))),
+                    dot(d, vec3(0.0, 1.0, 0.0))) / f2;
+    float faixa = (1.0 - smoothstep(0.07, 0.10, abs(uv2.x))) * (1.0 - smoothstep(0.55, 0.85, abs(uv2.y)));
+    cor += vec3(0.65, 0.75, 0.95) * 2.6 * faixa;
+  }
+  // Rebote âmbar vindo de baixo (a própria mesa com mel).
+  cor += vec3(0.45, 0.20, 0.045) * pow(clamp(-d.y, 0.0, 1.0), 3.0) * 0.8;
+  return cor;
+}
+
+/* ---------- PBR: GGX + Smith + Schlick ---------- */
+float ggxD(float ndh, float rug) {
+  float a = rug * rug, a2 = a * a;
+  float den = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / (PI * den * den);
+}
+float smithG(float ndv, float ndl, float rug) {
+  float k = (rug + 1.0) * (rug + 1.0) / 8.0;
+  return (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+}
+vec3 fresnelSchlick(float cosT, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+vec3 especularPBR(vec3 n, vec3 v, vec3 l, float rug, vec3 f0) {
+  vec3 h = normalize(v + l);
+  float ndv = max(dot(n, v), 0.001), ndl = max(dot(n, l), 0.0);
+  float ndh = max(dot(n, h), 0.0), vdh = max(dot(v, h), 0.0);
+  vec3 f = fresnelSchlick(vdh, f0);
+  return ggxD(ndh, rug) * smithG(ndv, ndl, rug) * f / max(4.0 * ndv * ndl, 0.001) * ndl;
+}
+
+/* ---------- primitivas SDF ---------- */
+float sdToro(vec3 p, float rMaior, float rMenor) {
+  vec2 q = vec2(length(p.xz) - rMaior, p.y);
+  return length(q) - rMenor;
+}
+float sdCapsula(vec3 p, vec3 a, vec3 b, float r) {
+  vec3 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+  return length(pa - ba * h) - r;
+}
+vec2 unir(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+
+/* Superfície livre do mel no pote: menisco subindo na parede,
+   ondinhas concêntricas onde o fio pousa. */
+float superficieMel(vec2 xz) {
+  float r = length(xz);
+  float y = NIVEL_MEL + 0.085 * smoothstep(0.58, RAIO_MEL, r);      // menisco
+  float dPouso = length(xz - vec2(-0.02, 0.02));
+  y += 0.011 * sin(dPouso * 42.0 - uTempo * 2.6) * exp(-dPouso * 3.2); // ondinhas
+  y += 0.004 * sin(xz.x * 11.0 + r * 9.0) * sin(xz.y * 13.0);        // irregularidade fina
+  return y;
+}
+
+/* Colher de mel (dipper): cabeça com sulcos + cabo, inclinada.
+   Devolve o ponto no espaço local da colher via variável global. */
+vec3 gLocalColher;
+vec3 paraLocalColher(vec3 p) {
+  vec3 q = p - vec3(0.20, 2.60, 0.0);       // pivô no centro da cabeça
+  q.xy = rot2(0.34) * q.xy;                 // inclina: cabo sobe p/ direita
+  q.xz = rot2(-0.10) * q.xz;
+  return q;
+}
+float raioCabeca(float y) {
+  float t = clamp((y + 0.58) / 0.96, 0.0, 1.0);          // cabeça: y em [-0.58, 0.38]
+  float base = 0.44 * pow(sin(PI * pow(t, 0.82)), 0.72);
+  float sulco = 1.0 - 0.17 * (0.5 + 0.5 * sin(y * 36.0 + 0.6)); // discos/sulcos
+  return max(base * sulco, 0.012);
+}
+float sdColher(vec3 q, float folga) {
+  float r = length(q.xz);
+  // cabeça sulcada (lathe aproximado)
+  float dCabeca = max(r - (raioCabeca(q.y) + folga),
+                      max(-0.60 - q.y, q.y - 0.40)) - 0.015;
+  // cabo com ponta arredondada e botão na extremidade
+  float dCabo = sdCapsula(q, vec3(0.0, 0.30, 0.0), vec3(0.0, 2.05, 0.0), 0.082 + folga);
+  float dBotao = length(q - vec3(0.0, 2.16, 0.0)) - (0.125 + folga);
+  float dColar = sdToro(q - vec3(0.0, 0.46, 0.0), 0.105 + folga, 0.045);
+  return min(min(dCabeca, dCabo), min(dBotao, dColar));
+}
+
+/* Fio viscoso: linha de centro que balança devagar, raio que afina
+   no meio, gota que desce engrossando e leque ao pousar. */
+vec2 centroFio(float y) {
+  float k = clamp((2.14 - y) / 0.92, 0.0, 1.0);           // 0 no topo, 1 no pouso
+  float balanco = sin(y * 2.3 - uTempo * 0.85) * 0.022 * k;
+  return vec2(mix(0.045, -0.02, k) + balanco, mix(0.0, 0.02, k) + cos(y * 1.9 - uTempo * 0.7) * 0.014 * k);
+}
+float raioFio(float y) {
+  float k = clamp((2.14 - y) / 0.92, 0.0, 1.0);
+  float r = mix(0.072, 0.037, smoothstep(0.0, 0.45, k));   // afina ao esticar
+  r = mix(r, 0.066, smoothstep(0.86, 1.0, k));              // leque no pouso
+  // gota viajante: desce devagar (viscoso), acelera no fim do ciclo
+  float fase = fract(uTempo * 0.115);
+  float yGota = mix(2.06, 1.30, pow(fase, 1.65));
+  float ampGota = 0.052 * sin(PI * clamp(fase, 0.0, 1.0));
+  r += ampGota * exp(-pow((y - yGota) / 0.085, 2.0));
+  // respiração do fio: pulsos de vazão
+  r *= 1.0 + 0.10 * sin(y * 9.0 - uTempo * 2.2) * k;
+  return r;
+}
+float sdFio(vec3 p) {
+  vec2 c = centroFio(p.y);
+  float d = length(p.xz - c) - raioFio(p.y);
+  d = max(d, max(p.y - 2.16, 1.20 - p.y));                  // limita o trecho
+  // gotícula satélite que se solta de vez em quando
+  float fase2 = fract(uTempo * 0.115 + 0.55);
+  vec3 posSat = vec3(0.115, mix(1.98, 1.24, pow(fase2, 2.1)), 0.055);
+  float dSat = length(p - posSat) - 0.030 * sin(PI * clamp(fase2 * 1.15, 0.0, 1.0));
+  return min(d, dSat);
+}
+
+/* ---------- cena ---------- */
+vec2 mapa(vec3 p) {
+  vec2 res = vec2(p.y, 4.0);                                 // mesa (plano y=0)
+
+  float rXZ = length(p.xz);
+  float dCaixa = max(rXZ - 1.45, max(p.y - 4.8, -0.2 - p.y));
+  if (dCaixa > 0.22) return unir(res, vec2(dCaixa, 4.0)); // longe da cena: atalho de custo
+  // Volume de mel dentro do pote (parede lateral + superfície com menisco)
+  float dMel = max(rXZ - RAIO_MEL, p.y - superficieMel(p.xz));
+  dMel = max(dMel, 0.13 - p.y);
+  res = unir(res, vec2(dMel - 0.012, 1.0));
+
+  // Montinho onde o fio enrola (coil): toro que gira devagar + cúpula
+  float angCoil = uTempo * 0.55;
+  vec3 centroCoil = vec3(-0.02 + cos(angCoil) * 0.045, NIVEL_MEL + 0.028,
+                         0.02 + sin(angCoil) * 0.045);
+  float dCoil = sdToro(p - centroCoil, 0.145 + 0.028 * sin(uTempo * 0.5), 0.043);
+  vec3 qCup = (p - vec3(-0.02, NIVEL_MEL - 0.02, 0.02)) * vec3(1.0, 2.6, 1.0);
+  float dCupula = length(qCup) - 0.36;
+  res = unir(res, vec2(min(dCoil, dCupula), 1.0));
+
+  // Fio viscoso caindo
+  res = unir(res, vec2(sdFio(p), 1.0));
+
+  // Colher: madeira + revestimento de mel sobre a cabeça e o início do cabo
+  vec3 q = paraLocalColher(p);
+  gLocalColher = q;
+  res = unir(res, vec2(sdColher(q, 0.0), 2.0));
+  float angQ = atan(q.z, q.x);
+  float bordaRevest = 0.78 + 0.16 * sin(angQ * 3.0 + 1.7) + 0.07 * sin(angQ * 7.0);
+  float dRevest = max(sdColher(q, 0.034 + 0.009 * sin(q.y * 23.0 + angQ * 5.0)), q.y - bordaRevest);
+  // escorrido grosso na parte de baixo da cabeça, ligando ao fio
+  float dEscorrido = sdCapsula(p, vec3(0.05, 2.30, 0.0), vec3(0.045, 2.08, 0.0), 0.085);
+  res = unir(res, vec2(min(dRevest, dEscorrido), 5.0));
+
+  // Vidro maciço: aro da boca, anel do pescoço e fundo grosso
+  float dAro = sdToro(p - vec3(0.0, 1.565, 0.0), 1.0, 0.058);
+  float dAnel = sdToro(p - vec3(0.0, 1.435, 0.0), 1.01, 0.034);
+  vec3 qFundo = (p - vec3(0.0, 0.085, 0.0)) * vec3(1.0, 1.7, 1.0);
+  float dFundo = sdToro(qFundo, 0.94, 0.115);
+  res = unir(res, vec2(min(min(dAro, dAnel), dFundo), 3.0));
+
+  // Barbante enrolado no pescoço (fibra áspera, contraste com o vidro)
+  float dBarbante = sdToro(p - vec3(0.0, 1.300, 0.0), 1.035, 0.032);
+  dBarbante = min(dBarbante, sdToro(p - vec3(0.0, 1.252, 0.0), 1.038, 0.030));
+  res = unir(res, vec2(dBarbante, 6.0));
+
+  return res;
+}
+
+vec3 normalDe(vec3 p) {
+  vec2 e = vec2(0.0016, -0.0016);
+  return normalize(e.xyy * mapa(p + e.xyy).x + e.yyx * mapa(p + e.yyx).x +
+                   e.yxy * mapa(p + e.yxy).x + e.xxx * mapa(p + e.xxx).x);
+}
+
+/* Sombra dura com penumbra curta; mel e vidro tingem em vez de apagar. */
+vec3 sombra(vec3 ro, vec3 rd) {
+  float t = 0.03;
+  vec3 aten = vec3(1.0);
+  float pen = 1.0;
+  for (int i = 0; i < 20; i++) {
+    vec2 h = mapa(ro + rd * t);
+    if (h.x < 0.0018) {
+      if (h.y == 1.0 || h.y == 5.0) return aten * vec3(0.62, 0.34, 0.13); // luz atravessa o mel
+      if (h.y == 3.0) return aten * vec3(0.55, 0.60, 0.55);                 // vidro
+      return aten * 0.10;
+    }
+    pen = min(pen, 26.0 * h.x / t);            // k alto = borda dura
+    t += clamp(h.x, 0.014, 0.34);
+    if (t > 7.0) break;
+  }
+  return aten * mix(0.10, 1.0, clamp(pen, 0.0, 1.0));
+}
+
+float oclusao(vec3 p, vec3 n) {
+  float occ = 0.0, escala = 1.0;
+  for (int i = 0; i < 4; i++) {
+    float h = 0.02 + 0.055 * float(i);
+    occ += (h - mapa(p + n * h).x) * escala;
+    escala *= 0.72;
+  }
+  return clamp(1.0 - 2.4 * occ, 0.0, 1.0);
+}
+
+/* Bolhas presas no mel: posições fixas por hash, maiores perto da
+   superfície (subiram), desenhadas no sombreamento como crescente
+   brilhante + contorno escuro (refração fingida). */
+vec3 bolhas(vec3 p, vec3 n, vec3 v) {
+  vec3 brilho = vec3(0.0);
+  bool topo = abs(n.y) > 0.5;
+  float angP = atan(p.z, p.x);
+  for (int i = 0; i < 24; i++) {
+    vec3 h = hash3(float(i) * 3.71 + 11.0);
+    float ang = h.x * PI * 2.0;
+    float rad = sqrt(h.y) * 0.84;
+    float y = 0.28 + h.z * 0.78;
+    float rBolha = mix(0.016, 0.052, h.z * h.z) * (0.7 + 0.6 * hash1(float(i) + 40.0));
+    // distância projetada: na parede usa (ângulo, altura); no topo, o plano xz
+    vec2 dProj;
+    float visibilidade;
+    if (topo) {
+      dProj = p.xz - vec2(cos(ang) * rad, sin(ang) * rad);
+      visibilidade = smoothstep(0.45, 0.95, h.z);          // só as que subiram
+    } else {
+      float dAng = mod(angP - ang + PI, PI * 2.0) - PI;
+      dProj = vec2(dAng * RAIO_MEL, p.y - y);
+      visibilidade = smoothstep(0.30, 0.84, rad);          // só as encostadas no vidro
+    }
+    float d = length(dProj);
+    if (d < rBolha * 2.4 && visibilidade > 0.01) {
+      float dentro = (1.0 - smoothstep(rBolha * 0.5, rBolha, d));
+      vec2 dirB = dProj / max(d, 0.0001);
+      float crescente = pow(clamp(dirB.x * -0.55 + dirB.y * 0.75, 0.0, 1.0), 2.0);
+      float aro = (1.0 - smoothstep(rBolha, rBolha * 1.3, d)) * smoothstep(rBolha * 0.5, rBolha * 0.95, d);
+      brilho += (vec3(1.0, 0.84, 0.55) * crescente * 1.6 - vec3(0.34, 0.18, 0.05) * aro)
+                * dentro * visibilidade;
+    }
+  }
+  return brilho;
+}
+
+/* Espessura aproximada do mel ao longo do raio (p/ Beer-Lambert):
+   corda do cilindro na parede lateral, profundidade no topo,
+   fio fino quase transparente dourado. */
+float espessuraMel(vec3 p, vec3 rd, vec3 n) {
+  if (p.y > 1.28) {                                    // fio, coil e escorrido
+    return 0.16 + 0.30 * clamp(1.0 - abs(n.y), 0.0, 1.0);
+  }
+  float topo = smoothstep(0.45, 0.85, n.y);
+  float r = length(p.xz);
+  float espTopo = mix(1.55, 0.48, smoothstep(0.15, RAIO_MEL, r)); // centro fundo, menisco raso
+  vec2 oc = p.xz;
+  float b = length(oc - rd.xz * dot(oc, rd.xz) / max(dot(rd.xz, rd.xz), 0.0001));
+  float corda = 2.0 * sqrt(max(RAIO_MEL * RAIO_MEL - b * b, 0.0));
+  float espLado = clamp(corda, 0.18, 1.45);
+  return mix(espLado, espTopo, topo);
+}
+
+vec3 sombrearMel(vec3 p, vec3 n, vec3 rd, float revestimento) {
+  vec3 v = -rd;
+  float esp = espessuraMel(p, rd, n) * mix(1.0, 2.3, revestimento);
+  vec3 transmissao = exp(-SIGMA_MEL * esp);            // âmbar por absorção
+  // rugosidade varia: escorridos verticais e microbolhas perto da superfície
+  float ang = atan(p.z, p.x);
+  float escorrido = fbm(vec3(ang * 6.0, p.y * 1.4, 3.0));
+  float rug = mix(0.055, 0.20, smoothstep(0.45, 0.85, escorrido) * step(p.y, 1.28));
+  rug = mix(rug, 0.045, revestimento);
+  // difuso com wrap (subsurface fingido) tingido pela transmissão
+  float wrap = pow(clamp((dot(n, LUZ_DIR) + 0.65) / 1.65, 0.0, 1.0), 1.6);
+  vec3 cor = transmissao * LUZ_COR * wrap * 0.52;
+  // lóbulo de transmissão: luz atravessando em direção à câmera
+  float atravessa = pow(clamp(dot(rd, LUZ_DIR), 0.0, 1.0), 2.5);
+  cor += transmissao * vec3(1.0, 0.60, 0.20) * atravessa * 1.55;
+  // preenchimento frio discreto
+  cor += transmissao * PREENCH_COR * clamp(dot(n, PREENCH_DIR), 0.0, 1.0) * 0.5;
+  // especular GGX + reflexo do ambiente com Fresnel (borda do card aparece)
+  cor += especularPBR(n, v, LUZ_DIR, rug, vec3(F0_MEL)) * LUZ_COR;
+  vec3 refl = reflect(rd, n);
+  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(F0_MEL));
+  cor += ambiente(refl) * fres * mix(0.62, 0.34, rug * 4.0);
+  // madeira aparecendo através do revestimento, escura nos sulcos
+  if (revestimento > 0.5) {
+    vec3 q = gLocalColher;
+    float sulco = 0.5 + 0.5 * sin(q.y * 36.0 + 0.6);
+    float veio = fbm(vec3(atan(q.z, q.x) * 5.0, q.y * 3.0, 8.0));
+    vec3 madeiraSob = mix(vec3(0.30, 0.17, 0.07), vec3(0.55, 0.34, 0.15), veio);
+    madeiraSob *= mix(0.45, 1.0, sulco);
+    cor += madeiraSob * transmissao * (0.55 + 0.85 * wrap);
+  }
+  cor *= mix(1.0, 0.74, revestimento);
+  cor += bolhas(p, n, v) * step(p.y, 1.30) * (1.0 - revestimento);
+  return cor;
+}
+
+vec3 sombrearMadeira(vec3 p, vec3 n, vec3 rd) {
+  vec3 v = -rd;
+  vec3 q = gLocalColher;
+  float ang = atan(q.z, q.x);
+  // veios ao longo do cabo/cabeça + poros: nada de cor chapada
+  float veio = fbm(vec3(ang * 7.0, q.y * 2.2, 4.0));
+  float poro = ruido(q * vec3(60.0, 14.0, 60.0));
+  vec3 albedo = mix(vec3(0.42, 0.25, 0.11), vec3(0.72, 0.50, 0.27), veio);
+  albedo *= 0.88 + 0.24 * poro;
+  float sulco = (q.y < 0.42) ? (0.5 + 0.5 * sin(q.y * 36.0 + 0.6)) : 1.0;
+  albedo *= mix(0.55, 1.0, sulco);                       // sombra nos sulcos da cabeça
+  float rug = mix(0.38, 0.68, fbm(q * 11.0));            // rugosidade irregular
+  float ndl = clamp(dot(n, LUZ_DIR), 0.0, 1.0);
+  vec3 cor = albedo * LUZ_COR * ndl / PI;
+  cor += albedo * PREENCH_COR * clamp(dot(n, PREENCH_DIR), 0.0, 1.0) / PI;
+  cor += albedo * ambiente(n) * 0.35;
+  cor += especularPBR(n, v, LUZ_DIR, rug, vec3(F0_MADEIRA)) * LUZ_COR;
+  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(F0_MADEIRA));
+  cor += ambiente(reflect(rd, n)) * fres * 0.5;
+  return cor;
+}
+
+vec3 sombrearVidro(vec3 p, vec3 n, vec3 rd) {
+  vec3 v = -rd;
+  float rug = 0.035 + 0.05 * ruido(p * 40.0);            // micro-riscos no aro
+  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(F0_VIDRO));
+  vec3 cor = ambiente(reflect(rd, n)) * (0.07 + fres * 1.9);
+  // refração fingida: amostra o ambiente na direção dobrada, tingida de verde-âmbar
+  vec3 refr = refract(rd, n, 0.66);
+  cor += ambiente(refr) * vec3(0.70, 0.82, 0.66) * (1.0 - fres) * 0.32;
+  cor += especularPBR(n, v, LUZ_DIR, rug, vec3(F0_VIDRO)) * LUZ_COR * 1.4;
+  cor += vec3(0.35, 0.20, 0.06) * pow(clamp(dot(rd, LUZ_DIR), 0.0, 1.0), 2.0); // mel atrás
+  return cor;
+}
+
+vec3 sombrearMesa(vec3 p, vec3 n, vec3 rd) {
+  vec3 v = -rd;
+  // tábuas de nogueira: junta escura, veio esticado, tom muda por tábua
+  float tabua = floor((p.z + 4.5) / 1.35);
+  float junta = smoothstep(0.0, 0.05, abs(fract((p.z + 4.5) / 1.35) - 0.5) * 1.35 - 0.63);
+  float veio = fbm(vec3(p.x * 0.55, p.z * 7.0, tabua * 3.1));
+  float veioFino = ruido(vec3(p.x * 2.0, p.z * 46.0, tabua));
+  vec3 albedo = mix(vec3(0.115, 0.065, 0.035), vec3(0.30, 0.18, 0.095), veio);
+  albedo *= (0.82 + 0.36 * hash1(tabua * 7.3)) * (0.94 + 0.12 * veioFino);
+  albedo *= mix(0.68, 1.0, junta);
+  float rug = mix(0.54, 0.78, fbm(p * vec3(3.0, 1.0, 3.0))); // verniz gasto irregular
+  vec3 cor = albedo * LUZ_COR * clamp(dot(n, LUZ_DIR), 0.0, 1.0) / PI;
+  cor += albedo * PREENCH_COR * clamp(dot(n, PREENCH_DIR), 0.0, 1.0) / PI;
+  cor += albedo * ambiente(n) * 0.30;
+  cor += especularPBR(n, v, LUZ_DIR, rug, vec3(0.04)) * LUZ_COR;
+  vec3 fres = fresnelSchlick(max(dot(n, v), 0.0), vec3(0.04));
+  cor += ambiente(reflect(rd, n)) * fres * mix(0.55, 0.15, rug);
+  // poça de luz âmbar: o sol atravessando o pote projeta cáustica quente
+  vec2 dPoca = p.xz - vec2(0.62, -0.30);
+  float poca = exp(-dot(dPoca, dPoca) * 1.15);
+  float rede = 0.65 + 0.35 * sin(p.x * 14.0 + fbm(p * 5.0) * 9.0) * sin(p.z * 12.0 - fbm(p * 4.0) * 7.0);
+  cor += vec3(0.85, 0.42, 0.10) * poca * rede * 0.55;
+  // contato duro sob o pote (além da sombra raymarchada)
+  float contato = (1.0 - smoothstep(1.02, 1.22, length(p.xz)));
+  cor *= mix(1.0, 0.42, contato);
+  return cor;
+}
+
+vec3 sombrearBarbante(vec3 p, vec3 n, vec3 rd) {
+  float fibra = ruido(vec3(atan(p.z, p.x) * 90.0, p.y * 160.0, 2.0));
+  vec3 albedo = mix(vec3(0.30, 0.20, 0.10), vec3(0.55, 0.40, 0.22), fibra);
+  vec3 cor = albedo * LUZ_COR * clamp(dot(n, LUZ_DIR), 0.0, 1.0) / PI;
+  cor += albedo * ambiente(n) * 0.4;
+  return cor;
+}
+
+/* Fundo fotográfico: parede quente escura, janela desfocada mas com
+   contraste (nada de parede branca estourada), vinheta no fim. */
+vec3 fundo(vec3 rd) {
+  float h = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 cor = mix(vec3(0.045, 0.030, 0.020), vec3(0.16, 0.115, 0.075), pow(h, 1.5));
+  vec3 centroJanela = normalize(vec3(-0.08, 0.36, -0.93)); // janela da parede do fundo
+  vec3 eixoU = normalize(cross(vec3(0.0, 1.0, 0.0), centroJanela));
+  vec3 eixoV = cross(centroJanela, eixoU);
+  float frente = dot(rd, centroJanela);
+  if (frente > 0.3) {
+    vec2 uv = vec2(dot(rd, eixoU), dot(rd, eixoV)) / frente;
+    vec2 caixa = vec2(0.42, 0.62);
+    vec2 suave = (1.0 - smoothstep(caixa - 0.04, caixa + 0.10, abs(uv)));
+    float cruzeta = smoothstep(0.015, 0.045, abs(uv.x)) * smoothstep(0.015, 0.045, abs(uv.y));
+    cor += vec3(0.85, 0.66, 0.42) * 0.55 * suave.x * suave.y * (0.35 + 0.65 * cruzeta);
+    cor += vec3(0.45, 0.30, 0.15) * 0.35 * exp(-dot(uv, uv) * 1.6); // halo contido
+  }
+  cor += vec3(0.10, 0.07, 0.10) * pow(clamp(dot(rd, PREENCH_DIR), 0.0, 1.0), 6.0);
+  return cor;
+}
+
+/* Parede de vidro do pote composta analiticamente sobre o que foi
+   raymarchado: reflexo Fresnel + faixa da janela + tinta leve.
+   É a refração fingida que deixa o mel visível através do vidro. */
+vec3 paredeVidro(vec3 ro, vec3 rd, float tHit, vec3 cor) {
+  vec2 oc = ro.xz;
+  float a = dot(rd.xz, rd.xz);
+  float b = dot(oc, rd.xz);
+  float c = dot(oc, oc) - RAIO_POTE * RAIO_POTE;
+  float disc = b * b - a * c;
+  if (disc < 0.0 || a < 0.0001) return cor;
+  float sq = sqrt(disc);
+  for (int i = 0; i < 2; i++) {
+    float t = (-b + (i == 0 ? -sq : sq)) / a;
+    if (t <= 0.01 || t >= tHit) continue;
+    vec3 p = ro + rd * t;
+    if (p.y < 0.04 || p.y > 1.52) continue;
+    vec3 n = normalize(vec3(p.x, 0.0, p.z));
+    if (i == 1) n = -n;
+    float cosT = clamp(dot(-rd, n), 0.0, 1.0);
+    vec3 fres = fresnelSchlick(cosT, vec3(F0_VIDRO));
+    float rug = 0.03 + 0.06 * ruido(p * vec3(26.0, 6.0, 26.0));
+    vec3 refl = ambiente(reflect(rd, n));
+    vec3 espec = especularPBR(n, -rd, LUZ_DIR, rug, vec3(F0_VIDRO)) * LUZ_COR;
+    float peso = (i == 0) ? clamp(0.05 + fres.r * 1.15, 0.0, 0.92)
+                          : clamp(fres.r * 0.45, 0.0, 0.5);
+    vec3 tinta = (i == 0) ? vec3(0.965, 0.985, 0.94) : vec3(1.0);
+    cor = mix(cor * tinta, refl + espec, peso);
+  }
+  return cor;
+}
+
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;
+  float aspecto = uRes.x / uRes.y;
+  uv.x -= mix(0.44, 0.26, smoothstep(0.75, 1.5, aspecto)); // protagonista à direita, HUD livre
+  uv.y += mix(0.22, 0.04, smoothstep(0.75, 1.5, aspecto));
+  vec3 frente = normalize(uCamAlvo - uCamPos);
+  vec3 direita = normalize(cross(frente, vec3(0.0, 1.0, 0.0)));
+  vec3 cima = cross(direita, frente);
+  vec3 rd = normalize(frente * 1.85 + uv.x * direita + uv.y * cima);
+  vec3 ro = uCamPos;
+
+  // raymarching principal
+  float t = 0.0;
+  float mat = -1.0;
+  vec3 p = ro;
+  for (int i = 0; i < 96; i++) {
+    p = ro + rd * t;
+    vec2 h = mapa(p);
+    if (h.x < 0.0009 * (1.0 + t * 0.55)) { mat = h.y; break; }
+    t += h.x * 0.82;
+    if (t > 26.0) break;
+  }
+
+  vec3 cor;
+  float tHit = 26.0;
+  if (mat < 0.0) {
+    cor = fundo(rd);
+  } else {
+    tHit = t;
+    vec3 n = normalDe(p);
+    // repovoa o espaço local da colher no ponto exato do acerto
+    gLocalColher = paraLocalColher(p);
+    vec3 somb = sombra(p + n * 0.012, LUZ_DIR);
+    float ao = oclusao(p, n);
+    if (mat == 1.0) cor = sombrearMel(p, n, rd, 0.0);
+    else if (mat == 5.0) cor = sombrearMel(p, n, rd, 1.0);
+    else if (mat == 2.0) cor = sombrearMadeira(p, n, rd);
+    else if (mat == 3.0) cor = sombrearVidro(p, n, rd);
+    else if (mat == 6.0) cor = sombrearBarbante(p, n, rd);
+    else cor = sombrearMesa(p, n, rd);
+    // sombra tingida só morde a luz direta; ambiente/AO seguram o resto
+    cor *= mix(vec3(1.0), somb, 0.82);
+    cor *= mix(0.45, 1.0, ao);
+    // névoa de distância curta p/ a mesa fundir no fundo sem lavar
+    float neblina = 1.0 - exp(-max(t - 6.5, 0.0) * 0.055);
+    cor = mix(cor, fundo(rd), clamp(neblina, 0.0, 0.85));
+  }
+
+  cor = paredeVidro(ro, rd, tHit, cor);
+
+  // ACES + gamma + vinheta + grão fotográfico fino
+  cor = aces(cor * uExposicao);
+  cor = pow(cor, vec3(1.0 / 2.2));
+  float vin = 1.0 - 0.34 * pow(clamp(length(uv * vec2(0.62, 0.85)), 0.0, 1.4), 2.4);
+  cor *= vin;
+  cor += (hash1(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + fract(uTempo) * 17.0) - 0.5) * 0.012;
+  gl_FragColor = vec4(cor, 1.0);
+}
+`;
+
+function compilar(tipo, fonte) {
+  const sh = gl.createShader(tipo);
+  gl.shaderSource(sh, fonte);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh));
+  }
+  return sh;
+}
+
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER, VERT));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(programa);
+if (!gl.getProgramParameter(programa, gl.LINK_STATUS)) {
+  document.getElementById("erro").style.display = "block";
+  throw new Error(gl.getProgramInfoLog(programa));
+}
+gl.useProgram(programa);
+
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(programa, "aPos");
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const uni = {
+  res: gl.getUniformLocation(programa, "uRes"),
+  tempo: gl.getUniformLocation(programa, "uTempo"),
+  camPos: gl.getUniformLocation(programa, "uCamPos"),
+  camAlvo: gl.getUniformLocation(programa, "uCamAlvo"),
+  exposicao: gl.getUniformLocation(programa, "uExposicao")
+};
+
+function redimensionar() {
+  const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    gl.viewport(0, 0, w, h);
+  }
+}
+window.addEventListener("resize", redimensionar);
+
+function posicaoCamera() {
+  const alvo = [0, 1.52, 0];
+  const x = alvo[0] + dist * Math.sin(phi) * Math.sin(theta);
+  const y = alvo[1] + dist * Math.cos(phi);
+  const z = alvo[2] + dist * Math.sin(phi) * Math.cos(theta);
+  return { pos: [x, y, z], alvo };
+}
+
+function desenhar() {
+  redimensionar();
+  const cam = posicaoCamera();
+  gl.uniform2f(uni.res, canvas.width, canvas.height);
+  gl.uniform1f(uni.tempo, reduzMovimento ? TEMPO_CONGELADO : tempoCena);
+  gl.uniform3fv(uni.camPos, cam.pos);
+  gl.uniform3fv(uni.camAlvo, cam.alvo);
+  gl.uniform1f(uni.exposicao, EXPOSICAO);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function quadro(agora) {
+  const dt = Math.min((agora - ultimoQuadro) / 1000, 0.05);
+  ultimoQuadro = agora;
+  if (visivel && !reduzMovimento) {
+    tempoCena += dt;
+    if (!arrastando) theta += ORBITA_VEL * dt;   // órbita lenta automática
+    desenhar();
+  }
+  requestAnimationFrame(quadro);
+}
+
+canvas.addEventListener("pointerdown", (ev) => {
+  arrastando = true;
+  ultimoX = ev.clientX;
+  ultimoY = ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", (ev) => {
+  if (!arrastando) return;
+  const dx = ev.clientX - ultimoX;
+  const dy = ev.clientY - ultimoY;
+  ultimoX = ev.clientX;
+  ultimoY = ev.clientY;
+  theta -= dx * 0.0055;
+  phi = Math.min(PHI_MAX, Math.max(PHI_MIN, phi - dy * 0.0042));
+  if (reduzMovimento || !visivel) desenhar();
+});
+function soltarArrasto() { arrastando = false; }
+canvas.addEventListener("pointerup", soltarArrasto);
+canvas.addEventListener("pointercancel", soltarArrasto);
+
+canvas.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  dist = Math.min(DIST_MAX, Math.max(DIST_MIN, dist + Math.sign(ev.deltaY) * 0.35));
+  if (reduzMovimento || !visivel) desenhar();
+}, { passive: false });
+
+document.addEventListener("visibilitychange", () => {
+  visivel = !document.hidden;
+  ultimoQuadro = performance.now();   // sem salto de tempo ao voltar
+});
+
+desenhar();
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>

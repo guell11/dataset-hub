@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Montanha-Russa do Parque</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #eaf6fb; color: #173042; min-height: 100vh; display: flex; flex-direction: column; }
+  header { background: #173042; color: #fff; padding: 12px 20px; display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; justify-content: space-between; }
+  header h1 { font-size: 1.35rem; }
+  .controles { display: flex; gap: 10px; flex-wrap: wrap; }
+  .controles button { font: inherit; font-weight: 700; font-size: .95rem; padding: 9px 16px; border: none; border-radius: 10px; cursor: pointer; background: #ffd166; color: #173042; }
+  .controles button.alt { background: #2ec4b6; color: #07332e; }
+  button:focus-visible { outline: 3px solid #ff7b54; outline-offset: 2px; }
+  main { flex: 1; display: flex; }
+  #cena { flex: 1; width: 100%; min-height: 420px; display: block; touch-action: none; cursor: grab; background: #aee3f7; }
+  #cena:active { cursor: grabbing; }
+  footer { background: #173042; color: #dceef7; padding: 11px 20px; font-size: .95rem; text-align: center; }
+  footer b { color: #ffd166; }
+  @media (max-width: 640px) {
+    header { justify-content: center; text-align: center; }
+    .controles { justify-content: center; }
+    #cena { min-height: 380px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Montanha-Russa do Parque</h1>
+  <div class="controles">
+    <button id="pausar" type="button">Pausar</button>
+    <button id="velocidade" type="button" class="alt">Velocidade 1×</button>
+    <button id="camera" type="button" class="alt">Câmera: livre</button>
+  </div>
+</header>
+<main>
+  <canvas id="cena" aria-label="Cena 3D de uma montanha-russa: trilho fechado com subidas e descidas, carrinho vermelho andando pelo caminho, gramado e árvores em volta"></canvas>
+</main>
+<footer>Arraste pra girar a câmera, role pra aproximar. Velocidade do carrinho agora: <b id="kmh">0 km/h</b></footer>
+<script>
+"use strict";
+/* WebGL puro, sem biblioteca: trilho é uma spline Catmull-Rom fechada,
+   o carrinho anda pelo caminho e a câmera orbita com arrasto. */
+const canvas = document.getElementById("cena");
+const gl = canvas.getContext("webgl", { antialias: true });
+const reduzMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const elKmh = document.getElementById("kmh");
+const btnPausar = document.getElementById("pausar");
+const btnVelocidade = document.getElementById("velocidade");
+const btnCamera = document.getElementById("camera");
+
+// ---------- vetores ----------
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const esc = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const cruz = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norma = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+
+// ---------- caminho: spline Catmull-Rom fechada ----------
+const CONTROLE = [
+  [-15, 3.2, 0], [-11, 8.5, -7], [-3, 11, -9.5], [5, 6.5, -8],
+  [12, 9.5, -5], [16, 4.5, 1], [12, 2.6, 7], [4, 6.8, 9.5],
+  [-4, 3.4, 8.5], [-11, 5.8, 6]
+];
+const AMOSTRAS = 320;
+function catmull(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t, saida = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    saida[i] = 0.5 * ((2 * p1[i]) + (-p0[i] + p2[i]) * t +
+      (2 * p0[i] - 5 * p1[i] + 4 * p2[i] - p3[i]) * t2 +
+      (-p0[i] + 3 * p1[i] - 3 * p2[i] + p3[i]) * t3);
+  }
+  return saida;
+}
+const caminho = [];   // {pos, tangente, lado, cima, dist}
+{
+  const n = CONTROLE.length, brutos = [];
+  for (let i = 0; i < AMOSTRAS; i++) {
+    const u = (i / AMOSTRAS) * n, seg = Math.floor(u) % n, t = u - Math.floor(u);
+    brutos.push(catmull(CONTROLE[(seg + n - 1) % n], CONTROLE[seg],
+      CONTROLE[(seg + 1) % n], CONTROLE[(seg + 2) % n], t));
+  }
+  let dist = 0;
+  for (let i = 0; i < AMOSTRAS; i++) {
+    const ant = brutos[(i + AMOSTRAS - 1) % AMOSTRAS];
+    const prox = brutos[(i + 1) % AMOSTRAS];
+    if (i > 0) dist += Math.hypot(...sub(brutos[i], ant));
+    const tangente = norma(sub(prox, ant));
+    const lado = norma(cruz([0, 1, 0], tangente));
+    const cima = norma(cruz(tangente, lado));
+    caminho.push({ pos: brutos[i], tangente, lado, cima, dist });
+  }
+}
+const COMPRIMENTO = caminho[AMOSTRAS - 1].dist +
+  Math.hypot(...sub(caminho[0].pos, caminho[AMOSTRAS - 1].pos));
+function pontoEm(distancia) {
+  let d = ((distancia % COMPRIMENTO) + COMPRIMENTO) % COMPRIMENTO;
+  let lo = 0, hi = AMOSTRAS - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (caminho[mid].dist <= d) lo = mid; else hi = mid - 1; }
+  const a = caminho[lo], b = caminho[(lo + 1) % AMOSTRAS];
+  const trecho = ((b.dist - a.dist) + COMPRIMENTO) % COMPRIMENTO || 1;
+  const t = Math.min(1, (d - a.dist) / trecho);
+  const mistura = (x, y) => norma(add(esc(x, 1 - t), esc(y, t)));
+  return {
+    pos: add(a.pos, esc(sub(b.pos, a.pos), t)),
+    tangente: mistura(a.tangente, b.tangente),
+    lado: mistura(a.lado, b.lado),
+    cima: mistura(a.cima, b.cima)
+  };
+}
+
+// ---------- construção de geometria ----------
+function novoBuffer() { return { pos: [], nor: [], cor: [] }; }
+function triangulo(buf, a, b, c, cor) {
+  const n = norma(cruz(sub(b, a), sub(c, a)));
+  for (const v of [a, b, c]) { buf.pos.push(...v); buf.nor.push(...n); buf.cor.push(...cor); }
+}
+function caixa(buf, centro, eixoX, eixoY, eixoZ, hx, hy, hz, cor) {
+  const canto = (sx, sy, sz) => add(centro,
+    add(add(esc(eixoX, sx * hx), esc(eixoY, sy * hy)), esc(eixoZ, sz * hz)));
+  const c = [];
+  for (const sz of [-1, 1]) for (const sy of [-1, 1]) for (const sx of [-1, 1]) c.push(canto(sx, sy, sz));
+  // índices: 0..3 trás (z-), 4..7 frente (z+), ordem x,y
+  const faces = [[0,2,3,1],[5,7,6,4],[4,6,2,0],[1,3,7,5],[2,6,7,3],[0,1,5,4]];
+  for (const [a, b, cc, d] of faces) { triangulo(buf, c[a], c[b], c[cc], cor); triangulo(buf, c[a], c[cc], c[d], cor); }
+}
+const EX = [1, 0, 0], EY = [0, 1, 0], EZ = [0, 0, 1];
+function cone(buf, base, raio, altura, cor, lados) {
+  const topo = add(base, [0, altura, 0]);
+  for (let i = 0; i < lados; i++) {
+    const a1 = (i / lados) * Math.PI * 2, a2 = ((i + 1) / lados) * Math.PI * 2;
+    triangulo(buf,
+      add(base, [Math.cos(a1) * raio, 0, Math.sin(a1) * raio]),
+      add(base, [Math.cos(a2) * raio, 0, Math.sin(a2) * raio]), topo, cor);
+  }
+}
+function cilindroY(buf, centro, raio, altura, cor, lados) {
+  for (let i = 0; i < lados; i++) {
+    const a1 = (i / lados) * Math.PI * 2, a2 = ((i + 1) / lados) * Math.PI * 2;
+    const p = (a, y) => add(centro, [Math.cos(a) * raio, y, Math.sin(a) * raio]);
+    triangulo(buf, p(a1, -altura / 2), p(a2, -altura / 2), p(a2, altura / 2), cor);
+    triangulo(buf, p(a1, -altura / 2), p(a2, altura / 2), p(a1, altura / 2), cor);
+    triangulo(buf, add(centro, [0, altura / 2, 0]), p(a1, altura / 2), p(a2, altura / 2), cor);
+  }
+}
+
+const cena = novoBuffer();
+const COR = {
+  grama: [0.36, 0.72, 0.38], terra: [0.85, 0.72, 0.5],
+  trilho: [0.85, 0.25, 0.2], dormente: [0.45, 0.3, 0.18],
+  pilar: [0.92, 0.94, 0.96], tronco: [0.42, 0.28, 0.16],
+  folha: [0.16, 0.55, 0.3], folha2: [0.24, 0.66, 0.34]
+};
+caixa(cena, [0, -0.55, 0], EX, EY, EZ, 30, 0.55, 22, COR.grama);
+caixa(cena, [0, 0.02, 0], EX, EY, EZ, 19, 0.05, 13, COR.terra);
+// trilhos duplos + dormentes seguindo a spline
+for (let i = 0; i < AMOSTRAS; i++) {
+  const a = caminho[i], b = caminho[(i + 1) % AMOSTRAS];
+  const meio = esc(add(a.pos, b.pos), 0.5);
+  const dir = norma(sub(b.pos, a.pos));
+  const comp = Math.hypot(...sub(b.pos, a.pos));
+  for (const s of [-0.55, 0.55]) {
+    caixa(cena, add(meio, esc(a.lado, s)), a.lado, a.cima, dir, 0.09, 0.09, comp / 2 + 0.03, COR.trilho);
+  }
+  if (i % 4 === 0) {
+    caixa(cena, add(a.pos, esc(a.cima, -0.16)), a.lado, a.cima, a.tangente, 0.85, 0.07, 0.17, COR.dormente);
+  }
+  if (i % 16 === 0 && a.pos[1] > 1.4) {
+    const altura = a.pos[1] - 0.25;
+    caixa(cena, [a.pos[0], altura / 2, a.pos[2]], EX, EY, EZ, 0.22, altura / 2, 0.22, COR.pilar);
+    caixa(cena, [a.pos[0], 0.12, a.pos[2]], EX, EY, EZ, 0.8, 0.12, 0.8, COR.pilar);
+  }
+}
+// árvores fora do circuito
+for (const [x, z, s] of [[-22, -12, 1.2], [22, -13, 1], [-23, 10, 0.9], [23, 11, 1.25], [0, -17, 1.1], [-14, 15, 1], [15, 15.5, 0.95]]) {
+  cilindroY(cena, [x, 0.8 * s, z], 0.28 * s, 1.6 * s, COR.tronco, 8);
+  cone(cena, [x, 1.4 * s, z], 1.7 * s, 3.4 * s, COR.folha, 10);
+  cone(cena, [x, 3.1 * s, z], 1.15 * s, 2.4 * s, COR.folha2, 10);
+}
+
+// carrinho em espaço local: X lado, Y cima, Z frente
+const carrinho = novoBuffer();
+caixa(carrinho, [0, 0.42, 0], EX, EY, EZ, 0.72, 0.34, 1.25, [0.9, 0.16, 0.14]);       // corpo
+caixa(carrinho, [0, 0.62, 1.28], EX, EY, EZ, 0.6, 0.2, 0.28, [1, 0.72, 0.25]);          // bico amarelo
+caixa(carrinho, [0, 0.82, -0.35], EX, EY, EZ, 0.62, 0.16, 0.75, [0.15, 0.2, 0.35]);      // banco
+for (const sx of [-0.55, 0.55]) for (const sz of [-0.85, 0.85]) {
+  caixa(carrinho, [sx, 0.02, sz], EX, EY, EZ, 0.16, 0.22, 0.3, [0.12, 0.12, 0.14]);      // rodas/blocos
+}
+for (const sx of [-0.32, 0.32]) {
+  caixa(carrinho, [sx, 1.12, -0.4], EX, EY, EZ, 0.24, 0.34, 0.24,
+    sx < 0 ? [0.1, 0.55, 0.85] : [0.95, 0.5, 0.15]);                                     // passageiros
+  cilindroY(carrinho, [sx, 1.66, -0.4], 0.21, 0.42, [0.96, 0.76, 0.58], 10);             // cabeças
+  caixa(carrinho, [sx, 1.9, -0.4], EX, EY, EZ, 0.23, 0.07, 0.23, [0.25, 0.16, 0.1]);      // cabelo
+}
+
+// ---------- shaders ----------
+function compilar(tipo, fonte) {
+  const s = gl.createShader(tipo); gl.shaderSource(s, fonte); gl.compileShader(s); return s;
+}
+const programa = gl.createProgram();
+gl.attachShader(programa, compilar(gl.VERTEX_SHADER,
+  "attribute vec3 pos; attribute vec3 nor; attribute vec3 cor;" +
+  "uniform mat4 mvp; uniform mat4 modelo; varying vec3 vCor; varying vec3 vNor;" +
+  "void main(){ vCor = cor; vNor = mat3(modelo) * nor;" +
+  " gl_Position = mvp * modelo * vec4(pos, 1.0); }"));
+gl.attachShader(programa, compilar(gl.FRAGMENT_SHADER,
+  "precision mediump float; varying vec3 vCor; varying vec3 vNor;" +
+  "void main(){ vec3 luz = normalize(vec3(0.45, 0.85, 0.4));" +
+  " float dif = max(dot(normalize(vNor), luz), 0.0);" +
+  " gl_FragColor = vec4(vCor * (0.38 + 0.72 * dif), 1.0); }"));
+gl.linkProgram(programa); gl.useProgram(programa);
+const loc = {
+  pos: gl.getAttribLocation(programa, "pos"), nor: gl.getAttribLocation(programa, "nor"),
+  cor: gl.getAttribLocation(programa, "cor"), mvp: gl.getUniformLocation(programa, "mvp"),
+  modelo: gl.getUniformLocation(programa, "modelo")
+};
+function subir(buf) {
+  const mk = (arr) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW); return b; };
+  return { pos: mk(buf.pos), nor: mk(buf.nor), cor: mk(buf.cor), n: buf.pos.length / 3 };
+}
+const bufCena = subir(cena), bufCarrinho = subir(carrinho);
+function desenharBuffer(buf, mvp, modelo) {
+  gl.uniformMatrix4fv(loc.mvp, false, mvp);
+  gl.uniformMatrix4fv(loc.modelo, false, modelo);
+  for (const [nome, b] of [["pos", buf.pos], ["nor", buf.nor], ["cor", buf.cor]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.enableVertexAttribArray(loc[nome]);
+    gl.vertexAttribPointer(loc[nome], 3, gl.FLOAT, false, 0, 0);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, buf.n);
+}
+
+// ---------- matrizes ----------
+function perspectiva(fov, aspecto, perto, longe) {
+  const f = 1 / Math.tan(fov / 2), m = new Float32Array(16);
+  m[0] = f / aspecto; m[5] = f; m[10] = (longe + perto) / (perto - longe);
+  m[11] = -1; m[14] = (2 * longe * perto) / (perto - longe); return m;
+}
+function olhar(olho, alvo, cima) {
+  const z = norma(sub(olho, alvo)), x = norma(cruz(cima, z)), y = cruz(z, x);
+  const m = new Float32Array(16);
+  m[0] = x[0]; m[4] = x[1]; m[8] = x[2];
+  m[1] = y[0]; m[5] = y[1]; m[9] = y[2];
+  m[2] = z[0]; m[6] = z[1]; m[10] = z[2];
+  m[12] = -(x[0] * olho[0] + x[1] * olho[1] + x[2] * olho[2]);
+  m[13] = -(y[0] * olho[0] + y[1] * olho[1] + y[2] * olho[2]);
+  m[14] = -(z[0] * olho[0] + z[1] * olho[1] + z[2] * olho[2]);
+  m[15] = 1; return m;
+}
+function multiplicar(a, b) {
+  const m = new Float32Array(16);
+  for (let col = 0; col < 4; col++) for (let lin = 0; lin < 4; lin++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + lin] * b[col * 4 + k];
+    m[col * 4 + lin] = s;
+  }
+  return m;
+}
+const IDENTIDADE = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+function modeloCarrinho(p) {
+  const m = new Float32Array(16);
+  const base = add(p.pos, esc(p.cima, 0.28));
+  m[0] = p.lado[0]; m[1] = p.lado[1]; m[2] = p.lado[2];
+  m[4] = p.cima[0]; m[5] = p.cima[1]; m[6] = p.cima[2];
+  m[8] = p.tangente[0]; m[9] = p.tangente[1]; m[10] = p.tangente[2];
+  m[12] = base[0]; m[13] = base[1]; m[14] = base[2]; m[15] = 1;
+  return m;
+}
+
+// ---------- estado e interação ----------
+let pausado = reduzMotion;
+let fatorVelocidade = 1;
+let seguir = false;
+let distancia = 6;
+let velocidade = 0;                 // unidades por segundo, suavizada
+let giro = 0.7, inclinacao = 0.4, zoom = 35;
+let arrastando = false, ultimoX = 0, ultimoY = 0, ultimoTempo = 0;
+
+btnPausar.textContent = pausado ? "Continuar" : "Pausar";
+btnPausar.addEventListener("click", () => {
+  pausado = !pausado;
+  btnPausar.textContent = pausado ? "Continuar" : "Pausar";
+});
+btnVelocidade.addEventListener("click", () => {
+  fatorVelocidade = fatorVelocidade === 1 ? 2 : fatorVelocidade === 2 ? 0.5 : 1;
+  btnVelocidade.textContent = "Velocidade " + String(fatorVelocidade).replace(".", ",") + "×";
+});
+btnCamera.addEventListener("click", () => {
+  seguir = !seguir;
+  btnCamera.textContent = seguir ? "Câmera: no carrinho" : "Câmera: livre";
+});
+canvas.addEventListener("pointerdown", (ev) => {
+  arrastando = true; ultimoX = ev.clientX; ultimoY = ev.clientY;
+  canvas.setPointerCapture(ev.pointerId);
+});
+canvas.addEventListener("pointermove", (ev) => {
+  if (!arrastando || seguir) return;
+  giro -= (ev.clientX - ultimoX) * 0.006;
+  inclinacao = Math.max(0.12, Math.min(1.25, inclinacao + (ev.clientY - ultimoY) * 0.005));
+  ultimoX = ev.clientX; ultimoY = ev.clientY;
+});
+canvas.addEventListener("pointerup", () => { arrastando = false; });
+canvas.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  zoom = Math.max(18, Math.min(70, zoom + Math.sign(ev.deltaY) * 3));
+}, { passive: false });
+
+function redimensionar() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener("resize", redimensionar);
+document.addEventListener("visibilitychange", () => { ultimoTempo = performance.now(); });
+
+function quadro(tempo) {
+  const dt = Math.min(0.05, (tempo - ultimoTempo) / 1000 || 0);
+  ultimoTempo = tempo;
+  if (!document.hidden) {
+    const aqui = pontoEm(distancia);
+    if (!pausado) {
+      // desce rápido, sobe devagar: a inclinação manda na velocidade
+      const alvo = Math.max(3.2, Math.min(17, 8.5 - aqui.tangente[1] * 13)) * fatorVelocidade;
+      velocidade += (alvo - velocidade) * Math.min(1, dt * 1.8);
+      distancia += velocidade * dt;
+    } else velocidade = 0;
+    elKmh.textContent = Math.round(velocidade * 4.2) + " km/h";
+
+    redimensionar();
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0.68, 0.89, 0.97, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const aspecto = canvas.width / canvas.height;
+    const zoomUso = aspecto < 1 ? Math.min(74, zoom / Math.max(aspecto, 0.55) * 1.1) : zoom;
+    const proj = perspectiva(0.9, aspecto, 0.1, 220);
+    let olho, alvoOlhar;
+    if (seguir) {
+      olho = add(add(aqui.pos, esc(aqui.tangente, -7.5)), esc(aqui.cima, 3.4));
+      alvoOlhar = add(aqui.pos, esc(aqui.tangente, 9));
+    } else {
+      olho = [Math.sin(giro) * Math.cos(inclinacao) * zoomUso,
+              Math.sin(inclinacao) * zoomUso + 2,
+              Math.cos(giro) * Math.cos(inclinacao) * zoomUso];
+      alvoOlhar = [0, 3.4, 0];
+    }
+    const mvp = multiplicar(proj, olhar(olho, alvoOlhar, [0, 1, 0]));
+    desenharBuffer(bufCena, mvp, IDENTIDADE);
+    desenharBuffer(bufCarrinho, mvp, modeloCarrinho(pontoEm(distancia)));
+  }
+  requestAnimationFrame(quadro);
+}
+requestAnimationFrame(quadro);
+</script>
+</body>
+</html>
